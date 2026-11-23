@@ -110,6 +110,7 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `STACKS=20,60` | every thread's stack at those seconds |
 | `WATCH=<rva>,...` | logs a title u32 when it changes |
 | `KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
 | `CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `CAPTURE=<dir>` | saves presented frames (powers of two, or `CAPTURE_FRAMES=<list>`) |
 | `DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
@@ -119,8 +120,20 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 
-Every build appends crashes and host GPU failures to `crashes.log` in the
-title's data folder.
+Every build appends unhandled exceptions, panics, and host GPU failures to
+`crashes.log` in the title's data folder.
+
+For a startup breakpoint (`0x80000003`), run the diagnostics build with
+`CRASH_BREAKPOINTS=1`. Keep the console output along with the new
+`crashes.log` entries. A host DLL refusal includes the caller stack in the
+console output. The refusal is expected for DLLs outside the host policy,
+including `rpcrt4.dll`.
+
+To compare hardware and software rendering, repeat with
+`D3D12_WARP=1` and check the console for
+`host device on the software adapter (WARP)` to confirm the WARP device was
+created. Compare the exception's module and offset, stack frames, and
+preceding messages across the two runs.
 
 ## License
 
