@@ -35,7 +35,7 @@ Converting them ahead of time from files is only a warm-up.
 | `gdkrt-hle` | console API implementations, host pass-through policy |
 | `gdkrt-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
 | `gdkrt-shader` | Xbox shader containers → host shaders |
-| `gdkrt-formats` | texture layouts, BCPack, audio codecs (skeleton) |
+| `gdkrt-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
 | `gdkrt-pipeline` | converter trait, content-addressed cache |
 | `gdkrt-title` | the title-specific formats, build identities, hooks |
 | `apps/gdkrt` | command-line front end |
@@ -59,9 +59,12 @@ For every `dll!function` the title imports, in order:
 `LoadLibrary*` of a console-only DLL we implement (e.g. `xgameruntime.dll`)
 returns a pseudo handle; `GetProcAddress` on it finds our functions.
 `LoadLibrary*` of a title DLL returns its mapped image, mapping it first if
-nothing imports it.
-`QueryApiImpl` hands out our runtime objects by provider (task queues and
-async blocks so far, `gdkrt-hle::modules::xasync`).
+nothing imports it. By name, as by import, a title gets only host DLLs
+`HostPolicy` passes through, and `GetProcAddress` on one returns our
+override where import binding would.
+`QueryApiImpl` hands out our runtime objects by provider and interface id
+(`gdkrt-hle::modules::xgameruntime` lists the areas); online areas answer
+as an offline console. Game saves are files under `DATA_DIR`.
 
 Title storage is a drive on the console, and titles build paths on that.
 `gdkrt-hle::modules::files` binds every path-taking title import
@@ -72,7 +75,8 @@ a folder under `DATA_DIR`. Other paths reach the host unchanged.
 An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
 another slot, so the loader redirects those loads (`gdkrt-loader::tls`).
 `gdkrt run --execute` installs a crash reporter that names faults as
-`module+rva` (`gdkrt-loader::crash`).
+`module+rva` and unwinds the faulting thread's stack
+(`gdkrt-loader::crash`).
 
 `gdkrt census` shows this classification without running anything (it
 does not map title DLLs; `gdkrt run` without `--execute` does).
@@ -83,6 +87,8 @@ does not map title DLLs; `gdkrt run` without `--execute` does).
 instruction per machine instruction. `gdkrt_shader::structure` then
 removes EXEC: lane masks become per-lane booleans, wave-wide mask tests
 become per-lane branches, and vector instructions keep a guard only where
-a lane can reach them with its EXEC bit clear. `gdkrt translate` runs
-every shader it finds (containers, SGD5 files) through both and lists what
-they cannot handle yet.
+a lane can reach them with its EXEC bit clear. `gdkrt_shader::resource`
+traces each descriptor and scalar memory address to the root parameter it
+comes from (table, heap, root descriptor or constant). `gdkrt translate`
+runs every shader it finds (containers, SGD5 files) through these and
+lists what they cannot handle yet.

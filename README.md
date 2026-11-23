@@ -33,10 +33,25 @@ gdkrt census [paths...] [--missing] [--strict]
 gdkrt lib-exports <import.lib> [--list]
 gdkrt shader-info [paths...] [--verbose] [--disasm]
 gdkrt run <exe> [--execute] [--unimplemented trap|zero] [--strict]
+            [--console series-x|series-s] [-- <title arguments>]
 gdkrt config
 ```
 
 Logging: `LOG=gdkrt_loader=trace,info`.
+
+Debugging `run --execute` (builds with `--features diagnostics` only): `STACKS=20,60` prints every thread's stack at those seconds;
+`WATCH=<rva>,...` logs a title u32 when it changes; `KEYS=30:Enter,35:X` presses keys
+(focus or not); `CRASH_SAVE=<rva>:<len>,...` saves title memory to the cache dir on a crash;
+`AUDIO_CAPTURE=<file.wav>` records what the title plays (our process only, from a child process);
+`XMA_DUMP=<dir>` saves the first 32 XMA voices' context and input (`XMA_STREAMS=<dir>` runs the ignored `xma` test on them);
+`D3D12_DEBUG=1` runs the host debug layer, `D3D12_DRED=1` adds device-removed data to a GPU failure
+(the allocation a page fault hit, the commands in flight with their pipelines, user data and root views);
+`D3D12_WARP=1` puts the host device on the software adapter (a shader's wild access cannot reset the driver);
+`DUMP_TARGETS=1` with `CAPTURE` saves every render target and written texture of the frames in `CAPTURE_FRAMES`.
+Every build appends crashes and host GPU failures to `crashes.log` in the title's data folder.
+
+Input: XInput pads. With none connected the keyboard is a pad while the title's window has focus: WASD/IJKL sticks,
+arrows D-pad, Enter A, Backspace B, X X, Y Y, Q/E shoulders, Z/C triggers, F/H stick clicks, Esc Menu, Tab View.
 
 ## License
 

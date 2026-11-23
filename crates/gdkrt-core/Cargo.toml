@@ -17,5 +17,9 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[features]
+# Lets `LOG` enable debug and trace output.
+diagnostics = []
+
 [lints]
 workspace = true
