@@ -118,6 +118,7 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
 | `D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
 | `D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
+| `SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 
