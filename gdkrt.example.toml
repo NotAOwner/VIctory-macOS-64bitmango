@@ -10,6 +10,10 @@ game_dir = 'D:\gdkrt-data\game'
 # Derived data. Default: %LOCALAPPDATA%\gdkrt\cache.   env: CACHE_DIR
 # cache_dir = 'D:\gdkrt-data\cache'
 
+# What titles save (persistent local storage), kept apart from the cache.
+# Default: %LOCALAPPDATA%\gdkrt\data.   env: DATA_DIR
+# data_dir = 'D:\gdkrt-data\data'
+
 # Other Xbox Series titles used to test platform-level code.
 # env: TEST_TITLES (separated by ';')
 test_titles = []
