@@ -1,0 +1,15 @@
+# Copy to `gdkrt.toml` (git-ignored) and point it at YOUR files.
+# Every path must be OUTSIDE the repository; the tools refuse otherwise.
+# Environment variables (shown below) take precedence over this file.
+# CONFIG selects a different config file.
+
+[paths]
+# Your own dump of the title.     env: GAME_DIR
+game_dir = 'D:\gdkrt-data\game'
+
+# Derived data. Default: %LOCALAPPDATA%\gdkrt\cache.   env: CACHE_DIR
+# cache_dir = 'D:\gdkrt-data\cache'
+
+# Other Xbox Series titles used to test platform-level code.
+# env: TEST_TITLES (separated by ';')
+test_titles = []

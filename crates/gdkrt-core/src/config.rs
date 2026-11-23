@@ -1,0 +1,166 @@
+//! Where the user's files live.
+//!
+//! Resolution order for each value: environment variable, then the config
+//! file (`CONFIG`, else `./gdkrt.toml`), then the default.
+//! See `gdkrt.example.toml` at the repository root.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use crate::policy::ensure_outside_repo;
+
+#[derive(Debug, Default, Clone)]
+pub struct Config {
+    /// The user's dump of the title.
+    pub game_dir: Option<PathBuf>,
+    /// Root for all derived data. Always outside the repository.
+    pub cache_dir: PathBuf,
+    /// Other titles used to exercise platform-level code.
+    pub test_titles: Vec<PathBuf>,
+    /// The config file that was read, if any.
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default)]
+    paths: FilePaths,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePaths {
+    game_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    test_titles: Vec<PathBuf>,
+}
+
+impl Config {
+    /// Loads configuration from the environment and the config file.
+    pub fn load() -> Result<Self> {
+        let explicit = std::env::var_os("CONFIG").map(PathBuf::from);
+        let path = explicit
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("gdkrt.toml"));
+        let file = if path.is_file() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            Some((path, text))
+        } else if let Some(p) = explicit {
+            anyhow::bail!(
+                "CONFIG points at {}, which does not exist",
+                p.display()
+            );
+        } else {
+            None
+        };
+        let (source, parsed) = match file {
+            Some((path, text)) => {
+                let parsed: FileConfig =
+                    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+                (Some(path), parsed)
+            }
+            None => (None, FileConfig::default()),
+        };
+        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+    }
+
+    fn resolve(
+        file: FilePaths,
+        source: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self> {
+        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let test_titles = match env("TEST_TITLES") {
+            Some(v) => std::env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+            None => file.test_titles,
+        };
+        let cache_dir = env_path("CACHE_DIR")
+            .or(file.cache_dir)
+            .map_or_else(default_cache_dir, Ok)?;
+        Ok(Config {
+            game_dir: env_path("GAME_DIR").or(file.game_dir),
+            cache_dir,
+            test_titles,
+            source,
+        })
+    }
+
+    /// The game directory, or a helpful error if it is not configured.
+    pub fn require_game_dir(&self) -> Result<&Path> {
+        self.game_dir.as_deref().context(
+            "no game directory configured: set GAME_DIR or [paths].game_dir in \
+             gdkrt.toml (see gdkrt.example.toml)",
+        )
+    }
+
+    /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
+    pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
+        let dir = self.cache_dir.join(sub);
+        ensure_outside_repo(&dir)?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(dir)
+    }
+}
+
+fn default_cache_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .context("cannot determine a cache directory; set CACHE_DIR")?;
+    Ok(base.join("gdkrt").join("cache"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn environment_overrides_file() {
+        let file = FilePaths {
+            game_dir: Some("from-file".into()),
+            cache_dir: Some("cache-from-file".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "GAME_DIR").then(|| OsString::from("from-env"));
+        let cfg = Config::resolve(file, None, env).unwrap();
+        assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
+        assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
+    }
+
+    #[test]
+    fn empty_env_values_are_ignored() {
+        let file = FilePaths {
+            game_dir: Some("from-file".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "GAME_DIR").then(OsString::new);
+        let cfg = Config::resolve(file, None, env).unwrap();
+        assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let text = include_str!("../../../gdkrt.example.toml");
+        let parsed: FileConfig = toml::from_str(text).unwrap();
+        assert!(parsed.paths.game_dir.is_some());
+    }
+
+    #[test]
+    fn cache_inside_repo_is_refused() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
+        let cfg = Config {
+            cache_dir: inside,
+            ..Default::default()
+        };
+        assert!(cfg.cache_subdir("x").is_err());
+    }
+}

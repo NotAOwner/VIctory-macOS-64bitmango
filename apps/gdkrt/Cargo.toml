@@ -1,0 +1,24 @@
+[package]
+name = "gdkrt"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gdkrt-core.workspace = true
+gdkrt-pe.workspace = true
+gdkrt-loader.workspace = true
+gdkrt-hle.workspace = true
+gdkrt-shader.workspace = true
+gdkrt-title.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[lints]
+workspace = true
