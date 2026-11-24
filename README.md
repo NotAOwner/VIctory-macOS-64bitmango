@@ -132,7 +132,8 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
 | `D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
 | `SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
+| `GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands; a device removal names the list it happened in and lists all its commands |
+| `TRACE_SHADERS=<hash>,...` | with `D3D12_DRED`, every draw and dispatch of a listed shader logged with what it binds (user data, heap slots, root views and their first dwords; the first 500) |
 | `D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
 | `SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
