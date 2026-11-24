@@ -14,7 +14,7 @@ tracing.workspace = true
 anyhow.workspace = true
 gdkrt-formats.workspace = true
 gdkrt-pipeline.workspace = true
-gdkrt-shader.workspace = true
+gdkrt-shader = { workspace = true, features = ["host"] }
 
 [dev-dependencies]
 tempfile.workspace = true
