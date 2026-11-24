@@ -19,6 +19,9 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     gdkrt_hle::modules::lifecycle::wait_for_previous();
     let cfg = gdkrt_core::Config::load()?;
+    // Before the import registry is first used: it holds the module only
+    // when the host's FidelityFX serves.
+    gdkrt_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = gdkrt_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
