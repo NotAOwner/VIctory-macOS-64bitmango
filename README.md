@@ -126,6 +126,7 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `CAPTURE=<dir>` | saves presented frames (powers of two, or `CAPTURE_FRAMES=<list>`) |
 | `DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
+| `CAPTURE_WORLD=<list>` | with `CAPTURE`, also saves (and with `DUMP_TARGETS` dumps) the frames at these offsets from the first frame that ran 500 draws (the world's first; its number depends on how fast the title loaded) |
 | `DUMP_WRITERS=<hash>,...` | with the two above, also the textures a pipeline containing a listed shader hash writes, the first frame it runs, and for its buffers a log line (dwords changed, dwords not zero) |
 | `D3D12_DEBUG=1` | host debug layer |
 | `D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |

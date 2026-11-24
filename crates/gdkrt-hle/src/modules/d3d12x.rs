@@ -20,6 +20,8 @@ extern "system" fn create_device(
     gdkrt_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     gdkrt_gpu::resource::use_page_mapper(super::xmem::map_alias);
     #[cfg(windows)]
+    gdkrt_gpu::use_alias_resolver(super::xmem::aliases);
+    #[cfg(windows)]
     gdkrt_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
 }
