@@ -99,7 +99,7 @@ title's window has focus:
 gdkrt inspect <exe|dll> [--imports] [--exports]
 gdkrt census [paths...] [--missing] [--strict]
 gdkrt lib-exports <import.lib> [--list]
-gdkrt shader-info [paths...] [--verbose] [--disasm]
+gdkrt shader-info [paths...] [--verbose] [--disasm] [--effects]
 gdkrt translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
 gdkrt run <exe> [--execute] [--unimplemented trap|zero] [--strict]
             [--console series-x|series-s] [-- <title arguments>]
