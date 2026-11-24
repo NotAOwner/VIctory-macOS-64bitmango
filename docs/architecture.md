@@ -35,7 +35,7 @@ Converting them ahead of time from files is only a warm-up.
 | `gdkrt-hle` | console API implementations, host pass-through policy |
 | `gdkrt-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
 | `gdkrt-shader` | Xbox shader containers → host shaders |
-| `gdkrt-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
+| `gdkrt-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `gdkrt-pipeline` | converter trait, content-addressed cache |
 | `gdkrt-title` | the title-specific formats, build identities, hooks |
 | `apps/gdkrt` | command-line front end |
