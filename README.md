@@ -109,6 +109,8 @@ A release build has no debugging aids. Build them in with
 cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt.exe
 ```
 
+The on/off switches below (`...=1`) are off when unset or set to `0`.
+
 | Variable | Effect |
 |----------|--------|
 | `LOG=<target>=debug,...` | debug and trace output |
