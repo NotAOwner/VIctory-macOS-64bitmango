@@ -119,6 +119,7 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
 | `GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
 | `D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
+| `SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 
