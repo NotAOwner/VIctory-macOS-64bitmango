@@ -122,6 +122,7 @@ cargo build --profile diag -p gdkrt --features diagnostics   # target\diag\gdkrt
 | `LOG=<target>=debug,...` | debug and trace output |
 | `STACKS=20,60` | every thread's stack at those seconds |
 | `WATCH=<rva>,...` | logs a title u32 when it changes |
+| `POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `CAPTURE=<dir>` | saves presented frames (powers of two, or `CAPTURE_FRAMES=<list>`) |
