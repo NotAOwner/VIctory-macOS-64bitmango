@@ -12,6 +12,7 @@ gdkrt-core.workspace = true
 gdkrt-pe.workspace = true
 gdkrt-loader.workspace = true
 gdkrt-hle.workspace = true
+gdkrt-gpu.workspace = true
 gdkrt-shader = { workspace = true, features = ["host"] }
 gdkrt-title.workspace = true
 anyhow.workspace = true
@@ -19,6 +20,7 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+tracing.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
