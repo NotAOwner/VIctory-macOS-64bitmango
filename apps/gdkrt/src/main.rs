@@ -138,6 +138,11 @@ enum Console {
     SeriesS,
 }
 
+/// Diagnostics: the heap bytes Rust code holds, for the statistics.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[global_allocator]
+static ALLOC: gdkrt_gpu::CountingAlloc = gdkrt_gpu::CountingAlloc;
+
 fn main() -> Result<()> {
     gdkrt_core::logging::init("info");
     // The audio recorder `run` starts for `AUDIO_CAPTURE`.
