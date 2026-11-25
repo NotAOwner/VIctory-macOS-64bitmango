@@ -148,6 +148,9 @@ gdkrt run <exe> [--execute] [--unimplemented trap|zero] [--strict]
 gdkrt config
 ```
 
+`translate --jobs N` requires a positive worker count. Omit it to use the
+default worker count.
+
 Logging: `LOG=gdkrt_loader=trace,info` (a release build logs
 info and above).
 
