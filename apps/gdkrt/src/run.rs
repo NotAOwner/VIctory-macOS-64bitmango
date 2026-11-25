@@ -72,10 +72,16 @@ pub fn run(
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = gdkrt_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", gdkrt_loader::masked::summary(&masked));
+    // The file's bytes (the exe's size, 114 MB) are kept only to patch the
+    // masked stores after the mapping.
+    let patching = std::env::var("PATCH_MASKED").ok();
+    let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
     gdkrt_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = gdkrt_loader::load(&prepared, &images)?;
+    // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
+    drop(prepared);
     gdkrt_hle::runtime::set_main_image(image.base());
     gdkrt_hle::runtime::set_image_path(image.base(), exe);
     println!(
@@ -85,9 +91,9 @@ pub fn run(
     );
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`FAULT_TRACKING=1`) can run under Rosetta (#50).
-    if let Ok(which) = std::env::var("PATCH_MASKED") {
+    if let (Some(which), Some(original)) = (patching, original) {
         let wanted = gdkrt_loader::masked::wanted_from(Some(&which));
-        let n = gdkrt_loader::masked::patch(image.base() as u64, &prepared.info, &original, wanted);
+        let n = gdkrt_loader::masked::patch(image.base() as u64, image.info(), &original, wanted);
         println!("masked stores  {n} patched to plain stores");
     }
     let resolver = HleResolver::new(if strict {
