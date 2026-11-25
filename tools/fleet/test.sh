@@ -200,6 +200,19 @@ ok "signature is 12 hex" grep -Eq '^[0-9a-f]{12}$' <<< "$(jq -r '.[0].sig' <<< "
 sed 's/0x7ff3a0/0x1234/; s/left: 3/left: 9/; s|/Users/someone/src|/home/runner/work|' "$tmp/native.log" > "$tmp/other-mac.log"
 eq "same failure on another Mac gives the same signature" "$(jq -r '.[0].sig' <<< "$failures")" \
     "$(failures_json "$(parse_cargo "$tmp/other-mac.log")" native | jq -r '.[0].sig')"
+cat > "$tmp/english-os.log" << 'EOF'
+      Running unittests src/lib.rs (target/debug/deps/gdkrt_loader-0f1e2d3c4b5a6978)
+running 1 test
+test publish::tests::concurrent_publishers_do_not_share_a_staging_file ... FAILED
+failures:
+---- publish::tests::concurrent_publishers_do_not_share_a_staging_file stdout ----
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+EOF
+sed 's/Access is denied\./Accès refusé./' "$tmp/english-os.log" > "$tmp/french-os.log"
+english_sig=$(failures_json "$(parse_cargo "$tmp/english-os.log")" wine | jq -r '.[0].sig')
+french_sig=$(failures_json "$(parse_cargo "$tmp/french-os.log")" wine | jq -r '.[0].sig')
+eq "localized OS error text gives the same signature" "$english_sig" "$french_sig"
 eq "binaries json" '[{"suite":"wine","name":"gdkrt_gpu","seconds":0.52},{"suite":"wine","name":"load_probe","seconds":12},{"suite":"wine","name":"doc_gdkrt_core","seconds":0}]' "$(binaries_json "$parsed" wine)"
 eq "signature lines keep the text locally" "native/gdkrt_gpu::tests::two" "$(signature_lines "$parsed" native | head -n 1 | cut -f 2)"
 eq "topic: timeout wins" timeout "$(failure_topic "gdkrt_gpu::x" "timed out after #s")"
