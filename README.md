@@ -132,6 +132,17 @@ Read https://raw.githubusercontent.com/pragyaangaur/gdkrt-macOS/main/docs/fleet-
 
 Please read [docs/fleet-legal.md](docs/fleet-legal.md) first. You can also run the fleet by hand with `tools/fleet/fleet.sh`.
 
+## Debugging switches
+
+These need a diagnostics build (`DIAGNOSTICS=1 tools/macos/gdkrt.sh ...`) and are for chasing problems, not for playing.
+
+| Variable | What it does |
+| --- | --- |
+| `STACKS=<seconds>,...` | Prints every thread's stack at those times after start. |
+| `STACKS_FILE=<path>` | Writes those dumps to a file without taking locks, for freezes. |
+| `SKIP_TITLE_INT3=<rva>,...` | Steps over the game's own `int3` asserts at those hex RVAs and logs each one. Every other assert still stops the run. |
+| `GPU_TIMING=1` | Submits and times each GPU list on its own. |
+
 ## Where things are
 
 | Path | What it holds |
