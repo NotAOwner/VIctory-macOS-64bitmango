@@ -188,6 +188,12 @@ The game's executable holds 1130 masked stores (789 `vpmaskmovd`, 160 `vpmaskmov
 
 With every masked store patched and fault tracking on, #144 then stopped on a plain 256-bit store, `vmovups [r8+0x34], ymm0` at RVA 0x1E09B31, with the same Rosetta error. Plain stores like that are far more common than masked ones, so the scan does not look for them. Instead, an RVA in the list that the scan did not find is decoded as an unaligned 256-bit store (`vmovups`, `vmovupd` or `vmovdqu`) and redone the same way, into the stack and out with plain `mov`s. `all` and RVAs can be given together, as in `PATCH_MASKED=all,1e09b31,1e09b37`. A listed RVA that is neither kind is left alone with a warning, and so is a store shorter than the 5-byte jump.
 
+## CPU-visible tiles in reserved buffers
+
+On an M1 Max with CrossOver Wine 11.17 and D3DMetal 4.0 beta 3, a reserved buffer stayed at one GPU address as its four 64 KiB tiles were mapped and remapped. The probe reads all four CPU-written tiles on the GPU, checks that a GPU write reaches the remapped tile's CPU memory, and verifies that a tile mapped to NULL reads as zeros. The host reported tiled resources tier 2. Its file-mapping heap API returned `E_NOTIMPL` at 64 KiB, 4 MiB and 256 MiB. [Direct3D 12 tile mapping](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings)
+
+Run the probe under the D3DMetal Wine runner with `tools/macos/test-wine.sh -p gdkrt-gpu --lib inplace_probe_6_remap_cpu_visible_tiles -- --ignored --test-threads=1`.
+
 ## Host presentation size
 
 Set `PRESENT_MAX=1280x720` to cap the host presentation pass and DXGI swap chain at 720p. Smaller pictures keep their native size. The cap preserves the picture’s aspect ratio and applies after the game’s rendering and upscaling.
