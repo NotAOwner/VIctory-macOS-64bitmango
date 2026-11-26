@@ -69,6 +69,10 @@ pub(crate) struct Shader {
     /// Released after translation unless an experimental mesh/pixel pair may need it.
     #[cfg(any(windows, test))]
     container: Mutex<Vec<u8>>,
+    /// Its full BLAKE3 once the container is on disk instead
+    /// (`SPILL_SHADERS`, [`spill`]).
+    #[cfg(windows)]
+    spilled: OnceLock<[u8; 32]>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -85,12 +89,73 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| Arc::new(Shader::with_hash(stage, bytes, full)))
-        .clone()
+    let mut created = false;
+    let shader = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        shaders
+            .get_or_insert_with(HashMap::new)
+            .entry(*full.as_bytes())
+            .or_insert_with(|| {
+                created = true;
+                Arc::new(Shader::with_hash(stage, bytes, full))
+            })
+            .clone()
+    };
+    // Written outside the lock every pipeline creation takes.
+    #[cfg(windows)]
+    if created {
+        spill(&shader, full.as_bytes());
+    }
+    #[cfg(not(windows))]
+    let _ = created;
+    shader
+}
+
+/// Folder for shader containers kept on disk until translated
+/// (`SPILL_SHADERS=1`): the title passes tens of thousands of
+/// distinct containers and draws with a few hundred, and holding them all
+/// was ~700 MB of an 8 GB Mac's memory (#135).
+#[cfg(windows)]
+static SPILL_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// The file a container with BLAKE3 `full` is kept in.
+#[cfg(windows)]
+fn spill_path(dir: &std::path::Path, full: &[u8; 32]) -> std::path::PathBuf {
+    let hex = blake3::Hash::from(*full).to_hex();
+    dir.join(&hex[..2]).join(format!("{hex}.bin"))
+}
+
+/// Moves `shader`'s container to disk if spilling is on: written under a
+/// temporary name and renamed, so a file found there is whole; one already
+/// there from an earlier run is kept.
+#[cfg(windows)]
+fn spill(shader: &Shader, full: &[u8; 32]) {
+    if let Some(dir) = SPILL_DIR.get() {
+        spill_to(dir, shader, full);
+    }
+}
+
+/// [`spill`] into `dir`.
+#[cfg(windows)]
+fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+    let path = spill_path(dir, full);
+    let there = std::fs::File::open(&path).is_ok();
+    if !there {
+        let Some(shard) = path.parent() else { return };
+        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let ok = crate::make_dir(shard).is_ok()
+            && std::fs::write(&tmp, &*container).is_ok()
+            && std::fs::rename(&tmp, &path).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        *container = Vec::new();
+    } else {
+        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    }
+    let _ = shader.spilled.set(*full);
 }
 
 impl Shader {
@@ -107,6 +172,8 @@ impl Shader {
             size: bytes.len(),
             #[cfg(any(windows, test))]
             container: Mutex::new(bytes.to_vec()),
+            #[cfg(windows)]
+            spilled: OnceLock::new(),
             #[cfg(windows)]
             translated: OnceLock::new(),
         }
@@ -137,6 +204,11 @@ impl Shader {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
                 let (done, cached) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                    if container.is_empty()
+                        && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
+                    {
+                        *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+                    }
                     let done = translate(&container);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
@@ -283,6 +355,7 @@ impl Shader {
             full_hash: self.full_hash,
             size: self.size,
             container: Mutex::new(Vec::new()),
+            spilled: OnceLock::new(),
             translated: cell,
         })
     }
@@ -759,6 +832,13 @@ mod placed_uav_tests;
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    if std::env::var_os("SPILL_SHADERS").is_some_and(|v| v != "0") {
+        let spill = dir.with_file_name("shader-containers");
+        if crate::make_dir(&spill).is_ok() {
+            tracing::info!(dir = %spill.display(), "shader containers kept on disk until translated");
+            let _ = SPILL_DIR.set(spill);
+        }
+    }
     library::use_pipeline_cache(dir);
 }
 
@@ -902,6 +982,24 @@ mod tests {
             None
         });
         assert_eq!(*seen.borrow(), [("vertex", 0x1000, 7)]);
+    }
+
+    /// A spilled container leaves memory, is on disk whole, and one already
+    /// there is kept rather than written again.
+    #[cfg(windows)]
+    #[test]
+    fn spilled_containers_round_trip_through_their_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 31) as u8).collect();
+        let full = *blake3::hash(&bytes).as_bytes();
+        let s = Shader::new("pixel", &bytes);
+        spill_to(dir.path(), &s, &full);
+        assert!(s.container.lock().unwrap().is_empty(), "left memory");
+        assert_eq!(s.spilled.get(), Some(&full));
+        assert_eq!(crate::read_file(&spill_path(dir.path(), &full)).unwrap(), bytes);
+        let again = Shader::new("pixel", &bytes);
+        spill_to(dir.path(), &again, &full);
+        assert!(again.container.lock().unwrap().is_empty() && again.spilled.get() == Some(&full));
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
