@@ -164,6 +164,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `WATCH=<rva>,...` | logs a title u32 when it changes |
 | `POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `FRAME_HZ=60` | tests a 60 Hz frame interval for the runtime's flip events |
 | `CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
 | `CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `CAPTURE=<dir>` | saves presented frames (powers of two, or `CAPTURE_FRAMES=<list>`) |
