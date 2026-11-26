@@ -4150,8 +4150,12 @@ impl Host {
     ) -> Result<Presenter, (&'static str, windows::core::Error)> {
         let hwnd = match shown.or_else(title_window) {
             Some(hwnd) => hwnd,
-            None if std::env::var_os("WINDOW_SECONDARY").as_deref()
-                == Some(std::ffi::OsStr::new("1")) =>
+            None if std::env::var("WINDOW_SECONDARY").is_ok_and(|v| {
+                v == "1"
+                    || v.split_once(',').is_some_and(|(x, y)| {
+                        x.trim().parse::<i32>().is_ok() && y.trim().parse::<i32>().is_ok()
+                    })
+            }) =>
             {
                 return Err(("secondary title window unavailable", windows::core::Error::empty()));
             }
