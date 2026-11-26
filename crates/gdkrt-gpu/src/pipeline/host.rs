@@ -355,12 +355,12 @@ impl HostPipeline {
         for (s, _) in &stages {
             s.translated()?;
         }
-        // Mesh shaders whose standalone output footprint exceeds D3D12's 32 KiB
+        // Mesh shaders whose standalone output footprint exceeds Metal's 32 KiB
         // limit are re-translated together with their paired pixel shader,
         // pruning outputs the pixel shader never reads.
         let linked = mesh.filter(|_| super::link_mesh_outputs()).and_then(|ms| {
-            let bytes = gdkrt_shader::emit::mesh_output_bytes(&ms.translated()?.host.dxil)?;
-            if bytes <= gdkrt_shader::emit::MESH_OUTPUT_LIMIT {
+            let bytes = gdkrt_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)?.bytes();
+            if bytes <= gdkrt_shader::emit::METAL_MESH_OUTPUT_BYTES {
                 return None;
             }
             super::translate_linked(ms, find("pixel").map(Arc::as_ref))
