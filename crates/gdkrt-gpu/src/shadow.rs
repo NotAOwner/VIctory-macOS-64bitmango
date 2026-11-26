@@ -1299,6 +1299,31 @@ pub(crate) fn forget_read(slot: u32) {
 // shortcut: marks do not tell lists apart: a page that a withheld list and
 // another both wrote through views goes back unless the withheld list
 // declared it.
+pub(crate) const PARALLEL_REFRESH_MIN_BYTES: usize = 512 << 10;
+pub(crate) const PARALLEL_COPY_BACK_MIN_BYTES: usize = 64 << 10;
+
+fn parallel_copies_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value != Some(std::ffi::OsStr::new("0"))
+}
+
+pub(crate) fn parallel_copies_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parallel_copies_enabled_value(std::env::var_os("PARALLEL_COPIES").as_deref()))
+}
+
+/// Whether `(start, len)` ranges are pairwise disjoint.
+pub(crate) fn ranges_disjoint(ranges: &[(u64, u64)]) -> bool {
+    if ranges.len() < 2 {
+        return true;
+    }
+    let mut spans: Vec<(u64, u64)> = ranges
+        .iter()
+        .map(|&(start, len)| (start, start.saturating_add(len)))
+        .collect();
+    spans.sort_unstable();
+    spans.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
     let (mut marked, mut held) = (Vec::new(), Vec::new());
     for memory in [false, true] {
@@ -1362,9 +1387,37 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
             None => by_copy.push((copy, vec![page])),
         }
     }
-    for (copy, mut list) in by_copy {
+    for (_, list) in &mut by_copy {
         list.sort_unstable();
         list.dedup();
+    }
+    let total_bytes: usize = by_copy.iter().map(|(_, list)| list.len() * PAGE).sum();
+    let shadow_ranges: Vec<(u64, u64)> = by_copy.iter().map(|(copy, _)| copy.range()).collect();
+    if parallel_copies_enabled()
+        && by_copy.len() >= 2
+        && total_bytes >= PARALLEL_COPY_BACK_MIN_BYTES
+        && ranges_disjoint(&shadow_ranges)
+    {
+        let total_pages: usize = by_copy.iter().map(|(_, list)| list.len()).sum();
+        let total_written = std::sync::atomic::AtomicUsize::new(0);
+        crate::texture::in_parallel(by_copy.len(), |i| {
+            let (copy, list) = &by_copy[i];
+            let written = copy.copy_back_marked(list);
+            total_written.fetch_add(written, Ordering::Relaxed);
+        });
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::MarkedPages, total_pages as u64);
+            crate::copystat::add(
+                crate::copystat::C::MarkedBytes,
+                total_written.into_inner() as u64,
+            );
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (total_pages, total_written);
+        return;
+    }
+    for (copy, list) in by_copy {
         let written = copy.copy_back_marked(&list);
         #[cfg(feature = "diagnostics")]
         {
@@ -3164,5 +3217,20 @@ pub(crate) mod tests {
         }
         unregister(inner_id, base + 0x1000);
         unregister(outer_id, base);
+    }
+
+    #[test]
+    fn parallel_copies_switch_defaults_on_and_disables_with_zero() {
+        use std::ffi::OsStr;
+        assert!(parallel_copies_enabled_value(None));
+        assert!(parallel_copies_enabled_value(Some(OsStr::new("1"))));
+        assert!(!parallel_copies_enabled_value(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn ranges_disjoint_detects_overlap_and_allows_adjacent() {
+        assert!(ranges_disjoint(&[(0x1000, 0x1000), (0x2000, 0x1000)]));
+        assert!(ranges_disjoint(&[(0x2000, 0x1000), (0x1000, 0x1000)]));
+        assert!(!ranges_disjoint(&[(0x1000, 0x1500), (0x2000, 0x1000)]));
     }
 }
