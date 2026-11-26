@@ -156,6 +156,15 @@ pub fn run(
             None => println!("hang watchdog  left on: unknown build"),
         }
     }
+    // The title's output size, render scale and upscaler (`OUTPUT`,
+    // `RENDER_SCALE`, `UPSCALER`; each
+    // off without it), ported from avatarmanz/gdkrt-7900XTX.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { gdkrt_loader::resolution::apply_asked(image.base(), size) };
+    }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`FAULT_TRACKING=1`) can run under Rosetta (#50).
     if let (Some(which), Some(original)) = (patching, original) {
