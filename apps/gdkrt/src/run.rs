@@ -154,23 +154,6 @@ pub fn run(
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
-    // macOS port: the title's per-frame map data step runs as often a second
-    // as on a console (gdkrt_loader::mapdata_pace); off unless asked for.
-    let mapdata_steps = gdkrt_loader::mapdata_pace::steps_wanted(
-        std::env::var(gdkrt_loader::mapdata_pace::STEPS_SWITCH).ok().as_deref(),
-    );
-    let mapdata_paced = mapdata_steps.is_some_and(|most| {
-        match gdkrt_loader::mapdata_pace::pace(image.base() as u64, most) {
-            Ok(()) => {
-                println!("map data pace  on: the step at +0x16cd4d0 runs up to {most} times a frame, 30 a second");
-                true
-            }
-            Err(why) => {
-                println!("map data pace  not applied: {why}");
-                false
-            }
-        }
-    });
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (gdkrt_loader::upscaler_patch); `UPSCALER_PATCH=0` leaves it.
@@ -280,16 +263,14 @@ pub fn run(
     if guard_lookup {
         gdkrt_loader::probe_guard::watch();
     }
-    // macOS port: the title's map data pools and waiting list in the log
-    // (gdkrt_loader::mapdata_pace), asked for or with the pacing.
-    if mapdata_paced
-        || gdkrt_loader::mapdata_pace::watch_wanted(
-            std::env::var(gdkrt_loader::mapdata_pace::WATCH_SWITCH).ok().as_deref(),
-        )
-    {
-        match gdkrt_loader::mapdata_pace::watch(image.base() as u64, true) {
-            Ok(()) => println!("map data watch on: pools and waiting slots are logged every 5 s"),
-            Err(why) => println!("map data watch not started: {why}"),
+    // macOS port: the title's pools of buildings and objects in the log
+    // (gdkrt_loader::pool_watch); off unless asked for.
+    if gdkrt_loader::pool_watch::watch_wanted(
+        std::env::var(gdkrt_loader::pool_watch::WATCH_SWITCH).ok().as_deref(),
+    ) {
+        match gdkrt_loader::pool_watch::watch(image.base() as u64) {
+            Ok(()) => println!("pool watch     on: buildings and objects are logged every 5 s"),
+            Err(why) => println!("pool watch     not started: {why}"),
         }
     }
     #[cfg(feature = "diagnostics")]
