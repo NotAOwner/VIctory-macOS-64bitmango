@@ -263,8 +263,14 @@ struct Stats {
 
 static STATS: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
 
-fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
-    f(STATS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+fn stats<R: Default>(f: impl FnOnce(&mut Stats) -> R) -> R {
+    if !tracing::event_enabled!(tracing::Level::INFO) {
+        return R::default();
+    }
+    f(STATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default())
 }
 
 /// `bytes` of a range shaders wrote through a view did not go back into
@@ -275,7 +281,13 @@ pub(crate) fn note_withheld(bytes: u64) {
 
 /// A draw or dispatch of `pipeline` uses title memory.
 pub(crate) fn note_use(pipeline: &str) {
-    stats(|s| *s.uses.entry(pipeline.to_owned()).or_default() += 1);
+    stats(|s| {
+        if let Some(count) = s.uses.get_mut(pipeline) {
+            *count += 1;
+        } else {
+            s.uses.insert(pipeline.to_owned(), 1);
+        }
+    });
 }
 
 /// Frames presented, and the last one in which a list using title memory
@@ -638,6 +650,19 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
 mod tests {
     use super::*;
     use gdkrt_formats::pagetable::table;
+
+    #[test]
+    fn memory_stats_follow_the_frame_report_filter() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        for (filter, expected) in [("warn,gdkrt_gpu::host=info", false), ("info", true)] {
+            let subscriber =
+                tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(filter));
+            tracing::subscriber::with_default(subscriber, || {
+                assert_eq!(stats(|_| true), expected);
+            });
+        }
+    }
 
     /// Writes of lists using title memory are held back from a frame with a
     /// miss through the next one, then go back again.
