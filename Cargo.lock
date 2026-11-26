@@ -749,6 +749,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "gdkrt-formats",
+ "gdkrt-gpu",
  "gdkrt-pipeline",
  "gdkrt-shader",
  "windows",
