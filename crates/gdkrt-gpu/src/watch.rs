@@ -34,7 +34,8 @@
 //! ones (file reads, DirectStorage) open their blocks first. Memory freed
 //! and allocated again while a tracker holds it is not seen.
 //!
-//! Under Rosetta (Wine on macOS) nothing is tracked: see
+//! Under Rosetta (Wine on macOS) memory is tracked only when asked for, with
+//! the stores Rosetta cannot resume rewritten at load time: see
 //! [`fault_tracking`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,15 +44,20 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 /// Whether title writes may fault into a tracker: the guards here and the
 /// write watch of the runtime's pools (`gdkrt_hle`'s `XMemVirtualAlloc`,
-/// which Wine emulates with page protection). Not under Rosetta: it
-/// cannot resume an AVX2 masked store (`vpmaskmovd`) that faults after
-/// writing its first lanes, which happens when the store starts in
-/// writable memory and ends in a protected page; it prints `unexpectedly
-/// need to EmulateForward on a synchronous exception` and the process
-/// hangs (gdkrt-macOS issue #1). Without tracking, copies take their
-/// memory whole every time, as they do for memory that is not the
-/// runtime's. `FAULT_TRACKING=1` turns tracking on anyway, `0`
-/// turns it off. Tests keep it on: their stores do not cross pages.
+/// which Wine emulates with page protection). Every store that hits a
+/// tracked page must be resumed after the fault. Rosetta cannot resume
+/// some: it prints `unexpectedly need to EmulateForward on a synchronous
+/// exception` and the process hangs (gdkrt-macOS issue #1). On macOS 27
+/// those are AVX masked stores that start in writable memory and end in a
+/// protected page, and `vcvtps2ph` stores anywhere in one; the loader
+/// rewrites both as plain stores whenever tracking runs under Rosetta
+/// ([`stores_need_patching`]). Earlier Rosetta also stops on a plain 32-byte
+/// `vmovups` across pages (macOS 26.6, #1), and #144 hung on an M1 with
+/// both switches on, so under Rosetta tracking stays off unless
+/// `FAULT_TRACKING=1` asks for it. Without tracking, copies take
+/// their memory whole every time, as they do for memory that is not the
+/// runtime's (tens of GB per world frame, #50). `0` turns tracking off
+/// anywhere. Tests keep it on: their stores do not cross pages.
 pub fn fault_tracking() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         decide(
@@ -60,6 +66,12 @@ pub fn fault_tracking() -> bool {
         )
     });
     *ON
+}
+
+/// Whether tracking runs under Rosetta, so the stores Rosetta cannot resume
+/// after a fault must be rewritten at load time (`gdkrt_loader::masked`).
+pub fn stores_need_patching() -> bool {
+    fault_tracking() && rosetta()
 }
 
 /// `fault_tracking` from the variable's value and the default.
@@ -1150,6 +1162,19 @@ pub(crate) mod tests {
         assert!(!decide(Some("yes"), false));
         // Tests keep tracking on, under Rosetta too.
         assert!(fault_tracking() || std::env::var("FAULT_TRACKING").as_deref() == Ok("0"));
+    }
+
+    #[test]
+    fn tracking_is_opt_in_under_rosetta() {
+        // The variable decides when it is set; otherwise tracking is on
+        // except under Rosetta (`fault_tracking`'s default is `!rosetta()`).
+        assert!(decide(Some("1"), false));
+        assert!(!decide(Some("0"), true));
+        assert!(decide(None, true));
+        assert!(!decide(None, false));
+        assert!(!decide(Some("2"), false));
+        // Stores are patched exactly when tracking runs under Rosetta.
+        assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),

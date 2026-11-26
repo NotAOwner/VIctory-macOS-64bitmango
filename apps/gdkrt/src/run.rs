@@ -72,9 +72,24 @@ pub fn run(
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = gdkrt_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", gdkrt_loader::masked::summary(&masked));
+    // Under Rosetta, tracking is off unless asked for, and the stores it
+    // cannot resume are patched when it is on (`gdkrt_gpu::fault_tracking`).
+    println!(
+        "fault tracking {}",
+        if gdkrt_gpu::fault_tracking() {
+            "on"
+        } else if gdkrt_gpu::rosetta() {
+            "off (title memory copied whole; FAULT_TRACKING=1 turns it on, which also patches the stores Rosetta cannot resume)"
+        } else {
+            "off (title memory copied whole)"
+        }
+    );
     // The file's bytes (the exe's size, 114 MB) are kept only to patch the
     // masked stores after the mapping.
-    let patching = std::env::var("PATCH_MASKED").ok();
+    let patching = gdkrt_loader::masked::choice(
+        std::env::var("PATCH_MASKED").ok(),
+        gdkrt_gpu::stores_need_patching(),
+    );
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
