@@ -173,6 +173,16 @@ pub fn run(
             gdkrt_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
         println!("masked stores  {n} patched to plain stores");
     }
+    // Every other 256-bit store of the title split into 128-bit halves, from
+    // a list made offline (`cargo xtask wide-stores`): Rosetta cannot resume
+    // one that faults in its second page.
+    #[cfg(windows)]
+    if let Some(list) = std::env::var_os("PATCH_WIDE").filter(|v| !v.is_empty() && v != "0")
+    {
+        let (n, refused) =
+            gdkrt_loader::wide::patch(image.base() as u64, std::path::Path::new(&list));
+        println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
