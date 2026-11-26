@@ -98,8 +98,10 @@ The setup installs what it needs with Homebrew. It then builds the x86_64 librar
 When it says **Setup finished**, you can check that gdkrt starts:
 
 ```bash
-tools/macos/gdkrt.sh config
+tools/macos/gdkrt.sh --version
 ```
+
+Once `game_dir` in `gdkrt.toml` points at your copy of the game (below), `tools/macos/gdkrt.sh config` checks your paths too.
 
 ## Running the game
 
