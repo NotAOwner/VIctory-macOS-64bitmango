@@ -234,6 +234,10 @@ So every submission now ends with a small list that copies the submission's numb
 
 The same recovery covers GPU page faults. On an M2 Pro with macOS 27.2.1, cocobailey ran the game with #178. All 11 `gpuEvent-wine` reports from that run say `MMU interrupt` with signature 675, not the lockups with signature 579 seen in #173. The queue was replaced 8 times in 1 min 44 s, each new queue ran work, and the picture kept updating. The warning names both causes.
 
+## Deferred UAV-to-SRV transitions
+
+On D3DMetal 4.0 beta 3, a test writing and then reading a 3D texture returned some zero texels when both command lists and the consumer's transition prelude were submitted in one native call ([#242](https://github.com/pragyaangaur/gdkrt-macOS/issues/242)). `GPU_SPLIT_UAV_SRV_PRELUDE=1` starts a separate native queue call at a deferred UAV-to-SRV prelude when earlier work is already in the batch. The calls use the same queue and share one final fence wait. Each native call still has a completion mark so an incomplete earlier call reaches the existing queue recovery path. `GPU_TIMING=1` already submits each list separately and takes precedence.
+
 ## Indirect dispatches wider than 65,535 groups
 
 The title's tile passes are indirect dispatches of one group per 8x4 tile of the picture: 67,440 and 47,760 groups for its two tile classes in one frame at 2560x1440, as measured on Windows in gdkrt-7900XTX (84eae35). The console runs dispatches that wide. The argument clamp (`gdkrt-gpu/src/indirect.rs`) cut every dispatch to D3D12's limit of 65,535 groups in x, so the last tiles of such a pass, the lowest of the picture, never ran. On an M5 Pro with D3DMetal 4.0 beta 3, an indirect dispatch sent to the host as it is ran every one of its groups at 65,536, 67,440, 131,072 and 2^20 groups wide, while through the clamp each ran 65,535. Under Wine the clamp now lets dispatches up to 2^20 groups wide in x run whole (`indirect::widest`, `INDIRECT_WIDE=0` or `1` overrides); 2^20 groups in all still bound a dispatch, and other hosts keep 65,535. `a_wide_tile_pass_runs_every_group_the_host_runs` fails if a later D3DMetal stops running them.
