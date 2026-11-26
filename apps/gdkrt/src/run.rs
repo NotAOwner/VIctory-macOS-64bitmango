@@ -77,9 +77,24 @@ pub fn run(
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = gdkrt_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", gdkrt_loader::masked::summary(&masked));
+    // Under Rosetta, tracking is off unless asked for, and the stores it
+    // cannot resume are patched when it is on (`gdkrt_gpu::fault_tracking`).
+    println!(
+        "fault tracking {}",
+        if gdkrt_gpu::fault_tracking() {
+            "on"
+        } else if gdkrt_gpu::rosetta() {
+            "off (title memory copied whole; FAULT_TRACKING=1 turns it on, which also patches the stores Rosetta cannot resume)"
+        } else {
+            "off (title memory copied whole)"
+        }
+    );
     // The file's bytes (the exe's size, 114 MB) are kept only to patch the
     // masked stores after the mapping.
-    let patching = std::env::var("PATCH_MASKED").ok();
+    let patching = gdkrt_loader::masked::choice(
+        std::env::var("PATCH_MASKED").ok(),
+        gdkrt_gpu::stores_need_patching(),
+    );
     let original = patching.is_some().then_some(original);
 
     let images = cfg.cache_subdir("images")?;
@@ -94,11 +109,28 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    // clwb faults under Rosetta, an exception per write-back loop (#135).
+    // Only there, the same check fault tracking uses; `NOP_CLWB=0`
+    // turns it off and `1` turns it on elsewhere.
+    #[cfg(windows)]
+    if match std::env::var("NOP_CLWB").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => gdkrt_gpu::rosetta(),
+    } {
+        println!(
+            "clwb loops     {} made NOPs",
+            gdkrt_loader::nop_clwb_loops(image.base() as u64, image.info())
+        );
+    } else {
+        println!("clwb loops     left as they are");
+    }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`FAULT_TRACKING=1`) can run under Rosetta (#50).
     if let (Some(which), Some(original)) = (patching, original) {
         let wanted = gdkrt_loader::masked::wanted_from(Some(&which));
-        let n = gdkrt_loader::masked::patch(image.base() as u64, image.info(), &original, wanted);
+        let n =
+            gdkrt_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
         println!("masked stores  {n} patched to plain stores");
     }
     // macOS port: a way out of a title lookup that can loop forever
