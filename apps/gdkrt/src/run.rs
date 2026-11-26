@@ -411,6 +411,14 @@ pub fn run(
     gdkrt_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // macOS port: a sampling profile of the process's threads
+    // (gdkrt_gpu::profile); off unless PROFILE names a file.
+    let titled = std::iter::once((exe_name.as_ref(), image.base(), image.info().size_of_image as usize)).chain(
+        dlls.iter().map(|(name, dll)| (name.as_str(), dll.base(), dll.info().size_of_image as usize)),
+    );
+    if let Some(line) = gdkrt_gpu::profile::start(titled) {
+        println!("profile        {line}");
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
