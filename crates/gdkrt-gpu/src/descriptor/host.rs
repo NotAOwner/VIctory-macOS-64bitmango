@@ -42,6 +42,8 @@ pub(crate) struct HostHeap {
     /// taken, those given back, and where they end.
     pairs: Mutex<(u32, Vec<u32>)>,
     pairs_end: u32,
+    /// Null raw SRV for explicitly bound root descriptors. Its UAV is one slot below.
+    null_root_srv: Option<u32>,
     /// View heaps: the view-stride table translated shaders read
     /// (`gdkrt_shader::emit::VIEW_STRIDES`), a dword per title slot: the
     /// byte stride of the buffer view there, 0 for none. Mapped at the
@@ -199,7 +201,7 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let h = HostHeap {
+        let mut h = HostHeap {
             heap,
             cpu,
             step,
@@ -210,6 +212,7 @@ impl HostHeap {
             kept: Mutex::new(Paged::new((count + extra) as usize)),
             next: Mutex::new((0, vec![false; extra as usize])),
             pairs: Mutex::new((count + extra, Vec::new())),
+            null_root_srv: None,
             pairs_end: match gdkrt_shader::emit::NULL_BUFFER_VIEW {
                 null if !sampler && null > count + extra && null < total => null - 1,
                 _ => total,
@@ -234,14 +237,27 @@ impl HostHeap {
         // What shaders read instead of a slot without a buffer view where
         // they take one at a computed index (`gdkrt_shader::emit`, "Buffer
         // views at computed heap indices"): a null raw SRV, and UAV below it.
-        let null = gdkrt_shader::emit::NULL_BUFFER_VIEW;
-        if !sampler && null > count + extra && null < total {
-            h.raw_view_at(null, None, 0, 0, false);
-            h.raw_view_at(null - 1, None, 0, 0, true);
-        } else if !sampler {
-            tracing::warn!(count, total, "no room for the null buffer views: computed indices of slots without a buffer view read what is there");
+        if !sampler {
+            let fixed = gdkrt_shader::emit::NULL_BUFFER_VIEW;
+            let null = if fixed > count + extra && fixed < total {
+                Some(fixed)
+            } else {
+                tracing::warn!(count, total, "no room for the null buffer views: computed indices of slots without a buffer view read what is there");
+                // Root descriptors receive a heap index at bind time and can
+                // use a pair inside a capped heap. Keep it for the heap's life.
+                h.pair().map(|first| first + 1)
+            };
+            if let Some(srv) = null {
+                h.raw_view_at(srv, None, 0, 0, false);
+                h.raw_view_at(srv - 1, None, 0, 0, true);
+                h.null_root_srv = Some(srv);
+            }
         }
         Some(h)
+    }
+
+    pub(crate) fn null_root_view(&self, uav: bool) -> Option<u32> {
+        self.null_root_srv.map(|srv| srv - u32::from(uav))
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
