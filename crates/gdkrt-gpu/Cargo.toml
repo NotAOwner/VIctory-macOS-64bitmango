@@ -17,6 +17,7 @@ gdkrt-pipeline.workspace = true
 gdkrt-shader = { workspace = true, features = ["host"] }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tempfile.workspace = true
 
 [features]
