@@ -206,6 +206,13 @@ pub fn halves_exchange() -> bool {
     crate::mac_switches::exchange()
 }
 
+/// Whether buffer loads through a descriptor around the code's constant
+/// table read it (`gdkrt_shader::emit::Options::code_table_loads`,
+/// `CODE_TABLE_LOADS=1`; the rule is in `mac_switches`).
+pub fn code_table_loads() -> bool {
+    crate::mac_switches::code_table_loads()
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdkrt_shader::emit::Options::wide_loads`, `SHADER_OPT=64`;
 /// the rule is in `mac_switches`).
@@ -441,6 +448,16 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And buffer loads of the code's table (`CODE_TABLE_LOADS=1`);
+    // off, nothing.
+    let key = if options.code_table_loads {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"code table loads");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the form for dispatches counted in threads (the BVH builder's,
     // `BVH_BUILDER=1`); off, it adds nothing.
     let key = if options.thread_counts {
@@ -518,6 +535,7 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        code_table_loads: crate::mac_switches::code_table_loads(),
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
@@ -902,6 +920,16 @@ mod tests {
         let on = gdkrt_shader::emit::Options { thread_counts: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { thread_counts: false, ..off }));
+    }
+
+    /// Buffer loads of the code's table (`Options::code_table_loads`) change
+    /// the translation, so the cache keys on them; off, nothing changes.
+    #[test]
+    fn the_cache_keys_on_code_table_loads() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { code_table_loads: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { code_table_loads: false, ..off }));
     }
 
     fn shader() -> HostShader {
