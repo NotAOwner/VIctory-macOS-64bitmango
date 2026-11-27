@@ -169,7 +169,7 @@ pub fn run(
         }
     }
     // The title's output size, render scale and upscaler (`OUTPUT`,
-    // `RENDER_SCALE`, `UPSCALER`; each
+    // `RENDER_SCALE`, `UPSCALER`, `UI_SIZE`; each
     // off without it), ported from avatarmanz/gdkrt-7900XTX.
     #[cfg(windows)]
     if execute {
