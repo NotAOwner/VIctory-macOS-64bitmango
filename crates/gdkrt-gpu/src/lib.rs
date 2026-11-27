@@ -70,6 +70,9 @@ mod flights;
 // mac: `FLICKER_WATCH`; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod flicker;
+// mac: `PLACED_AT_ONCE=read`; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod placed_read;
 pub mod frame;
 mod hold;
 #[cfg(windows)]
