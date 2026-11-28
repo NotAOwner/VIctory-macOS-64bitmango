@@ -1219,6 +1219,10 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
                 set_dirty(c.2, true);
                 set.insert(page)
             };
+            // mac: by what and the kind of memory (`MEMORY_KINDS`).
+            if first_write {
+                crate::memory_kinds::marked(page * PAGE);
+            }
             texture |= !c.3;
             if first_write && save {
                 c.save(page);
@@ -1277,6 +1281,7 @@ impl Drop for Writing {
         if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
             g.busy.swap_remove(i);
         }
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
         changed(&mut g, self.first, self.last, false);
     }
 }
@@ -1292,6 +1297,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     g.busy.push((first, last));
+    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
     changed(&mut g, first, last, true);
     Writing { first, last }
 }
@@ -1306,6 +1312,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     // What it showed is gone already: nothing to keep.
+    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Remap);
     changed(&mut g, first, last, false);
     // Nor what it was: asked about again when next guarded.
     let gone: Vec<usize> = g.vetted.range(first..last).map(|(&p, _)| p).collect();
@@ -1354,6 +1361,7 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     }
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     let marked = g.holders.range(first..last).count() + others.iter().filter(|p| g.holders.contains_key(p)).count();
+    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Gpu);
     mark_changed(&mut g, first, last, false);
     for page in others {
         mark_changed(&mut g, page, page + 1, false);
@@ -1415,6 +1423,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     if others.iter().any(|&o| g.protected.contains(&(o / PAGE)))
         && protect(&mut g, &[page]).is_empty()
     {
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Alias);
         changed(&mut g, page, page + 1, false);
     }
 }
@@ -1514,6 +1523,7 @@ fn install() {
         // (then it is ours again, not read-only for some other reason).
         if HOLDING.with(|h| h.get()) {
             if read_only(at) {
+                let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
                 open_under_lock(at / PAGE);
                 fault(0);
                 crate::memory_kinds::faulted(at);
@@ -1525,7 +1535,10 @@ fn install() {
         IN_FAULT.with(|f| f.set(true));
         let mut g = guards();
         IN_FAULT.with(|f| f.set(false));
-        if changed(&mut g, at / PAGE, at / PAGE + 1, true) {
+        let why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
+        let opened = changed(&mut g, at / PAGE, at / PAGE + 1, true);
+        drop(why);
+        if opened {
             fault(0);
             // mac: by the kind of memory (`MEMORY_KINDS`; one load without it).
             crate::memory_kinds::faulted(at);

@@ -43,8 +43,67 @@ enum Count {
     Refreshed,
     RefreshUs,
     Back,
+    /// A copy's calls that read title memory, their bytes and time
+    /// ([`copied`]).
+    Copies,
+    CopyBytes,
+    CopyUs,
+    /// Tracker pages first marked changed since their last take, by what
+    /// marked them ([`Why`]); last, one column a reason.
+    Marked,
 }
-const COUNTS: usize = 5;
+/// [`Count::Marked`] and one column a [`Why`] after it.
+const COUNTS: usize = Count::Marked as usize + WHYS;
+
+/// What marked a tracked page changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A title write that faulted on the guard.
+    Fault,
+    /// A kernel or DirectStorage write (`crate::watch::writing`), as it
+    /// starts or ends.
+    Write,
+    /// The runtime mapped or unmapped the memory.
+    Remap,
+    /// A new mapping of the page that could not be guarded.
+    Alias,
+    /// Shaders wrote the copy (`crate::watch::notify_written`).
+    Gpu,
+    Other,
+}
+const WHYS: usize = 6;
+
+thread_local! {
+    /// What the marks this thread makes now are for ([`marking`]).
+    static WHY: std::cell::Cell<Why> = const { std::cell::Cell::new(Why::Other) };
+}
+
+/// While the result lives, the marks this thread makes count as `why`.
+pub(crate) struct Marking(Why);
+
+pub(crate) fn marking(why: Why) -> Marking {
+    Marking(WHY.with(|w| w.replace(why)))
+}
+
+impl Drop for Marking {
+    fn drop(&mut self) {
+        WHY.with(|w| w.set(self.0));
+    }
+}
+
+/// A tracker's page at `at` marked changed for the first time since its
+/// last take.
+pub(crate) fn marked(at: usize) {
+    if !on() {
+        return;
+    }
+    let why = WHY.with(std::cell::Cell::get) as usize;
+    let kind = regions()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .kind_at(at);
+    TALLY[kind][Count::Marked as usize + why].fetch_add(1, Relaxed);
+}
 
 static TALLY: [[AtomicU64; COUNTS]; KINDS] =
     [const { [const { AtomicU64::new(0) }; COUNTS] }; KINDS];
@@ -141,6 +200,16 @@ pub(crate) fn refreshed(at: usize, bytes: usize, us: u64) {
     add(at, Count::RefreshUs, us);
 }
 
+/// One read of `bytes` of title memory at `at` into a copy, of `us`.
+pub(crate) fn copied(at: usize, bytes: usize, us: u64) {
+    if !on() {
+        return;
+    }
+    add(at, Count::Copies, 1);
+    add(at, Count::CopyBytes, bytes as u64);
+    add(at, Count::CopyUs, us);
+}
+
 /// A copy-back at `at` that wrote `bytes`.
 pub(crate) fn copied_back(at: usize, bytes: usize) {
     add(at, Count::Back, bytes as u64);
@@ -181,13 +250,25 @@ pub(crate) fn log(frames: f64) {
             _ => "other".to_string(),
         };
         let per = |what: Count| c[what as usize] as f64 / frames;
+        let by = |why: Why| c[Count::Marked as usize + why as usize] as f64 / frames;
         tracing::info!(
-            "memory kinds: {name}: {:.0} write faults, {:.0} pages guarded, {:.1} MB refreshed in {:.1} ms, {:.1} MB copied back (a frame)",
+            "memory kinds: {name}: {:.0} write faults, {:.0} pages guarded, {:.1} MB refreshed in {:.1} ms, {:.1} MB copied back; \
+             tracker pages marked changed by a fault {:.0}, a kernel or DirectStorage write {:.0}, a remap {:.0}, a new mapping {:.0}, \
+             shaders {:.0}, else {:.0}; reads into copies {:.0} of {:.1} MB in {:.1} ms (a frame)",
             per(Count::Faults),
             per(Count::Guarded),
             per(Count::Refreshed) / 1e6,
             per(Count::RefreshUs) / 1e3,
             per(Count::Back) / 1e6,
+            by(Why::Fault),
+            by(Why::Write),
+            by(Why::Remap),
+            by(Why::Alias),
+            by(Why::Gpu),
+            by(Why::Other),
+            per(Count::Copies),
+            per(Count::CopyBytes) / 1e6,
+            per(Count::CopyUs) / 1e3,
         );
     }
 }

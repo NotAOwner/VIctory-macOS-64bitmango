@@ -1696,7 +1696,12 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // mac: timed by the kind of memory (`MEMORY_KINDS`).
+        let timed = crate::memory_kinds::on().then(std::time::Instant::now);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        if let Some(t) = timed {
+            crate::memory_kinds::copied(from, to - from, t.elapsed().as_micros() as u64);
+        }
         if self.has_widened.load(Ordering::Acquire) {
             self.refresh_widened(from, to);
         }
