@@ -78,7 +78,9 @@
 
 use super::*;
 
-/// mac: the clocks of a footprint's parts on the flights line.
+/// mac: `FLIGHTS_FOOTPRINT=fast|verify`: the footprint of the
+/// submission left from what the heaps' censuses keep, and the clocks of
+/// its parts.
 pub(crate) mod footprint;
 
 /// Turns the switch on for the tests, with [`super::tests::FORCED`].
@@ -457,8 +459,9 @@ pub(in crate::host) struct Footprint {
     /// addresses of those pages.
     landing: crate::flights::Landing,
     /// Copies its heaps view for unordered access (their shaders may write
-    /// them with no list declaring it).
-    written: std::collections::HashSet<usize>,
+    /// them with no list declaring it). mac: as the walk names them, or as
+    /// the censuses keep them (`FLIGHTS_FOOTPRINT=fast`).
+    written: footprint::Written,
     /// Title memory whose copies hold shader writes kept from it
     /// (`crate::memory::kept`): a refresh there drops them.
     kept: crate::flights::Spans,
@@ -554,7 +557,7 @@ impl Footprint {
         footprint::walked(&walked);
         Footprint {
             landing: crate::flights::Landing { every: left.memory, spans, others },
-            written,
+            written: footprint::Written::Walked(written),
             kept,
             upload,
         }
@@ -586,7 +589,7 @@ impl Footprint {
     /// what it lands in, and those pages' other addresses): `ranges` are
     /// what is to be refreshed.
     fn holds(&self, copy: &std::sync::Arc<crate::shadow::Shadow>, ranges: &crate::ranges::Ranges) -> bool {
-        if self.landing.every || !copy.idle() || self.written.contains(&(std::sync::Arc::as_ptr(copy) as usize)) {
+        if self.landing.every || !copy.idle() || self.written.contains(std::sync::Arc::as_ptr(copy) as usize) {
             return true;
         }
         let (start, len) = copy.range();
@@ -609,9 +612,11 @@ impl Shared {
             let started = Instant::now();
             let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
             footprint::left_locked(started.elapsed());
+            // mac: walked, or with `FLIGHTS_FOOTPRINT=fast` from
+            // what the censuses keep (`=verify`: both, the walk's taken).
             let footprint = left.as_ref().map_or_else(
                 || Footprint { landing: crate::flights::Landing { every: true, ..Default::default() }, ..Footprint::empty() },
-                Footprint::of,
+                footprint::worked_out,
             );
             drop(left);
             FOOTPRINTS[0].fetch_add(1, Relaxed);
@@ -709,7 +714,7 @@ impl Footprint {
     fn empty() -> Footprint {
         Footprint {
             landing: Default::default(),
-            written: Default::default(),
+            written: footprint::Written::Walked(Default::default()),
             kept: Default::default(),
             upload: with_reach()
                 .then(|| Mutex::new((0, crate::flights::UploadReach { every: true, ..Default::default() }))),

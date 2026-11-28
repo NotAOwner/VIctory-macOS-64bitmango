@@ -1298,6 +1298,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
     // What it showed is not what it shows now: its links go, both ways.
     let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
+    // mac: under the guard lock, as [`LINKS_MADE`] (`FLIGHTS_FOOTPRINT`).
+    if !stale.is_empty() {
+        LINKS_GONE.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     for page in stale {
         for other in g.alias_of.remove(&page).unwrap_or_default() {
             if let Some(links) = g.alias_of.get_mut(&other) {
@@ -1418,6 +1422,16 @@ static LINKS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// whether a link was made after that look.
 pub(crate) fn links_made() -> u64 {
     LINKS_MADE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// mac: remappings that took links away so far ([`title_memory_remapped`]):
+/// with [`LINKS_MADE`], what [`shown_elsewhere`] finds is the same while
+/// neither has moved (`FLIGHTS_FOOTPRINT=fast` keeps it).
+static LINKS_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// mac: [`LINKS_GONE`] now (read as [`links_made`]).
+pub(crate) fn links_gone() -> u64 {
+    LINKS_GONE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// mac: the title addresses of the pages that show a page of `ranges`

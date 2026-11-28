@@ -47,6 +47,56 @@ pub(crate) struct Viewed {
     /// mac: with `CENSUS_BATCH=1` (and the fast parts): a heap sync
     /// pass holds the updates of its slots ([`Pass`]).
     batch: bool,
+    /// mac: with `FLIGHTS_FOOTPRINT=fast|verify`
+    /// (`crate::host::unwaited::flights`): the copies viewed for unordered
+    /// access as last asked for ([`unordered_copies`]), and the generation
+    /// of that set, moved under the census lock whenever a copy comes into
+    /// it or leaves it ([`Inner::count`]).
+    copies: Option<KeptCopies>,
+}
+
+/// mac: [`Viewed::copies`].
+struct KeptCopies {
+    generation: Arc<AtomicU64>,
+    last: Mutex<Option<Arc<UavCopies>>>,
+}
+
+/// mac (`FLIGHTS_FOOTPRINT=fast|verify`): the copies a census views
+/// for unordered access, what [`written`] names, at one generation of that
+/// set: their addresses (`Arc::as_ptr`, sorted) and their whole ranges
+/// (title addresses, joined).
+pub(crate) struct UavCopies {
+    pub(crate) generation: u64,
+    pub(crate) copies: Vec<usize>,
+    pub(crate) spans: crate::flights::Spans,
+}
+
+impl UavCopies {
+    /// Of `list` (each copy's address, start and end), at `generation`.
+    fn of(generation: u64, list: &[(usize, u64, u64)]) -> UavCopies {
+        let mut copies: Vec<usize> = list.iter().map(|c| c.0).collect();
+        copies.sort_unstable();
+        copies.dedup();
+        let mut spans = crate::flights::Spans::default();
+        for &(_, start, end) in list {
+            spans.add(start as usize, end as usize);
+        }
+        spans.join();
+        UavCopies { generation, copies, spans }
+    }
+
+    /// Whether the copy at `at` (`Arc::as_ptr`) is one of them.
+    pub(crate) fn contains(&self, at: usize) -> bool {
+        self.copies.binary_search(&at).is_ok()
+    }
+}
+
+/// mac: generations of the censuses' sets of unordered copies, none given
+/// twice (a census made where another was gets another).
+static COPIES_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_gen() -> u64 {
+    COPIES_GEN.fetch_add(1, Relaxed)
 }
 
 impl Default for Viewed {
@@ -64,7 +114,21 @@ impl Viewed {
     /// A census, with the fast parts (`fast`) and passes holding updates
     /// (`batch`, only with them).
     pub(crate) fn with_batch(fast: bool, batch: bool) -> Self {
-        Viewed { inner: Mutex::new(Inner::new(fast)), fast: fast.then(Fast::default), batch: fast && batch }
+        Viewed::with_copies(fast, batch, crate::host::unwaited::flights::footprint::census_keeps())
+    }
+
+    /// mac: [`Viewed::with_batch`], keeping its unordered copies
+    /// ([`unordered_copies`]) or not (`copies`).
+    pub(crate) fn with_copies(fast: bool, batch: bool, copies: bool) -> Self {
+        let generation = copies.then(|| Arc::new(AtomicU64::new(next_gen())));
+        let mut inner = Inner::new(fast);
+        inner.uav = generation.clone().map(|generation| (HashMap::new(), generation));
+        Viewed {
+            inner: Mutex::new(inner),
+            fast: fast.then(Fast::default),
+            batch: fast && batch,
+            copies: generation.map(|generation| KeptCopies { generation, last: Mutex::new(None) }),
+        }
     }
 }
 
@@ -96,7 +160,15 @@ struct Inner {
     /// mac: with `CENSUS_FAST=1`: per slot, the ticket of the making
     /// its entry is from ([`Inner::enter`]).
     tickets: Tickets,
+    /// mac: with `FLIGHTS_FOOTPRINT=fast|verify` ([`Viewed::copies`]):
+    /// per copy with an unordered hull, its whole range (start, end); the
+    /// set's generation, given anew whenever a copy comes or goes.
+    uav: Option<KeptList>,
 }
+
+/// mac: [`Inner::uav`]: each copy's address and whole range, and the set's
+/// generation.
+type KeptList = (HashMap<usize, (u64, u64)>, Arc<AtomicU64>);
 
 impl Inner {
     fn new(fast: bool) -> Self {
@@ -109,6 +181,21 @@ impl Inner {
             ends: HashMap::new(),
             unordered: fast.then(Unordered::new),
             tickets: Tickets::default(),
+            uav: None,
+        }
+    }
+
+    /// mac ([`Inner::uav`]): the copy at `at` has an unordered hull now
+    /// (`came`) or no longer has one.
+    fn uav_copy(&mut self, at: usize, shadow: &Shadow, came: bool) {
+        if let Some((copies, generation)) = &mut self.uav {
+            if came {
+                let (start, len) = shadow.range();
+                copies.insert(at, (start, start + len));
+            } else {
+                copies.remove(&at);
+            }
+            generation.store(next_gen(), std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -166,13 +253,19 @@ impl Inner {
                         (Some(&from), Some(&to)) => Some((shadow.clone(), from, to - from, key.3, shadow.dirty_bit())),
                         _ => None,
                     };
+                    // mac: and an unordered one came or went, its copy with
+                    // it (`FLIGHTS_FOOTPRINT`, [`Inner::uav`]).
                     match hull {
                         Some(hull) => {
-                            self.hulls.insert((key.0, key.3), hull);
+                            if self.hulls.insert((key.0, key.3), hull).is_none() && key.3 {
+                                self.uav_copy(key.0, shadow, true);
+                            }
                         }
                         None => {
                             self.ends.remove(&(key.0, key.3));
-                            self.hulls.remove(&(key.0, key.3));
+                            if self.hulls.remove(&(key.0, key.3)).is_some() && key.3 {
+                                self.uav_copy(key.0, shadow, false);
+                            }
                         }
                     }
                 }
@@ -981,6 +1074,54 @@ pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) -> us
     inner.hulls.len()
 }
 
+/// mac (`FLIGHTS_FOOTPRINT=fast|verify`): what [`written`] names,
+/// as [`UavCopies`], from a census that keeps them ([`Viewed::copies`]; none
+/// for one that does not): the last answer while the set's generation has
+/// not moved (no census lock taken), else made anew from the census's own
+/// list of them under its lock (not a walk of every hull). Whether it was
+/// the last answer.
+pub(crate) fn unordered_copies(viewed: &Viewed) -> Option<(Arc<UavCopies>, bool)> {
+    let kept = viewed.copies.as_ref()?;
+    let generation = kept.generation.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(last) = kept.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| l.generation == generation) {
+        return Some((last.clone(), true));
+    }
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let (copies, generation) = inner.uav.as_ref()?;
+    // Under the lock its writers take: the generation of this list.
+    let generation = generation.load(Relaxed);
+    let list: Vec<(usize, u64, u64)> = copies.iter().map(|(&at, &(start, end))| (at, start, end)).collect();
+    drop(inner);
+    let made = Arc::new(UavCopies::of(generation, &list));
+    *kept.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(made.clone());
+    Some((made, false))
+}
+
+/// mac: [`unordered_copies`]' generation now, without the census lock
+/// (none for a census that does not keep them).
+pub(crate) fn copies_gen(viewed: &Viewed) -> Option<u64> {
+    viewed.copies.as_ref().map(|k| k.generation.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// mac: what [`written`] names, as [`UavCopies`] (generation 0), from a walk
+/// of every hull under the census lock: for a census that does not keep
+/// them, and the tests. How many hulls it looked at.
+pub(crate) fn walked_copies(viewed: &Viewed) -> (UavCopies, usize) {
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<(usize, u64, u64)> = inner
+        .hulls
+        .iter()
+        .filter(|((_, uav), _)| *uav)
+        .map(|(&(at, _), hull)| {
+            let (start, len) = hull.0.range();
+            (at, start, start + len)
+        })
+        .collect();
+    let hulls = inner.hulls.len();
+    drop(inner);
+    (UavCopies::of(0, &list), hulls)
+}
+
 /// mac: what the heap's views for unordered access reach, not the whole
 /// copies they are in ([`written`]): the union of each copy's unordered
 /// ranges (title addresses, `[from, to)`), or the copy's hull of them past
@@ -1424,6 +1565,76 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(unordered_writes(&old).is_none(), "nothing without the switch");
         assert!(!crate::under_wine() || kept > 100, "kept answers are tested: {kept}");
         drop((old, fast));
+        release();
+    }
+
+    /// mac (`FLIGHTS_FOOTPRINT=fast`): a census that keeps its
+    /// unordered copies names the copies a walk of every hull names, with
+    /// their whole ranges, after slots rewritten at random (with and
+    /// without the fast parts, at once and in batches); its last answer is
+    /// given again exactly while the set's generation has not moved.
+    #[test]
+    fn kept_unordered_copies_are_what_a_walk_names() {
+        let memory = vec![0u8; 0x3000];
+        let at = memory.as_ptr() as u64;
+        let (Some(copies), release) = three_copies(&memory) else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for fast in [false, true] {
+            let viewed = Viewed::with_copies(fast, fast, true);
+            assert!(Viewed::with_copies(fast, fast, false).copies.is_none());
+            let (mut kept, mut made, mut last) = (0, 0, None);
+            let mut batch = viewed.batch();
+            for step in 0..20_000u32 {
+                let slot = (next() % 100) as u32;
+                let seen = (step % 5 != 0).then(|| {
+                    let k = next() % 3;
+                    let from = at + 0x1000 * k + (next() % 64) * 16;
+                    // Unordered views of a copy are rare, so that its set stays.
+                    Seen::Buffer(copies[k as usize].clone(), from, 16 + next() % 256, next() % 16 == 0)
+                });
+                if next() % 2 == 0 {
+                    batch.set_seen(slot, seen);
+                } else {
+                    viewed.set_seen(slot, seen);
+                }
+                if step % 3 != 0 {
+                    continue;
+                }
+                batch.enter();
+                let now = copies_gen(&viewed).expect("kept");
+                let (answer, was_last) = unordered_copies(&viewed).expect("kept");
+                assert_eq!(answer.generation, now, "step {step}");
+                assert_eq!(was_last, last == Some(now), "step {step}: the last answer exactly while nothing moved");
+                last = Some(answer.generation);
+                let (walked, _) = walked_copies(&viewed);
+                assert_eq!((&answer.copies, &answer.spans), (&walked.copies, &walked.spans), "step {step}");
+                let mut named = Vec::new();
+                written(&viewed, |copy| named.push(Arc::as_ptr(copy) as usize));
+                named.sort_unstable();
+                assert_eq!(answer.copies, named, "step {step}");
+                if was_last {
+                    kept += 1;
+                } else {
+                    made += 1;
+                }
+            }
+            drop(batch);
+            assert!(kept > 100 && made > 10, "both ways are tested: kept {kept}, made {made}");
+        }
+        // Without the switch a census keeps none.
+        assert_eq!(
+            unordered_copies(&Viewed::new(false)).is_some(),
+            crate::host::unwaited::flights::footprint::census_keeps()
+        );
         release();
     }
 

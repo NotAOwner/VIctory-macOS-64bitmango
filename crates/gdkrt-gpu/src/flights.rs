@@ -4,7 +4,7 @@
 
 /// Title memory as ranges `[from, to)`: after [`Spans::join`], in order,
 /// none touching the next.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Spans(Vec<(usize, usize)>);
 
 impl Spans {
@@ -51,6 +51,47 @@ impl Spans {
     /// How many ranges they hold.
     pub(crate) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// mac (`FLIGHTS_FOOTPRINT=fast`): both, joined, from two that
+    /// are joined already, in one pass: what [`Spans::join`] makes of all
+    /// their ranges together.
+    pub(crate) fn union(&self, other: &Spans) -> Spans {
+        if other.0.is_empty() {
+            return self.clone();
+        }
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.0.len() + other.0.len());
+        let (mut a, mut b) = (self.0.iter().peekable(), other.0.iter().peekable());
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some(&&x), Some(&&y)) => {
+                    if x <= y {
+                        a.next();
+                        x
+                    } else {
+                        b.next();
+                        y
+                    }
+                }
+                (Some(&&x), None) => {
+                    a.next();
+                    x
+                }
+                (None, Some(&&y)) => {
+                    b.next();
+                    y
+                }
+                (None, None) => break,
+            };
+            match out.last_mut() {
+                Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+                _ => out.push(next),
+            }
+        }
+        Spans(out)
     }
 
     #[cfg(test)]
@@ -982,6 +1023,47 @@ mod tests {
         if cfg!(not(windows)) {
             assert!(seen.shared.is_none(), "{:?}", seen.shared);
         }
+    }
+
+    /// mac (`FLIGHTS_FOOTPRINT=fast`): the union of two joined sets
+    /// of spans is what joining all their ranges gives, for random ranges
+    /// that overlap, touch, nest, repeat or are empty, either side empty.
+    #[test]
+    fn the_union_of_joined_spans_is_their_join() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..2000 {
+            let mut parts = [Spans::default(), Spans::default()];
+            let mut all = Spans::default();
+            for (k, part) in parts.iter_mut().enumerate() {
+                // Some rounds leave one side empty.
+                let n = if round % 7 == k { 0 } else { next() % 30 };
+                for _ in 0..n {
+                    let at = (next() % 2000) as usize;
+                    let len = (next() % 80) as usize * usize::from(next() % 9 != 0);
+                    part.add(at, at + len);
+                    all.add(at, at + len);
+                }
+                part.join();
+            }
+            all.join();
+            assert_eq!(parts[0].union(&parts[1]), all, "round {round}");
+            assert_eq!(parts[1].union(&parts[0]), all, "round {round}, the other way");
+        }
+        let mut a = Spans::default();
+        a.add(10, 20);
+        a.join();
+        let mut b = Spans::default();
+        b.add(20, 30);
+        b.join();
+        assert_eq!(a.union(&b).ranges(), &[(10, 30)], "touching ranges are one");
+        assert_eq!(a.union(&Spans::default()), a);
+        assert_eq!(a.len(), 1);
     }
 
     #[test]
