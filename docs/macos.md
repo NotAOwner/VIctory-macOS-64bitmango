@@ -363,3 +363,15 @@ None of these changes the default. Each is read from the environment when the ga
 | `EXPOSURE_REALTIME=1` | Off by default. The auto-exposure (`PS_CalculateExposure`, `00fae01469d3945d`) steps by the time between the last two presents (clamped to 1/60 to 1 s) instead of the game's timer step, which the game clamps to 1/15 s; at our frame rates that made the eye adapt 5 to 13 times too slowly, so the white after some cuts lasted 11 to 13 s. Only that program's translation changes (its own shader cache entry); the game's timers, the rate limits and the speed stay as they are. A number of seconds instead of `1` (`0.5`) uses that step every frame, for replays and tests. Logged at start (`EXPOSURE_REALTIME=1: PS_CalculateExposure ...`). |
 
 To find what the estimate costs on the GPU in a scene, `AMBIENT_PROBE=<n>` leaves its passes out in turn, each step for `n` frame lines: nothing, the gather, the creases' shade, the reflections' hold, the keeping, the raising, every pass. The estimate's line ends with the step the frame line above it was measured with (`probe (AMBIENT_PROBE) step 1 of 7: these frames were recorded without the gather ...`), so one run gives the frame line's GPU time with and without each part. The picture changes with the steps. Each pass is also named among its list's pipelines (`[ambient estimate: gather]` and so on), so a `slow host submission` or `slow host list` line says when a slow list holds one. In a diagnostics build with `GPU_TIMING=1` and `D3D12_DRED=1`, a slow list also logs `slow list commands by kind`, since GPU timestamps read 0 under D3DMetal.
+
+## Checks against your own copy of the Microsoft GDK
+
+If you have the GDK (with its Xbox parts), three checks compare our code with Microsoft's. They only read the SDK's files where you keep them. Never copy its headers or DLLs into the repository.
+
+```bash
+GDK=".../Microsoft GDK/261000"   # your own copy
+cargo xtask gdk-slots "$GDK/xbox/include/gen9/d3d12_xs.h"   # our D3D12.X method slots beside the header's
+export GDK_BIN="$GDK/GXDK/bin/Scarlett"
+tools/macos/test-wine.sh -p gdkrt-formats --test gdk_bcpack -- --ignored --nocapture   # BCPack.dll packs, we unpack
+tools/macos/test-wine.sh -p gdkrt-hle --test gdk_xg -- --ignored --nocapture           # xg_xs.dll layouts and tiling vs ours
+```
