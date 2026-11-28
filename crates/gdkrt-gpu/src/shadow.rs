@@ -4081,8 +4081,14 @@ pub(crate) mod tests {
 
     /// A write through a distinct exact shadow patches the touched bytes of
     /// a widened element even when that shadow does not hold all 12 bytes.
+    /// The widened-view tests make shadows of the same title addresses
+    /// (from 0x1000), which the crate's widened views find by address: run
+    /// in parallel, one test's shadows were patched into another's.
+    static WIDENED_AT_0X1000: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn widened_views_patch_partial_elements_from_another_shadow() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         if host().is_none() {
             return; // no host GPU here
         }
@@ -4130,6 +4136,7 @@ pub(crate) mod tests {
     /// barriers instead of resetting earlier widened-only bytes.
     #[test]
     fn widened_views_compose_patches_across_barriers() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         use windows::core::Interface;
 
         if host().is_none() {
@@ -4391,6 +4398,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// back the direct source root SRV; it must use the composed patch path.
     #[test]
     fn widened_views_patch_an_aligned_later_shadow() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         if host().is_none() {
             return;
         }
