@@ -1047,8 +1047,11 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// 48 slots: the newest console SDK's queue has 38 (`cargo xtask
+/// gdk-slots`), and a call past the table's end would jump into whatever
+/// follows it instead of logging.
+const fn queue_table(newer: bool) -> [*const (); 48] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 48>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1058,8 +1061,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<48> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<48> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
