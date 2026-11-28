@@ -532,17 +532,32 @@ impl Shadow {
         // SAFETY: inside the mapping; only the submitting thread writes it.
         let host = unsafe { std::slice::from_raw_parts(self.data.add(from - start), n) };
         let mut title = vec![0u8; n];
+        #[cfg(test)]
+        crate::copy_back_race::hook(crate::copy_back_race::Stage::BeforeRead, from);
         if !crate::host::read_into(from as *const u8, &mut title) || title == host {
             return 0;
         }
+        #[cfg(test)]
+        crate::copy_back_race::hook(crate::copy_back_race::Stage::Read, from);
+        // mac: `COPY_BACK_RACE_COUNT`: our read's digest, and whether
+        // the page faulted since the check above found it unchanged.
+        let race = crate::copy_back_race::on().then(|| self.race_unsaved(crate::copy_back_race::Path::Memory, from, &title, host));
         {
             let _writing = crate::watch::writing(from, n);
+            if let Some((read, faulted)) = race {
+                self.race_before_write(crate::copy_back_race::Path::Memory, from, n, read, faulted);
+            }
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
         }
         crate::alias_verify::gpu_wrote(self, from, n);
+        #[cfg(test)]
+        crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, from);
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
             t.taken(&[page / PAGE]);
+            if race.is_some() {
+                self.race_after_reguard(t, &[page / PAGE], crate::copy_back_race::Path::Memory);
+            }
         }
         n
     }
@@ -970,6 +985,8 @@ impl Shadow {
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
+        // mac: `COPY_BACK_RACE_COUNT` (`crate::copy_back_race`).
+        let race = back && crate::copy_back_race::on();
         // The range's bytes before the submission: one segment's part, or
         // (`SNAPSHOT_SPANS`) spans covering it, read piece by piece.
         let before = if !spans.is_empty() {
@@ -1021,10 +1038,22 @@ impl Shadow {
                 if let Some(old) = old
                     && crate::host::read_into((start + at) as *const u8, title)
                 {
+                    #[cfg(test)]
+                    crate::copy_back_race::hook(crate::copy_back_race::Stage::Read, start + at);
+                    // mac: our read's digest, before the merge changes it; the
+                    // copy takes the title's bytes, so nothing of the page is stale.
+                    let read = race.then(|| {
+                        crate::copy_back_race::looked(crate::copy_back_race::Path::Snapshot);
+                        crate::copy_back_race::healed(std::ptr::from_ref(self) as usize, (start + at) / PAGE);
+                        crate::copy_back_race::digest(title)
+                    });
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
                     if merge_writeback(title, host, old) {
                         let _writing = crate::watch::writing(start + at, n);
+                        if let Some(read) = read {
+                            self.race_before_write(crate::copy_back_race::Path::Snapshot, start + at, n, read, false);
+                        }
                         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                         crate::alias_verify::gpu_wrote(self, start + at, n);
                         written += n;
@@ -1042,7 +1071,12 @@ impl Shadow {
             let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
             if let Some(t) = &self.tracked {
                 let whole: Vec<usize> = synced.into_iter().filter(|p| (first..last).contains(p)).collect();
+                #[cfg(test)]
+                crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, start + from);
                 t.taken(&whole);
+                if race {
+                    self.race_after_reguard(t, &whole, crate::copy_back_race::Path::Snapshot);
+                }
             }
             SNAPSHOTS[5].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -1129,13 +1163,16 @@ impl Shadow {
         }
         #[cfg(test)]
         MARKED_SPLIT.with(|taken| taken.set(Some(split)));
+        // mac: `COPY_BACK_RACE_COUNT` (`crate::copy_back_race`): what
+        // the look saw of each page, for the checks at the write and re-guard.
+        let looks = crate::copy_back_race::on().then(crate::copy_back_race::Looks::default);
         let (writes, taken) = if split {
             let parts = pages.len().div_ceil(SPLIT_MIN_PAGES / 2).min(SPLIT_PARTS);
             let each = pages.len().div_ceil(parts);
             let done: Vec<Mutex<(crate::watch::Runs, Vec<usize>)>> = (0..parts).map(|_| Mutex::default()).collect();
             crate::texture::in_parallel(parts, |k| {
                 let part = &pages[(k * each).min(pages.len())..((k + 1) * each).min(pages.len())];
-                *done[k].lock().unwrap_or_else(|e| e.into_inner()) = self.marked_pages(t, part, start, end);
+                *done[k].lock().unwrap_or_else(|e| e.into_inner()) = self.marked_pages(t, part, start, end, looks.as_ref());
             });
             let (mut writes, mut taken) = (Vec::new(), Vec::new());
             for part in done {
@@ -1145,7 +1182,7 @@ impl Shadow {
             }
             (writes, taken)
         } else {
-            self.marked_pages(t, pages, start, end)
+            self.marked_pages(t, pages, start, end, looks.as_ref())
         };
         let write = |(from, to): (usize, usize)| {
             let len = to - from;
@@ -1153,6 +1190,16 @@ impl Shadow {
             // SAFETY: this run is inside the shadow. The GPU is done and
             // widened_source keeps the merged bytes stable until the write.
             let src = unsafe { self.data.add(from - start) };
+            if let Some(looks) = &looks {
+                let mut at = from;
+                while at < to {
+                    let next = ((at / PAGE + 1) * PAGE).min(to);
+                    if let Some((Some(read), faulted)) = looks.get(at / PAGE * PAGE) {
+                        self.race_before_write(crate::copy_back_race::Path::Marked, at, next - at, read, faulted);
+                    }
+                    at = next;
+                }
+            }
             crate::host::write_mapped(from as *mut u8, src, len);
             crate::alias_verify::gpu_wrote(self, from, len);
             len
@@ -1171,8 +1218,13 @@ impl Shadow {
         } else {
             writes.into_iter().map(write).sum()
         };
+        #[cfg(test)]
+        crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, start);
         if !taken.is_empty() {
             t.taken(&taken);
+        }
+        if looks.is_some() {
+            self.race_after_reguard(t, &taken, crate::copy_back_race::Path::Marked);
         }
         written
     }
@@ -1182,12 +1234,15 @@ impl Shadow {
     /// after, with the copy's bytes), and the pages that are then equal to
     /// title memory. Pages of one copy are each looked at by one call, so
     /// calls on disjoint lists may run at once (`COPY_BACK_SPLIT`).
+    /// mac: `looks` (`COPY_BACK_RACE_COUNT`): each page read is
+    /// counted and noted there.
     fn marked_pages(
         &self,
         t: &crate::watch::Tracked,
         pages: &[usize],
         start: usize,
         end: usize,
+        looks: Option<&crate::copy_back_race::Looks>,
     ) -> (crate::watch::Runs, Vec<usize>) {
         let mut writes: crate::watch::Runs = Vec::new();
         let mut taken = Vec::new();
@@ -1214,9 +1269,19 @@ impl Shadow {
             // it (mac: with the split, one thread each page).
             let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
             title.resize(n, 0);
+            #[cfg(test)]
+            crate::copy_back_race::hook(crate::copy_back_race::Stage::BeforeRead, from);
             if !crate::host::read_into(from as *const u8, &mut title) {
                 continue;
             }
+            #[cfg(test)]
+            crate::copy_back_race::hook(crate::copy_back_race::Stage::Read, from);
+            // mac: our read's digest before the merge changes it, and whether
+            // the page faulted since the check above found it unchanged.
+            let race = looks.map(|looks| {
+                let faulted = saved.is_none() && t.changed(page / PAGE);
+                (looks, crate::copy_back_race::digest(&title), faulted)
+            });
             let differs = match &saved {
                 // The title's bytes are the copy's from before: what differs
                 // is the shaders'.
@@ -1226,6 +1291,19 @@ impl Shadow {
                     merge_writeback(&mut title, host, before)
                 }
             };
+            if let Some((looks, read, faulted)) = race {
+                // Nothing saved and different: the copy's bytes go over title
+                // memory as they are, a stale page's too (lost); else the copy
+                // took the title's bytes, or equals them.
+                crate::copy_back_race::looked(crate::copy_back_race::Path::Marked);
+                let key = std::ptr::from_ref(self) as usize;
+                if differs && saved.is_none() {
+                    crate::copy_back_race::lost_if_stale(key, from, &title, host);
+                } else {
+                    crate::copy_back_race::healed(key, page / PAGE);
+                }
+                looks.note(page, differs.then_some(read), faulted);
+            }
             if differs {
                 match writes.last_mut() {
                     Some((_, end)) if *end == from => *end = to,
@@ -1241,6 +1319,50 @@ impl Shadow {
             }
         }
         (writes, taken)
+    }
+
+    /// mac: `COPY_BACK_RACE_COUNT` ([`crate::copy_back_race`]): the
+    /// look at `[from, from + title.len())` of a page of `path` we read as
+    /// `title` and will write over with the copy's bytes `held` where nothing
+    /// was saved: counted, checked for a stale page lost, and our read's
+    /// digest with whether the page faulted since the copy-back found it
+    /// unchanged (a title write our read holds).
+    fn race_unsaved(&self, path: crate::copy_back_race::Path, from: usize, title: &[u8], held: &[u8]) -> (u64, bool) {
+        crate::copy_back_race::looked(path);
+        crate::copy_back_race::lost_if_stale(std::ptr::from_ref(self) as usize, from, title, held);
+        let faulted = self.tracked.as_ref().is_some_and(|t| t.changed(from / PAGE));
+        (crate::copy_back_race::digest(title), faulted)
+    }
+
+    /// mac: `COPY_BACK_RACE_COUNT`: our write of the copy's bytes over
+    /// `[from, from + n)` (inside one page, opened by our `writing`) is
+    /// next: whether title memory still is what we read (digest `read`).
+    fn race_before_write(&self, path: crate::copy_back_race::Path, from: usize, n: usize, read: u64, faulted: bool) {
+        let now = crate::copy_back_race::with_scratch(n, |title| {
+            crate::host::read_into(from as *const u8, title).then(|| crate::copy_back_race::digest(title))
+        });
+        crate::copy_back_race::before_write(path, read, now, faulted);
+    }
+
+    /// mac: `COPY_BACK_RACE_COUNT`: `pages` (page numbers) of `path`
+    /// were made read-only again (`Tracked::taken`): where title memory now
+    /// differs from the copy and the page is not changed, the copy is stale.
+    fn race_after_reguard(&self, t: &crate::watch::Tracked, pages: &[usize], path: crate::copy_back_race::Path) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        for &page in pages {
+            let (from, to) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+            if from >= to {
+                continue;
+            }
+            // SAFETY: inside the mapping; only the submitting thread writes it.
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
+            crate::copy_back_race::with_scratch(to - from, |title| {
+                if crate::host::read_into(from as *const u8, title) {
+                    let copy = std::ptr::from_ref(self) as usize;
+                    crate::copy_back_race::after_reguard(path, copy, from, title, held, || t.changed(page));
+                }
+            });
+        }
     }
 
     /// Whether the title wrote none of the copy's memory since the copy took
@@ -1592,6 +1714,10 @@ impl Drop for Shadow {
             let mut m = marks();
             m.owners.remove(&base);
             m.give_back(base, pages(self.start, self.len));
+        }
+        // mac: `COPY_BACK_RACE_COUNT`: its stale pages go with it.
+        if crate::copy_back_race::on() {
+            crate::copy_back_race::forget_copy(std::ptr::from_ref(self) as usize);
         }
     }
 }
@@ -1978,9 +2104,11 @@ pub(crate) fn marked_back_line(frames: f64) -> String {
         MARKED_BACK.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     format!(
         "; marked pages copied back: {compared:.0} compared, {:.1} MB written back from them, {aliased:.0} more in \
-         aliased memory told only, in {:.1} ms",
+         aliased memory told only, in {:.1} ms{}",
         bytes / 1e6,
-        us / 1e3
+        us / 1e3,
+        // mac: with `COPY_BACK_RACE_COUNT=1` only (else empty).
+        crate::copy_back_race::line(frames)
     )
 }
 
@@ -4294,6 +4422,189 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         assert_eq!(copy.copy_back_marked(&pages), 0);
         drop(copy);
+        crate::watch::tests::free(base);
+    }
+
+    /// mac: `COPY_BACK_RACE_COUNT` (`crate::copy_back_race`,
+    /// `notes/copy-back-race.md`): title writes put into a marked copy-back's
+    /// window are counted by outcome, and none without them. A write after a
+    /// page's look (at the next page's read), one before its read (it faults)
+    /// and one after the read of a page with saved bytes are reverted; writes
+    /// after the copy-back's writes leave a written page and an unwritten one
+    /// stale; the next marked copy-back of a stale page loses the title's
+    /// write. The title memory asserts show what each outcome leaves.
+    #[test]
+    fn copy_back_races_are_counted_by_outcome_on_marked_pages() {
+        use crate::copy_back_race::Stage;
+        use crate::copy_back_race::tests::{Here, counts, since};
+        let Some(host) = host() else {
+            return;
+        };
+        let n = 5;
+        let base = crate::watch::tests::pool(n);
+        let len = n * PAGE;
+        let (buffer, data) = host.shared_buffer(len as u64).unwrap();
+        // SAFETY: a live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let copy = Shadow::new(buffer, data, gpu, base as u64, len as u64);
+        let page = move |k: usize| base + k * PAGE;
+        // SAFETY: (title writes) bytes of our pool.
+        let poke = |at: usize, v: u8| unsafe { (at as *mut u8).write_volatile(v) };
+        // SAFETY: (title reads) bytes of our pool.
+        let peek = |at: usize| unsafe { (at as *const u8).read_volatile() };
+        // SAFETY: (copy reads) bytes of the copy's mapping; no submission runs.
+        let held = |at: usize| unsafe { copy.data.add(at - base).read_volatile() };
+        let changed = |at: usize| copy.tracked.as_ref().unwrap().changed(at / PAGE);
+        // SAFETY: a private allocation, untouched by the GPU.
+        unsafe { (base as *mut u8).write_bytes(0x11, len) };
+        copy.update(base, len);
+        let pages: Vec<usize> = (0..n).map(page).collect();
+        let gpu_writes = |at: usize| {
+            for k in [0, 1, 3, 4] {
+                copy.write_host((page(k) + at) as u64, &[0xa0 + k as u8]);
+            }
+        };
+        // Nothing in the window: looked at, nothing else.
+        {
+            let _here = Here::new(|_, _| {});
+            let before = counts();
+            gpu_writes(10);
+            copy.copy_back_marked(&pages);
+            assert_eq!(since(before, counts()), [5, 0, 0, 0, 0, 0, 0, 0, 0, 0], "no race");
+        }
+        // The title writes page 4 during the submission (its bytes saved).
+        copy.writing(base, len, true);
+        poke(page(4) + 40, 0x44);
+        gpu_writes(20);
+        {
+            let _here = Here::new(move |stage, at| match stage {
+                Stage::Read if at == page(2) => poke(page(1) + 30, 0x31),
+                Stage::Read if at == page(4) => poke(page(4) + 50, 0x45),
+                Stage::BeforeRead if at == page(3) => poke(page(3) + 30, 0x33),
+                Stage::Wrote => {
+                    poke(page(0) + 30, 0x30);
+                    poke(page(2) + 30, 0x32);
+                }
+                _ => {}
+            });
+            let before = counts();
+            copy.copy_back_marked(&pages);
+            // looked, reverted, stale: marked, snapshot, memory; lost.
+            assert_eq!(since(before, counts()), [5, 3, 2, 0, 0, 0, 0, 0, 0, 0], "pages 1, 3, 4 reverted, 0 and 2 stale");
+        }
+        assert_eq!(peek(page(1) + 30), 0x11, "reverted after the look");
+        assert_eq!(peek(page(3) + 30), 0x11, "reverted before the read");
+        assert_eq!((peek(page(4) + 40), peek(page(4) + 50)), (0x44, 0x11), "the saved page: reverted after the read");
+        for k in [0, 2] {
+            let at = page(k) + 30;
+            assert_eq!((peek(at), held(at), changed(at)), (0x30 + k as u8, 0x11, false), "stale, page {k}");
+        }
+        // The GPU marks page 0 again: the stale copy goes over the title's write.
+        copy.write_host((page(0) + 60) as u64, &[0xc0]);
+        {
+            let _here = Here::new(|_, _| {});
+            let before = counts();
+            copy.copy_back_marked(&[page(0)]);
+            assert_eq!(since(before, counts()), [1, 0, 0, 0, 0, 0, 0, 0, 0, 1], "lost");
+            assert_eq!((peek(page(0) + 30), peek(page(0) + 60)), (0x11, 0xc0), "the title's write is gone");
+            assert_eq!(peek(page(2) + 30), 0x32, "page 2, not marked again, keeps it");
+            assert_eq!(copy.copy_back(base, len), 0, "nothing kept to compare");
+            drop(copy);
+        }
+        crate::watch::tests::free(base);
+    }
+
+    /// mac: `COPY_BACK_RACE_COUNT`, as above, on a snapshot copy-back
+    /// (a write after a piece's read is reverted, one after the writes leaves
+    /// the page stale, and the next marked copy-back loses it) and on pages
+    /// shaders wrote at computed addresses (`Shadow::copy_back_page`: a write
+    /// before the read is reverted, one after the write leaves the page
+    /// stale, and the next copy-back of it loses it); none without a race.
+    #[test]
+    fn copy_back_races_are_counted_by_outcome_on_snapshots_and_computed_addresses() {
+        use crate::copy_back_race::Stage;
+        use crate::copy_back_race::tests::{Here, counts, since};
+        let Some(host) = host() else {
+            return;
+        };
+        let n = 4;
+        let base = crate::watch::tests::pool(n);
+        let len = n * PAGE;
+        let (buffer, data) = host.shared_buffer(len as u64).unwrap();
+        // SAFETY: a live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let copy = Shadow::new(buffer, data, gpu, base as u64, len as u64);
+        let page = move |k: usize| base + k * PAGE;
+        // SAFETY: (title writes) bytes of our pool.
+        let poke = |at: usize, v: u8| unsafe { (at as *mut u8).write_volatile(v) };
+        // SAFETY: (title reads) bytes of our pool.
+        let peek = |at: usize| unsafe { (at as *const u8).read_volatile() };
+        // SAFETY: (copy reads) bytes of the copy's mapping; no submission runs.
+        let held = |at: usize| unsafe { copy.data.add(at - base).read_volatile() };
+        let changed = |at: usize| copy.tracked.as_ref().unwrap().changed(at / PAGE);
+        // SAFETY: a private allocation, untouched by the GPU.
+        unsafe { (base as *mut u8).write_bytes(0x11, len) };
+        let snapshot_round = |at: usize| {
+            copy.update(base, len);
+            copy.writing(base, len, false);
+            for k in [0, 1, 3] {
+                copy.write_host((page(k) + at) as u64, &[0xa0 + k as u8]);
+            }
+        };
+        {
+            let _here = Here::new(|_, _| {});
+            let before = counts();
+            snapshot_round(10);
+            copy.copy_back(base, len);
+            assert_eq!(since(before, counts()), [0, 0, 0, 3, 0, 0, 0, 0, 0, 0], "no race");
+        }
+        snapshot_round(20);
+        {
+            let _here = Here::new(move |stage, at| match stage {
+                Stage::Read if at == page(1) => poke(page(1) + 30, 0x31),
+                Stage::Wrote => poke(page(0) + 30, 0x30),
+                _ => {}
+            });
+            let before = counts();
+            copy.copy_back(base, len);
+            assert_eq!(since(before, counts()), [0, 0, 0, 3, 1, 1, 0, 0, 0, 0], "page 1 reverted, 0 stale");
+        }
+        assert_eq!(peek(page(1) + 30), 0x11, "reverted");
+        assert_eq!((peek(page(0) + 30), held(page(0) + 30), changed(page(0))), (0x30, 0x11, false), "stale");
+        copy.write_host((page(0) + 60) as u64, &[0xc0]);
+        {
+            let _here = Here::new(|_, _| {});
+            let before = counts();
+            copy.copy_back_marked(&[page(0)]);
+            assert_eq!(since(before, counts()), [1, 0, 0, 0, 0, 0, 0, 0, 0, 1], "lost");
+            assert_eq!(peek(page(0) + 30), 0x11, "the title's write is gone");
+        }
+        // Computed addresses.
+        copy.write_host((page(3) + 70) as u64, &[0xd0]);
+        {
+            let _here = Here::new(move |stage, at| match stage {
+                Stage::BeforeRead if at == page(3) => poke(page(3) + 80, 0x38),
+                Stage::Wrote if at == page(3) => poke(page(3) + 90, 0x39),
+                _ => {}
+            });
+            let before = counts();
+            assert_eq!(copy.copy_back_page(page(3)), PAGE);
+            assert_eq!(since(before, counts()), [0, 0, 0, 0, 0, 0, 1, 1, 1, 0], "reverted, then stale");
+        }
+        assert_eq!(peek(page(3) + 80), 0x11, "reverted before the read");
+        assert_eq!((peek(page(3) + 90), held(page(3) + 90), changed(page(3))), (0x39, 0x11, false), "stale");
+        {
+            let _here = Here::new(|_, _| {});
+            let before = counts();
+            copy.write_host((page(3) + 100) as u64, &[0xe0]);
+            assert_eq!(copy.copy_back_page(page(3)), PAGE);
+            assert_eq!(since(before, counts()), [0, 0, 0, 0, 0, 0, 1, 0, 0, 1], "lost");
+            assert_eq!(peek(page(3) + 90), 0x11, "the title's write is gone");
+            copy.write_host((page(2) + 10) as u64, &[0xf0]);
+            assert_eq!(copy.copy_back_page(page(2)), PAGE);
+            assert_eq!(since(before, counts()), [0, 0, 0, 0, 0, 0, 2, 0, 0, 1], "no race");
+            drop(copy);
+        }
         crate::watch::tests::free(base);
     }
 
