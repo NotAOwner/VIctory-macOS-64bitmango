@@ -246,6 +246,14 @@ extern "system" fn node_count(_: This) -> u32 {
 /// confirms these slots gate it. (Init still stops later, at `+0x247a098`,
 /// where the title wants a real object of that IID — not null and not the
 /// device — so this is a probe, not a fix.)
+///
+/// The console SDK's header (`cargo xtask gdk-slots`) names the three:
+/// 0x1b8 `CreateDerivedGraphicsPipelineStateX` `(base pipeline, count,
+/// state records, iid, out)`, 0x1c8 `DeserializeGraphicsPipelineStateX`
+/// and 0x218 `DeserializeComputePipelineStateX`, and the IID is the
+/// pipeline state's (`pipeline::PIPELINE_IIDS[0]`). So the object the
+/// title wants is a pipeline: a variant of one it has, or one rebuilt from
+/// a serialized blob.
 extern "system" fn query_feature_x(
     _this: This,
     _a: usize,

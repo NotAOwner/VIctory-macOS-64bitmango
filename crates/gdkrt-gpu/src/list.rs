@@ -2149,9 +2149,10 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from the title's state flush: the console SDK's header
+/// names it `OMSetSampleMaskX`, a sample mask over a quad of pixels
+/// (`cargo xtask gdk-slots`). shortcut: ignored, so every sample is
+/// written; that is wrong only for a mask that leaves some out.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, method_470 as *const ()),
     (146, barrier_groups as *const ()),
