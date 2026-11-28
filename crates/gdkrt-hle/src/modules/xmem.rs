@@ -189,6 +189,16 @@ pub extern "system" fn XMemVirtualAlloc(
             && size.is_multiple_of(PAGE);
         gdkrt_gpu::alias_committed(at as usize, size, base.is_null(), eligible, before.as_deref());
     }
+    // mac: stage 2's counts (`notes/alias-physical-design.md`, I0;
+    // `ALIAS_PHYSICAL` set): the reservations physical pages are
+    // mapped into, and their sizes.
+    if placeholder && !at.is_null() && gdkrt_gpu::physical_counts() {
+        gdkrt_gpu::physical_reserved(at as usize, size);
+        // mac: stage 2's GPU side (`=gpu`): the reservation's pieces.
+        if gdkrt_gpu::physical_gpu_mode() {
+            gdkrt_gpu::alias_physical_reserved(at as usize, size);
+        }
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -387,7 +397,10 @@ struct Section {
     size: usize,
     /// Optional shared CPU/GPU backing. The file still supplies Wine's
     /// placeholder-view metadata.
-    #[cfg(feature = "diagnostics")]
+    ///
+    /// mac: in every build, with `ALIAS_PHYSICAL=cpu`
+    /// (`gdkrt_gpu::physical_heap`); every title view of the section's
+    /// pages is remapped onto it ([`map`]), and [`Section::whole`] is it.
     shared: Option<gdkrt_gpu::PhysicalHeap>,
     /// Our own view of the whole section, mapped the first time a
     /// DirectStorage request writes its pages and kept while the section
@@ -408,7 +421,6 @@ impl Section {
     /// The address of our view of the whole section, mapped the first time;
     /// `None` if the host would not map it.
     fn whole(&self) -> Option<usize> {
-        #[cfg(feature = "diagnostics")]
         if let Some(shared) = &self.shared {
             return Some(shared.cpu_address());
         }
@@ -424,6 +436,10 @@ impl Section {
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // mac: stage 2's counts.
+        if gdkrt_gpu::physical_counts() {
+            gdkrt_gpu::physical_section(self.size, -1);
+        }
         if let Some(&at) = self.whole.get()
             && at != 0
         {
@@ -583,10 +599,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let section = Arc::new(Section {
         handle,
         size,
-        #[cfg(feature = "diagnostics")]
         shared: gdkrt_gpu::physical_heap(size),
         whole: OnceLock::new(),
     });
+    // mac: stage 2's counts.
+    if gdkrt_gpu::physical_counts() {
+        gdkrt_gpu::physical_section(size, 1);
+    }
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -797,6 +816,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // mac: stage 2's counts (`ALIAS_PHYSICAL` set), else nothing.
+    let counting = gdkrt_gpu::physical_counts();
     let mut physical = physical();
     if !pages.is_null() {
         // SAFETY: the title passes `n` page numbers.
@@ -807,11 +828,32 @@ pub extern "system" fn XMemMapPhysicalPages(
                 .get(page)
                 .is_some_and(|slice| shows(&physical, at, slice))
         }) {
+            if counting {
+                gdkrt_gpu::physical_pages_changed([0, 0, 0, n]);
+            }
             return address;
         }
     }
+    // mac: what the call changes, read before it does (added once it has).
+    let tally = counting.then(|| {
+        if pages.is_null() {
+            return [
+                0,
+                0,
+                gdkrt_gpu::physical_mapped_in(&physical.views, base, n),
+                0,
+            ];
+        }
+        // SAFETY: the title passes `n` page numbers.
+        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+        let to = |k: usize| physical.pages.get(&pages[k]).map(|s| s.key(0));
+        gdkrt_gpu::physical_tally_call(&physical.views, Slice::key, base, n, to)
+    });
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
+        if let Some(tally) = tally {
+            gdkrt_gpu::physical_pages_changed(tally);
+        }
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
@@ -836,6 +878,9 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         }
         i += run;
+    }
+    if let Some(tally) = tally {
+        gdkrt_gpu::physical_pages_changed(tally);
     }
     address
 }
@@ -876,14 +921,33 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    // mac: stage 2's counts (`ALIAS_PHYSICAL` set), else nothing.
+    let counting = gdkrt_gpu::physical_counts();
     let mut physical = physical();
     if from != 0
         && (0..len).step_by(PAGE).all(|k| {
             slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))
         })
     {
+        if counting {
+            gdkrt_gpu::physical_pages_changed([0, 0, 0, len.div_ceil(PAGE)]);
+        }
         return true;
     }
+    // mac: what the call changes, read before it does (added once it has).
+    let tally = counting.then(|| {
+        let n = len.div_ceil(PAGE);
+        if from == 0 {
+            return [
+                0,
+                0,
+                gdkrt_gpu::physical_mapped_in(&physical.views, to, n),
+                0,
+            ];
+        }
+        let source = |k: usize| key_at(&physical, from + k * PAGE);
+        gdkrt_gpu::physical_tally_call(&physical.views, Slice::key, to, n, source)
+    });
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -896,7 +960,21 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             return false;
         }
     }
+    if let Some(tally) = tally {
+        gdkrt_gpu::physical_pages_changed(tally);
+    }
     true
+}
+
+/// mac: the key in `shown` of the page a title view shows at `at`, if any
+/// (stage 2's counts: [`slice_at`] without its clone).
+fn key_at(physical: &Physical, at: usize) -> Option<(usize, usize)> {
+    physical
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, (size, _))| at < *base + size)
+        .map(|(base, (_, s))| s.key((at - base) / PAGE))
 }
 
 /// The page a title view shows at `at`, if any.
@@ -957,21 +1035,12 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         return false;
     }
     let mapped = commit(base, len);
-    #[cfg(feature = "diagnostics")]
     let mapped = mapped
-        && slice.section.shared.as_ref().is_none_or(|shared| {
-            // SAFETY: this live view is ours. The slice will hold the
-            // backing heap until the view is unmapped.
-            let aliased = unsafe { shared.alias_view(base, slice.index * PAGE, len) };
-            if !aliased {
-                tracing::warn!(
-                    address = format_args!("{base:#x}"),
-                    len,
-                    "sharing the mapped XMem view with the host heap failed"
-                );
-            }
-            aliased
-        });
+        && slice
+            .section
+            .shared
+            .as_ref()
+            .is_none_or(|shared| view_on_heap(shared, base, slice.index, len));
     if !mapped {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
@@ -979,16 +1048,75 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     gdkrt_gpu::title_memory_remapped(base, len);
+    // mac: stage 2's counts of pages at two or more addresses, if kept.
+    let (counting, mut twice) = (gdkrt_gpu::physical_counts(), [0; 2]);
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         // Pages shown elsewhere already: guarded here too if they are there.
         gdkrt_gpu::title_memory_aliased(base + k * PAGE, shown);
         shown.push(base + k * PAGE);
+        if counting {
+            let [d, e] = gdkrt_gpu::physical_shown_delta(shown.len() - 1, shown.len());
+            twice = [twice[0] + d, twice[1] + e];
+        }
+    }
+    if counting {
+        gdkrt_gpu::physical_shown_changed(twice);
     }
     // mac: `PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages.
     gdkrt_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    // mac: stage 2's GPU side (`=gpu`): the tiles the view's pages are.
+    if gdkrt_gpu::physical_gpu_mode() {
+        let heap = slice
+            .section
+            .shared
+            .as_ref()
+            .and_then(gdkrt_gpu::PhysicalHeap::id);
+        gdkrt_gpu::alias_physical_mapped(base, len, heap, slice.index as u32);
+    }
     physical.views.insert(base, (len, slice));
     true
+}
+
+/// mac: points the title view `[base, base + len)`, just mapped from page
+/// `index` of a heap-backed section, at the heap's pages
+/// (`ALIAS_PHYSICAL=cpu`, gdkrt-macOS #275), with one retry.
+/// There is no safe fallback when both fail: the view left on the section's
+/// file would show other bytes than the heap does at the pages' other
+/// addresses and to DirectStorage. So the title's map fails, as #275's
+/// does; the first failure also goes to `crashes.log`.
+fn view_on_heap(shared: &gdkrt_gpu::PhysicalHeap, base: usize, index: usize, len: usize) -> bool {
+    #[cfg(test)]
+    let refused = || tests::REFUSE_REMAPS.with(|n| n.replace(n.get().saturating_sub(1)) > 0);
+    #[cfg(not(test))]
+    let refused = || false;
+    // SAFETY: this live view is ours. The slice will hold the backing heap
+    // until the view is unmapped.
+    let remap = || !refused() && unsafe { shared.alias_view(base, index * PAGE, len) };
+    if remap() {
+        return true;
+    }
+    let again = remap();
+    gdkrt_gpu::physical_view_remap_retried(!again);
+    if !again {
+        static FAILED: AtomicUsize = AtomicUsize::new(0);
+        let text = format!(
+            "gdkrt: ALIAS_PHYSICAL: remapping a title view of physical pages onto its section's heap failed \
+             twice (at {base:#x}, {len} bytes from page {index}); the title's XMemMapPhysicalPages or page-mapping \
+             copy fails there, since a view left on the section's file would hold other bytes than the heap at the \
+             pages' other addresses."
+        );
+        // The first ten in the log, the first in `crashes.log` too; all are
+        // counted in the physical pages line.
+        let n = FAILED.fetch_add(1, Ordering::Relaxed);
+        if n < 10 {
+            tracing::error!("{text}");
+        }
+        if n == 0 {
+            gdkrt_loader::log_crash(&text);
+        }
+    }
+    again
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1110,14 +1238,28 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         gdkrt_gpu::physical_unmapped(at);
+        // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
+        if gdkrt_gpu::physical_gpu_mode() {
+            gdkrt_gpu::alias_physical_unmapped(at, size);
+        }
+        // mac: stage 2's counts of pages at two or more addresses, if kept.
+        let (counting, mut twice) = (gdkrt_gpu::physical_counts(), [0; 2]);
         for k in 0..size / PAGE {
             let key = slice.key(k);
             if let Some(addresses) = physical.shown.get_mut(&key) {
+                let before = addresses.len();
                 addresses.retain(|&a| a != at + k * PAGE);
+                if counting {
+                    let [d, e] = gdkrt_gpu::physical_shown_delta(before, addresses.len());
+                    twice = [twice[0] + d, twice[1] + e];
+                }
                 if addresses.is_empty() {
                     physical.shown.remove(&key);
                 }
             }
+        }
+        if counting {
+            gdkrt_gpu::physical_shown_changed(twice);
         }
         gdkrt_gpu::title_memory_remapped(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
@@ -1353,6 +1495,157 @@ mod tests {
     thread_local! {
         /// Views this thread mapped for the title (`map`).
         pub(super) static MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// mac: how many of this thread's next remaps of a view onto its
+        /// section's heap fail (`view_on_heap`).
+        pub(super) static REFUSE_REMAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// mac: whether this test process runs with `ALIAS_PHYSICAL=cpu`
+    /// (with `ALIAS_BUFFERS=1` and `COPY_ORDER=split`, which
+    /// it needs): then its sections must be heap-backed, or the switch did
+    /// not take.
+    fn forced_heap() -> bool {
+        std::env::var("ALIAS_PHYSICAL")
+            .is_ok_and(|v| matches!(v.trim(), "cpu" | "gpu" | "gpu-tiles" | "gpu-single"))
+            || cfg!(feature = "diagnostics")
+                && std::env::var("PHYSICAL_TILES").as_deref() == Ok("1")
+    }
+
+    /// The heap behind `page`, if its section has one: its CPU address and
+    /// the page's offset in it.
+    fn heap_of(page: usize) -> Option<(usize, usize)> {
+        let physical = physical();
+        let slice = &physical.pages[&page];
+        let heap = slice.section.shared.as_ref()?;
+        Some((heap.cpu_address(), slice.index * PAGE))
+    }
+
+    /// mac: with `ALIAS_PHYSICAL=cpu` a page is one RAM at every
+    /// title address and in its heap: written at one, through DirectStorage's
+    /// writes or the heap, it reads the same everywhere, also after a view is
+    /// unmapped and mapped again elsewhere. (Without the switch the file's
+    /// pages are shared the same way; the heap checks are skipped.)
+    #[test]
+    fn heap_backed_pages_are_one_ram_at_every_address() {
+        let pages = allocate(2);
+        let heap = heap_of(pages[1]);
+        assert_eq!(
+            heap.is_some(),
+            forced_heap(),
+            "heap-backed exactly when the switch is on"
+        );
+        let reserve = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        let second = a.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // The GPU's page-mapping copy: page 1 at `b` too.
+        assert!(map_alias(b as u64, second as u64, PAGE as u64));
+        // Wine sees committed read-write views, as before.
+        assert_eq!(query(second).host.State, MEM_COMMIT);
+        assert_eq!(query(b).host.Protect, PAGE_READWRITE);
+        let read = |p: *mut c_void, at: usize| {
+            // SAFETY: mapped read-write.
+            unsafe { p.cast::<u8>().add(at).read_volatile() }
+        };
+        // SAFETY: mapped read-write.
+        unsafe { second.cast::<u8>().add(10).write_volatile(0x41) };
+        assert_eq!(read(b, 10), 0x41);
+        // DirectStorage: through our view of the whole section (the heap).
+        assert!(write_physical(&pages[1..], 20, &[0x42]));
+        assert_eq!((read(second, 20), read(b, 20)), (0x42, 0x42));
+        if let Some((cpu, offset)) = heap {
+            assert_eq!(
+                physical().pages[&pages[1]].section.whole(),
+                Some(cpu),
+                "whole() is the heap"
+            );
+            // SAFETY: the heap's page, mapped while the section lives.
+            unsafe {
+                assert_eq!(
+                    ((cpu + offset + 10) as *const u8).read_volatile(),
+                    0x41,
+                    "title writes land in the heap"
+                );
+                ((cpu + offset + 30) as *mut u8).write_volatile(0x43);
+            }
+            assert_eq!(
+                (read(second, 30), read(b, 30)),
+                (0x43, 0x43),
+                "heap writes show at both addresses"
+            );
+        }
+        // Unmapped at `a`: `b` still shows it. Mapped again at `a`, page 1
+        // first: the same bytes there.
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(query(a).host.State, MEM_RESERVE);
+        assert_eq!(read(b, 20), 0x42);
+        let swapped = [pages[1], pages[0]];
+        assert_eq!(XMemMapPhysicalPages(a, 2, swapped.as_ptr()), a);
+        assert_eq!((read(a, 10), read(a, 20)), (0x41, 0x42));
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u8>().add(40).write_volatile(0x44) };
+        assert_eq!(read(b, 40), 0x44);
+        for at in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// mac: a view the heap's remap refuses once is remapped at the second
+    /// try; refused twice, the title's map fails and leaves a placeholder,
+    /// with no view of the file there (`ALIAS_PHYSICAL=cpu` only).
+    #[test]
+    fn a_view_the_heap_cannot_take_fails_the_map() {
+        let pages = allocate(2);
+        if heap_of(pages[0]).is_none() {
+            eprintln!("not heap-backed (ALIAS_PHYSICAL unset): nothing to check");
+            assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+            return;
+        }
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        assert!(write_physical(&pages, 0, &[0x51]));
+        // Refused once: the retry takes it.
+        REFUSE_REMAPS.with(|n| n.set(1));
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        let first = unsafe { a.cast::<u8>().read_volatile() };
+        assert_eq!(first, 0x51, "the heap's page");
+        // Refused twice: the map fails, the address is a placeholder again.
+        let second = a.wrapping_byte_add(PAGE);
+        REFUSE_REMAPS.with(|n| n.set(2));
+        assert!(XMemMapPhysicalPages(second, 1, pages[1..].as_ptr()).is_null());
+        assert_eq!(REFUSE_REMAPS.with(std::cell::Cell::get), 0);
+        assert_eq!(query(second).host.State, MEM_RESERVE);
+        assert!(
+            !physical().views.contains_key(&(second as usize)),
+            "no view registered"
+        );
+        assert_eq!(
+            shown_at(&pages[1..]),
+            Vec::<usize>::new(),
+            "page 1 is shown nowhere"
+        );
+        // The first page is untouched; the second maps once the heap takes it.
+        assert_eq!(XMemMapPhysicalPages(second, 1, pages[1..].as_ptr()), second);
+        assert_eq!(query(a).host.State, MEM_COMMIT);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]
@@ -1437,12 +1730,14 @@ mod tests {
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         assert_eq!(n, 3);
-        #[cfg(feature = "diagnostics")]
-        if std::env::var("PHYSICAL_TILES").as_deref() == Ok("1") {
+        // mac: forced on (`ALIAS_PHYSICAL=cpu`), the test runs on a
+        // heap-backed section.
+        if forced_heap() {
             let physical = physical();
             assert!(
                 physical.pages[&pages[0]].section.shared.is_some(),
-                "the test must use shared physical pages"
+                "the test must use heap-backed physical pages (ALIAS_PHYSICAL=cpu needs \
+                 ALIAS_BUFFERS=1 and COPY_ORDER=split, under Rosetta)"
             );
         }
         // Packed into 21 bits as `number >> 4`, as the title keeps them.
@@ -1484,10 +1779,14 @@ mod tests {
         assert_eq!(others(at(a, 2)), [at(b, 1) as usize]);
         assert_eq!(others(at(b, 1)), [at(a, 2) as usize]);
         assert!(others(a).is_empty());
-        // Writes into pages (DirectStorage's) show through their views.
+        // Writes into pages (DirectStorage's) show through their views: at
+        // both addresses of the page (mac: through the heap with
+        // `ALIAS_PHYSICAL=cpu`, whose `whole()` it is).
         assert!(write_physical(&pages[2..], 1, &[9]));
         // SAFETY: mapped read-write.
         assert_eq!(unsafe { at(b, 1).cast::<u8>().add(1).read() }, 9);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at(a, 2).cast::<u8>().add(1).read() }, 9);
 
         // Unmapping the middle page keeps its neighbours.
         assert_eq!(
@@ -1527,6 +1826,137 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// mac: with `ALIAS_PHYSICAL=gpu` (and its prerequisites, under
+    /// Wine on Rosetta), xmem's reservations, maps, page-mapping copies and
+    /// unmaps reach the reservations' pieces: after a flush each title
+    /// address's tile shows its page's heap tile, an unmapped one the sink,
+    /// and an unmap's remnants keep theirs.
+    #[test]
+    fn maps_reach_the_reservations_pieces() {
+        if !gdkrt_gpu::physical_gpu_mode() {
+            eprintln!("ALIAS_PHYSICAL=gpu unset: nothing to check");
+            return;
+        }
+        let pages = allocate(3);
+        let id = physical().pages[&pages[0]]
+            .section
+            .shared
+            .as_ref()
+            .and_then(gdkrt_gpu::PhysicalHeap::id);
+        let id = id.expect("a heap of the pieces' (the GPU side on)");
+        let index = |p: usize| physical().pages[&p].index as u32;
+        let reserve = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                3 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        let at = |p: *mut c_void, k: usize| p as usize + k * PAGE;
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        // The GPU's page-mapping copy: page 2 at `b` too.
+        assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
+        assert!(gdkrt_gpu::alias_physical_flush_now());
+        for k in 0..3 {
+            assert_eq!(
+                gdkrt_gpu::alias_physical_tile_at(at(a, k)),
+                Some((id, index(pages[k]))),
+                "page {k}"
+            );
+        }
+        assert_eq!(
+            gdkrt_gpu::alias_physical_tile_at(at(b, 0)),
+            Some((id, index(pages[2])))
+        );
+        assert_eq!(
+            gdkrt_gpu::alias_physical_tile_at(at(b, 1)),
+            None,
+            "never mapped"
+        );
+        // The middle page unmapped: its tile goes to the sink; the view's
+        // remnants, mapped again, keep theirs.
+        assert_eq!(
+            XMemMapPhysicalPages(at(a, 1) as *mut c_void, 1, std::ptr::null()),
+            at(a, 1) as *mut c_void
+        );
+        assert!(gdkrt_gpu::alias_physical_flush_now());
+        assert_eq!(gdkrt_gpu::alias_physical_tile_at(at(a, 1)), None);
+        assert_eq!(
+            gdkrt_gpu::alias_physical_tile_at(at(a, 0)),
+            Some((id, index(pages[0])))
+        );
+        assert_eq!(
+            gdkrt_gpu::alias_physical_tile_at(at(a, 2)),
+            Some((id, index(pages[2])))
+        );
+        // Swapped pages over mapped ones: nulled, then mapped (unmap then map).
+        let swapped = [pages[2], pages[1], pages[0]];
+        assert_eq!(XMemMapPhysicalPages(a, 3, swapped.as_ptr()), a);
+        assert!(gdkrt_gpu::alias_physical_flush_now());
+        for k in 0..3 {
+            assert_eq!(
+                gdkrt_gpu::alias_physical_tile_at(at(a, k)),
+                Some((id, index(swapped[k]))),
+                "swapped {k}"
+            );
+        }
+        for p in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(p, 3, std::ptr::null()), p);
+        }
+        assert!(gdkrt_gpu::alias_physical_flush_now());
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// mac: stage 2's counts read what each address shows in xmem's own
+    /// views, across views and holes, before a call changes them.
+    #[test]
+    fn stage2_counts_read_what_each_address_shows() {
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            5 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        let at = |k: usize| a.wrapping_byte_add(k * PAGE);
+        let k: Vec<_> = pages.iter().map(|p| physical().pages[p].key(0)).collect();
+        assert_eq!(XMemMapPhysicalPages(at(1), 2, pages.as_ptr()), at(1));
+        assert_eq!(XMemMapPhysicalPages(at(4), 1, pages[2..].as_ptr()), at(4));
+        // Page 2 at the first address, page 1 over page 0, page 0 over
+        // page 1; then an unmap of all five.
+        let to = [k[2], k[1], k[0]];
+        let tally = |from: usize, n: usize, to: &[(usize, usize)]| {
+            let physical = physical();
+            gdkrt_gpu::physical_tally_call(&physical.views, Slice::key, from, n, |i| {
+                to.get(i).copied()
+            })
+        };
+        assert_eq!(tally(a as usize, 3, &to), [1, 2, 0, 0]);
+        assert_eq!(
+            tally(at(2) as usize, 1, &[k[1]]),
+            [0, 0, 0, 1],
+            "inside a view"
+        );
+        assert_eq!(tally(a as usize, 5, &[]), [0, 0, 3, 0]);
+        let mapped =
+            |from: usize, n: usize| gdkrt_gpu::physical_mapped_in(&physical().views, from, n);
+        assert_eq!(mapped(a as usize, 5), 3);
+        assert_eq!(mapped(at(3) as usize, 1), 0, "the hole");
+        assert_eq!(mapped(a as usize, 0), 0);
+        let swapped = [pages[2], pages[1], pages[0]];
+        assert_eq!(XMemMapPhysicalPages(a, 3, swapped.as_ptr()), a);
+        assert_eq!(mapped(a as usize, 5), 4);
+        assert_eq!(XMemMapPhysicalPages(a, 5, std::ptr::null()), a);
+        assert_eq!(mapped(a as usize, 5), 0);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]
