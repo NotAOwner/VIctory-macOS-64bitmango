@@ -1541,6 +1541,7 @@ impl Shadow {
         for (a, b) in t.untracked(from, to).into_iter().filter(|_| !early) {
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
+            self.note_whole(a, b);
             copied += self.copy(a, b);
             sync_before(a, b);
             #[cfg(feature = "diagnostics")]
@@ -1589,6 +1590,7 @@ impl Shadow {
     fn update_untracked(&self, from: usize, to: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        self.note_whole(from, to);
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         {
@@ -1673,6 +1675,22 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// mac: before `[from, to)` is copied whole, what of it changed since
+    /// its last copy (`WHOLE_CHANGED`; one load without it).
+    fn note_whole(&self, from: usize, to: usize) {
+        if !crate::whole_changed::on() {
+            return;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        // SAFETY: inside the mapping; only read here.
+        let ours = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
+        crate::whole_changed::note(ours, |buf| crate::host::read_into(from as *const u8, buf));
+    }
+
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
