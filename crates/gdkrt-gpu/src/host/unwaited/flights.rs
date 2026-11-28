@@ -78,6 +78,9 @@
 
 use super::*;
 
+/// mac: the clocks of a footprint's parts on the flights line.
+pub(crate) mod footprint;
+
 /// Turns the switch on for the tests, with [`super::tests::FORCED`].
 #[cfg(test)]
 pub(in crate::host) static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -505,16 +508,25 @@ impl Footprint {
     }
 
     fn of(left: &Left) -> Footprint {
+        // mac: each part timed and counted for the flights line
+        // (`footprint::Walked`).
+        let mut clock = footprint::Clock::start();
+        let mut walked = footprint::Walked { heaps: left.ran.heaps.len(), every: left.memory, ..Default::default() };
         let mut written = std::collections::HashSet::new();
         let mut spans = crate::flights::Spans::default();
         for heap in &left.ran.heaps {
-            crate::bindless::written(heap, |copy| {
+            let mut unordered = 0;
+            let hulls = crate::bindless::written(heap, |copy| {
+                unordered += 1;
                 if written.insert(std::sync::Arc::as_ptr(copy) as usize) {
                     let (start, len) = copy.range();
                     spans.add(start as usize, (start + len) as usize);
                 }
             });
+            walked.hulls += hulls;
+            walked.unordered += unordered;
         }
+        walked.ns[footprint::HEAPS] = clock.lap();
         for &(at, end) in &left.declared {
             spans.add(at, end);
         }
@@ -522,21 +534,30 @@ impl Footprint {
             spans.add(at as usize, (at + n) as usize);
         }
         spans.join();
+        walked.ns[footprint::JOIN] = clock.lap();
         let mut pages = Vec::new();
         crate::watch::shown_elsewhere(spans.iter(), &mut pages);
+        walked.pages = pages.len();
         let mut others = crate::flights::Spans::default();
         for page in pages {
             others.add(page, page + crate::watch::PAGE);
         }
         others.join();
-        let mut kept = crate::flights::Spans::default();
-        for (at, n) in crate::memory::kept() {
-            kept.add(at, at + n);
-        }
-        kept.join();
+        walked.ns[footprint::OTHERS] = clock.lap();
+        let kept = footprint::kept();
+        walked.ns[footprint::KEPT] = clock.lap();
         // mac: E2b only; E2c asks nothing of it for the uploads.
         let upload = with_reach().then(|| Footprint::upload_of(left));
-        Footprint { landing: crate::flights::Landing { every: left.memory, spans, others }, written, kept, upload }
+        walked.ns[footprint::UPLOAD] = clock.lap();
+        (walked.copies, walked.spans) = (written.len(), spans.len());
+        walked.distinct = footprint::distinct(&left.ran.heaps).len();
+        footprint::walked(&walked);
+        Footprint {
+            landing: crate::flights::Landing { every: left.memory, spans, others },
+            written,
+            kept,
+            upload,
+        }
     }
 
     /// Whether title memory `[at, at + len)` may change when it is finished.
@@ -586,10 +607,13 @@ impl Shared {
         self.footprint.get_or_init(|| {
             // mac: timed for the uploads' part of the flights line.
             let started = Instant::now();
-            let footprint = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(
+            let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+            footprint::left_locked(started.elapsed());
+            let footprint = left.as_ref().map_or_else(
                 || Footprint { landing: crate::flights::Landing { every: true, ..Default::default() }, ..Footprint::empty() },
                 Footprint::of,
             );
+            drop(left);
             FOOTPRINTS[0].fetch_add(1, Relaxed);
             FOOTPRINTS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             footprint
@@ -1015,9 +1039,20 @@ pub(super) fn log(frames: f64) {
          ms/frame of these finishes; of them, shader-write declarations on aliased copies {write:.1}/frame \
          ({write_ms:.1} ms waited) and title copies between aliased buffers {copy:.1}/frame ({copy_ms:.1} ms); \
          {kept:.0}/frame asks for copies the title had not written kept for after its finish (its landing may tell \
-         them){}",
-        uploads_line(frames)
+         them){}{}",
+        uploads_line(frames),
+        footprints_line(frames)
     );
+}
+
+/// mac: the footprints' clocks for the arms whose line has no clocks part
+/// (without `uploads` or `uploads2`; empty with them).
+fn footprints_line(frames: f64) -> String {
+    if with_uploads() {
+        return String::new();
+    }
+    let (_, footprints, footprint_ms) = clocks(frames);
+    format!("; footprints worked out {footprints:.1}/frame in {footprint_ms:.2} ms{}", footprint::line(frames))
 }
 
 /// The flights line's part for `FLIGHTS_WITH=alias` (empty without).
@@ -1061,6 +1096,7 @@ fn uploads2_line(frames: f64) -> String {
     let f = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1000.0 / frames;
     let (check_ms, footprints, footprint_ms) = clocks(frames);
+    let parts = footprint::line(frames);
     // Looked at: the changed ones, and those unchanged at the check that
     // were brought up after (those read beside it and told again are among
     // the changed).
@@ -1075,7 +1111,7 @@ fn uploads2_line(frames: f64) -> String {
          unchanged at the check and {told_again:.1} read beside it ({uploaded:.1} of them uploaded), kept ones \
          brought up {kept_brought:.1} ({kept_uploaded:.1} uploaded); clocks: the checks {check_ms:.2} ms/frame, the \
          landings after the finish {late_ms:.2} ms/frame, footprints worked out {footprints:.1}/frame in \
-         {footprint_ms:.2} ms; {stashed:.0}/frame asks for clean copies set aside, {made:.0} of them made after its \
+         {footprint_ms:.2} ms{parts}; {stashed:.0}/frame asks for clean copies set aside, {made:.0} of them made after its \
          finish (told) in {replay_ms:.2} ms/frame, {lost:.0} lost (0 if the rules hold)",
         checks = f(c[U2_CHECKS]),
         textures = f(c[U2_TEXTURES]),
@@ -1120,6 +1156,7 @@ fn kept_line(frames: f64) -> String {
     let per = |n: u64| if c[SAMPLED] == 0 { 0.0 } else { n as f64 / c[SAMPLED] as f64 };
     // mac: the clocks E2c added, for comparison (counts only).
     let (check_ms, footprints, footprint_ms) = clocks(frames);
+    let parts = footprint::line(frames);
     format!(
         "; uploads: of those checks, {looked:.0} textures/frame looked at ({changed:.0} changed since their last \
          upload); {met:.1}/frame kept {kept:.1} textures/frame for after its finish instead of finishing it (as it \
@@ -1129,7 +1166,7 @@ fn kept_line(frames: f64) -> String {
          changed, in {late_ms:.1} ms/frame; {anew:.1}/frame other addresses looked up again; one check in {SAMPLE} \
          ({sampled:.1}/frame): {t:.0} textures a check, {a:.0} in aliased memory, {s:.0} shown at another address \
          too; clocks: the checks {check_ms:.2} ms/frame, footprints worked out {footprints:.1}/frame in \
-         {footprint_ms:.2} ms",
+         {footprint_ms:.2} ms{parts}",
         looked = f(c[LOOKED]),
         changed = f(c[CHANGED]),
         met = f(c[KEPT_CHECKS]),

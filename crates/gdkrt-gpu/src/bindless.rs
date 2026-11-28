@@ -969,14 +969,16 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
 
 /// The copies the heap views for unordered access: what shaders that take
 /// views from the heap itself may write with no list declaring it
-/// (`crate::host::unwaited`, for a submission still running).
-pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) {
+/// (`crate::host::unwaited`, for a submission still running). mac: how many
+/// hulls it looked at (the flights line's clocks).
+pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) -> usize {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     for (shadow, _, _, uav, _) in inner.hulls.values() {
         if *uav {
             each(shadow);
         }
     }
+    inner.hulls.len()
 }
 
 /// mac: what the heap's views for unordered access reach, not the whole

@@ -48,6 +48,11 @@ impl Spans {
         self.0.iter().copied()
     }
 
+    /// How many ranges they hold.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     #[cfg(test)]
     fn ranges(&self) -> &[(usize, usize)] {
         &self.0
