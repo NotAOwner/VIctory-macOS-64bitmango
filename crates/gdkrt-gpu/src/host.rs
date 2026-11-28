@@ -2633,6 +2633,7 @@ impl Host {
                         if goes_back {
                             let written = shadow.copy_back(address, len);
                             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                            crate::memory_kinds::copied_back(address, written);
                         } else {
                             shadow.keep_writes(address, len);
                             crate::memory::note_withheld(len as u64);
@@ -2646,6 +2647,7 @@ impl Host {
                     if *goes_back {
                         let written = shadow.copy_back(address, len);
                         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                        crate::memory_kinds::copied_back(address, written);
                     } else {
                         shadow.keep_writes(address, len);
                         crate::memory::note_withheld(len as u64);
@@ -2659,6 +2661,7 @@ impl Host {
                 if *goes_back {
                     let written = shadow.copy_back(address, len);
                     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                    crate::memory_kinds::copied_back(address, written);
                 } else {
                     shadow.keep_writes(address, len);
                     crate::memory::note_withheld(len as u64);
@@ -4909,6 +4912,7 @@ impl Batch {
                     PREPARING[0].fetch_add(us, Ordering::Relaxed);
                     PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
                     REFRESH_CLOCK[2].fetch_add(us, Ordering::Relaxed);
+                    crate::memory_kinds::refreshed(from, copied, us);
                     total += copied;
                     let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                     let (_, have) = match self.current.entry(key) {
@@ -4949,6 +4953,7 @@ impl Batch {
                 PREPARING[0].fetch_add(us, Ordering::Relaxed);
                 PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
                 REFRESH_CLOCK[2].fetch_add(us, Ordering::Relaxed);
+                crate::memory_kinds::refreshed(from, copied, us);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                 // The copy's memory joins the index as its first range
@@ -5752,7 +5757,9 @@ impl Meter {
             unwaited::log(report_frames);
             // mac: the serial path's parts and waits, always.
             crate::serial_clocks::log(report_frames);
+            // mac: `WAIT_PROBE` and `MEMORY_KINDS` (nothing without them).
             crate::wait_probe::log(report_frames);
+            crate::memory_kinds::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

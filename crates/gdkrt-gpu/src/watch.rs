@@ -1010,6 +1010,7 @@ fn protect_noting(g: &mut Guards, pages: &[usize], unmapped_pages: &mut Vec<usiz
         // Before it is read-only: a fault that still finds it open writes
         // while it is open, ahead of the caller's copy.
         forget_opened(from, to);
+        crate::memory_kinds::guarded(from * PAGE, to - from);
         // SAFETY: title memory; only its protection changes.
         timed_protect(|| unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 })
     };
@@ -1515,6 +1516,7 @@ fn install() {
             if read_only(at) {
                 open_under_lock(at / PAGE);
                 fault(0);
+                crate::memory_kinds::faulted(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             fault(2);
@@ -1525,6 +1527,8 @@ fn install() {
         IN_FAULT.with(|f| f.set(false));
         if changed(&mut g, at / PAGE, at / PAGE + 1, true) {
             fault(0);
+            // mac: by the kind of memory (`MEMORY_KINDS`; one load without it).
+            crate::memory_kinds::faulted(at);
             // Every tracker holding it is marked: other threads' faults on
             // it need no lock.
             note_opened(at / PAGE);

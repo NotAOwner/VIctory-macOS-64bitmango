@@ -92,6 +92,8 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    // mac: the protection as the title asked, before the console bits go.
+    let asked = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -207,6 +209,10 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    // mac: `MEMORY_KINDS` (one load without it).
+    if !at.is_null() && gdkrt_gpu::memory_kinds() {
+        gdkrt_gpu::memory_kind_region(at as usize, size, asked, flags);
     }
     at
 }
