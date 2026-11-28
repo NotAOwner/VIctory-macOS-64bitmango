@@ -5752,6 +5752,7 @@ impl Meter {
             unwaited::log(report_frames);
             // mac: the serial path's parts and waits, always.
             crate::serial_clocks::log(report_frames);
+            crate::wait_probe::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

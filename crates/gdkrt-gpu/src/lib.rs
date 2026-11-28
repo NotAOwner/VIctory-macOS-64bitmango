@@ -144,6 +144,7 @@ mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
+mod wait_probe;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
