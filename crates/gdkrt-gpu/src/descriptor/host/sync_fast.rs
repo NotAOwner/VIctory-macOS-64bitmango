@@ -2110,7 +2110,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(host_dev.log_messages(), None);
         drop((def_heap, fast_heap));
         crate::host::release_retired();
-        release_of(title.resource)(title.resource);
     }
 
     /// One frame of `SUBMISSIONS` heap syncs per side, alternating, with
