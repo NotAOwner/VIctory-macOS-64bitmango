@@ -123,6 +123,12 @@ fn lock_staged(staged: &Mutex<Option<StagedState>>) -> MutexGuard<'_, Option<Sta
     }
 }
 
+/// Whether [`log`] shows its line: with `HEAP_SYNC_FAST=1`, or while
+/// `AB` flips it.
+fn shown() -> bool {
+    crate::mac_switches::heap_sync_fast() || crate::ab::names("HEAP_SYNC_FAST")
+}
+
 /// mac: the time of one heap sync (`crate::descriptor::sync`), whichever
 /// path it takes, so that both sides of `AB=HEAP_SYNC_FAST`
 /// show it ([`log`]); `ahead`: a round while the GPU runs.
@@ -132,8 +138,9 @@ pub(crate) struct Timed {
 }
 
 impl Timed {
-    pub(crate) fn start(ahead: bool) -> Self {
-        Timed { began: std::time::Instant::now(), ahead }
+    /// None, and nothing timed, where the line is not shown.
+    pub(crate) fn start(ahead: bool) -> Option<Self> {
+        shown().then(|| Timed { began: std::time::Instant::now(), ahead })
     }
 }
 
@@ -150,10 +157,10 @@ impl Drop for Timed {
 /// waits. Log only.
 pub(crate) fn log(frames: f64) {
     let n: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
-    let on = crate::mac_switches::heap_sync_fast();
-    if !on && !crate::ab::names("HEAP_SYNC_FAST") {
+    if !shown() {
         return;
     }
+    let on = crate::mac_switches::heap_sync_fast();
     tracing::info!(
         "heap sync fast (HEAP_SYNC_FAST={}): heap syncs {:.2} ms/frame before submissions and {:.2} ms \
          ahead; fast passes {:.1}/frame in {:.2} ms: {:.0} slots/frame looked at, {:.0} synced, {:.0} skipped as \
@@ -222,10 +229,8 @@ struct CachedView {
     /// `crate::shadow::lookup_epoch` before the lookup it was resolved (or
     /// last looked up again) from; a hit at another epoch looks it up again.
     lookup_epoch: u64,
-    /// The `crate::shadow::find` it was resolved from (address, bytes), and
-    /// whether that lookup alone decides it ([`ResolvedFresh::revalidate`]).
+    /// The `crate::shadow::find` it was resolved from (address, bytes).
     lookup: (u64, u64),
-    revalidate: bool,
     descriptor_as_data: bool,
     stride: u32,
     mark: Option<(u32, u32)>,
@@ -235,7 +240,8 @@ struct CachedView {
     seen_uav: bool,
 }
 
-/// Non-persistent pass entry for `own == true`, `widened.is_some()`, or staging
+/// Non-persistent pass entry for a view that is not cached (`own == true`, or
+/// a format the host widens, [`ResolvedFresh::cacheable`]) or staging
 /// capacity overflow (rare; empty on 99.9% of passes).
 struct OverflowEntry {
     record: [u32; 3],
@@ -369,11 +375,13 @@ impl StagedState {
 struct ResolvedFresh {
     /// The `crate::shadow::find` (address, bytes) it was resolved from.
     lookup: (u64, u64),
-    /// Whether the same copy from that lookup gives the same descriptor,
-    /// mark and census range: every view staged here but a shader view in a
-    /// format the host widens (whose widened copy is made or not apart from
-    /// the lookup, `Shadow::widened`).
-    revalidate: bool,
+    /// Whether the same copy from that lookup always gives the same
+    /// descriptor, mark and census range, so that the view may be cached:
+    /// every view but a shader view in a format the host widens. Its widened
+    /// copy may fail to be made once and be made the next time
+    /// (`Shadow::widened`), so it is resolved each time, as on the default
+    /// path.
+    cacheable: bool,
     spec: DescSpec,
     buffer: ID3D12Resource,
     raw_buffer: usize,
@@ -426,7 +434,7 @@ fn resolve_fast(view: &View, dad: bool) -> Option<ResolvedFresh> {
             let seen_len = len.min(shadow.left(address));
             Some(ResolvedFresh {
                 lookup: (address, len),
-                revalidate: true,
+                cacheable: true,
                 spec: DescSpec::Srv(desc),
                 buffer,
                 raw_buffer,
@@ -494,7 +502,7 @@ fn resolve_buffer_srv(
     let widen = (under_wine() && matches!(desc.Format.0, 6..=8))
         .then(|| widened_w(desc.Format.0))
         .flatten();
-    let revalidate = widen.is_none();
+    let cacheable = widen.is_none();
     let widened = match widen {
         Some(w) => shadow.widened(start, u64::from(count) * 12, w),
         None => None,
@@ -514,7 +522,7 @@ fn resolve_buffer_srv(
     let seen_len = len.min(shadow.left(start));
     Some(ResolvedFresh {
         lookup: (start, len),
-        revalidate,
+        cacheable,
         spec: DescSpec::Srv(desc),
         buffer,
         raw_buffer,
@@ -572,7 +580,7 @@ fn resolve_buffer_uav(
     let seen_len = len.min(shadow.left(start));
     Some(ResolvedFresh {
         lookup: (start, len),
-        revalidate: true,
+        cacheable: true,
         spec: DescSpec::Uav(desc),
         buffer,
         raw_buffer,
@@ -824,9 +832,8 @@ impl HostHeap {
                     && let Some(shadow) = cached.shadow.upgrade()
                     && Interface::as_raw(&shadow.buffer) as usize == cached.raw_buffer
                     && (cached.lookup_epoch == epoch
-                        || cached.revalidate
-                            && crate::shadow::find(cached.lookup.0, cached.lookup.1)
-                                .is_some_and(|found| Arc::ptr_eq(&found, &shadow)))
+                        || crate::shadow::find(cached.lookup.0, cached.lookup.1)
+                            .is_some_and(|found| Arc::ptr_eq(&found, &shadow)))
                 {
                     if cached.lookup_epoch != epoch {
                         cached.lookup_epoch = epoch;
@@ -868,7 +875,7 @@ impl HostHeap {
             let staged_cpu = staged_slot.map(|s| state.cpu(s));
             if let Some(cpu_dst) = staged_cpu {
                 cold_writes.push((cpu_dst, fresh.buffer.clone(), fresh.spec.clone()));
-                if !fresh.own && fresh.widened.is_none() && let Some(slot) = staged_slot {
+                if fresh.cacheable && !fresh.own && fresh.widened.is_none() && let Some(slot) = staged_slot {
                     let s_idx = state.pass_shadows.len() as u32;
                     state.pass_shadows.push(fresh.shadow);
                     state.slot_shadow_idx[slot as usize] = s_idx;
@@ -882,7 +889,6 @@ impl HostHeap {
                             shadow: Arc::downgrade(&state.pass_shadows[s_idx as usize]),
                             lookup_epoch,
                             lookup: fresh.lookup,
-                            revalidate: fresh.revalidate,
                             descriptor_as_data: dad,
                             stride: fresh.stride,
                             mark: fresh.mark,
