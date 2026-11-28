@@ -949,14 +949,25 @@ const PAGE: u64 = 64 << 10;
 ///
 /// shortcut: done ahead of work the queue still holds (counted in the frame
 /// line); queue it as an item like Signal if that count is not 0.
+///
+/// The flags (the console SDK's header, `cargo xtask gdk-slots`) are 1 "no
+/// hazard" and 2 "2 MiB pages". shortcut: pages are taken as 64 KiB
+/// whatever the flags say; a title that passes 2 is logged once, as its
+/// ranges would then map a 32nd of what it asks.
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
+    if flags & 2 != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(flags, "page mappings in 2 MiB pages, mapped as 64 KiB ones")
+        });
+    }
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
