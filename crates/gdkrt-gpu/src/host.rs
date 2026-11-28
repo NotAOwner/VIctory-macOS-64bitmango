@@ -5762,6 +5762,7 @@ impl Meter {
             crate::memory_kinds::log(report_frames);
             // mac: `WHOLE_CHANGED` (nothing without it).
             crate::whole_changed::log(report_frames);
+            crate::hot_pages::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

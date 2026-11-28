@@ -808,6 +808,8 @@ impl Tracked {
             drop(waited);
             changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
         };
+        // mac: `HOT_PAGES` (one load without it).
+        crate::hot_pages::taken(from / PAGE, to.div_ceil(PAGE), &pages);
         if pages.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -1540,6 +1542,7 @@ fn install() {
         drop(why);
         if opened {
             fault(0);
+            crate::hot_pages::faulted(at / PAGE);
             // mac: by the kind of memory (`MEMORY_KINDS`; one load without it).
             crate::memory_kinds::faulted(at);
             // Every tracker holding it is marked: other threads' faults on

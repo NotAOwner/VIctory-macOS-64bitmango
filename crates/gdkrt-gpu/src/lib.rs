@@ -147,6 +147,7 @@ mod switch;
 mod tdr;
 mod wait_probe;
 mod whole_changed;
+mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
