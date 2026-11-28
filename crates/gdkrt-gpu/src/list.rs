@@ -1354,6 +1354,8 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// the counts are threads, not groups, where the pipeline has a form for
 /// that (`draw::State::dispatch_x`).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    // mac: `SYNC_CENSUS`.
+    crate::sync_census::note(crate::sync_census::Site::DispatchX, flags, 0, 0, 0);
     #[cfg(windows)]
     state::dispatch_x(this, x, y, z, flags);
     #[cfg(not(windows))]
@@ -1613,17 +1615,22 @@ extern "system" fn depth_order(this: This, first: u64, second: u64) {
     }
 }
 
-/// Newer lists' 0x470 `(u64)`: ignored (see [`NEWER_METHODS`]). mac: its
-/// argument logged with `DEPTH_TOUCH_LOG=1` (`crate::depth_touch`),
-/// and counted with `MASK_COUNT=1` (`crate::mask_count`: the title's
-/// sample mask).
+/// `OMSetSampleMaskX(mask)`, 0x470 in newer lists (the console SDK's
+/// name): a sample mask over a quad of pixels. shortcut: ignored (every
+/// sample written; see [`NEWER_METHODS`]). mac: its argument logged with
+/// `DEPTH_TOUCH_LOG=1` (`crate::depth_touch`), counted per list
+/// with the draws under it with `MASK_COUNT=1` (`crate::mask_count`),
+/// and masks that leave samples out counted with `SYNC_CENSUS=1`.
 #[inline(never)]
-extern "system" fn method_470(this: This, value: u64) {
+extern "system" fn sample_mask_x(this: This, mask: u64) {
     if crate::mask_count::on() {
-        crate::mask_count::mask(this, value);
+        crate::mask_count::mask(this, mask);
     }
     if crate::depth_touch::on() {
-        crate::depth_touch::raw(crate::depth_touch::Kind::Method470, this, value, 0);
+        crate::depth_touch::raw(crate::depth_touch::Kind::Method470, this, mask, 0);
+    }
+    if mask != u64::MAX {
+        crate::sync_census::note(crate::sync_census::Site::SampleMask, mask as u32, (mask >> 32) as u32, 0, 0);
     }
 }
 
@@ -2167,7 +2174,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// (`cargo xtask gdk-slots`). shortcut: ignored, so every sample is
 /// written; that is wrong only for a mask that leaves some out.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, method_470 as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

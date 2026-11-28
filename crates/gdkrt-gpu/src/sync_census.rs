@@ -16,6 +16,13 @@
 //!   is counted with both flags as `0xffffffff`.
 //! - `ExecuteCommandLists2X`: flags 1 "no switch buffer", 2 "chain
 //!   segments"; the second value is whether a frame token came with it.
+//! - `CopyPageMappingsBatchX`: flags 1 "no hazard", 2 "2 MiB pages"; the
+//!   second value is whether the queue held work then, and the time is
+//!   what settling the work left to the GPU took first.
+//! - `DispatchX`: its flags. `OMSetSampleMaskX`: masks other than all
+//!   ones, low and high halves (ignored, so every sample is written).
+//! - Device slots 0x1b8, 0x1c8 and 0x218 (derived and deserialized
+//!   pipelines, answered `E_NOTIMPL`): the slot.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -32,6 +39,10 @@ pub(crate) enum Site {
     Write32,
     Write64,
     Execute2,
+    PageMappings,
+    DispatchX,
+    SampleMask,
+    DeviceQuery,
 }
 
 /// The size the header gives for "all memory".
@@ -60,6 +71,8 @@ struct Tally {
     all: u64,
     /// Bytes the ranged calls named (all-memory ones left out).
     bytes: u64,
+    /// Microseconds the calls took ([`note_us`]).
+    us: u64,
 }
 
 #[derive(Default)]
@@ -93,11 +106,16 @@ impl Census {
             }
             let line = lines.last_mut().expect("pushed above");
             line.push_str(&format!(
-                " [{a:#x} {b:#x}] {} calls ({} ranged, {:.1} MB; {} all memory)",
+                " [{a:#x} {b:#x}] {} calls ({} ranged, {:.1} MB; {} all memory{})",
                 t.calls,
                 t.ranged,
                 t.bytes as f64 / 1e6,
-                t.all
+                t.all,
+                if t.us > 0 {
+                    format!("; {:.1} ms", t.us as f64 / 1e3)
+                } else {
+                    String::new()
+                }
             ));
         }
         lines
@@ -108,6 +126,15 @@ static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 
 /// Counts one call; logs and starts again every [`EVERY`].
 pub(crate) fn note(site: Site, a: u32, b: u32, base: u64, size: u64) {
+    note_with(site, a, b, base, size, 0);
+}
+
+/// Counts one call that took `us` microseconds.
+pub(crate) fn note_us(site: Site, a: u32, b: u32, us: u64) {
+    note_with(site, a, b, 0, 0, us);
+}
+
+fn note_with(site: Site, a: u32, b: u32, base: u64, size: u64, us: u64) {
     if !on() {
         return;
     }
@@ -116,6 +143,9 @@ pub(crate) fn note(site: Site, a: u32, b: u32, base: u64, size: u64) {
     let now = Instant::now();
     let since = *c.since.get_or_insert(now);
     c.add(site, a, b, base, size);
+    if let Some(t) = c.tallies.get_mut(&(site, a, b)) {
+        t.us += us;
+    }
     if now.duration_since(since) >= EVERY {
         for line in c.lines() {
             tracing::info!("sync census (10 s) {line}");
@@ -166,7 +196,8 @@ mod tests {
                 calls: 3,
                 ranged: 2,
                 all: 1,
-                bytes: 0x3000
+                bytes: 0x3000,
+                us: 0
             }
         );
         let lines = c.lines();

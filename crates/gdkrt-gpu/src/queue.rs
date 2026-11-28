@@ -984,7 +984,18 @@ extern "system" fn copy_page_mappings(
     // The queue's work before it has run: what it owes title memory goes
     // where the pages still are.
     #[cfg(windows)]
-    unwaited::settle(unwaited::By::Mapping);
+    {
+        // mac: the flags, and the settle's time (`SYNC_CENSUS`).
+        let held = crate::sync_census::on() && held().holds_work(this as usize);
+        let started = std::time::Instant::now();
+        unwaited::settle(unwaited::By::Mapping);
+        crate::sync_census::note_us(
+            crate::sync_census::Site::PageMappings,
+            flags,
+            held.into(),
+            started.elapsed().as_micros() as u64,
+        );
+    }
     #[cfg(not(windows))]
     let _ = this;
     let batches = (count > 0).then(|| {
