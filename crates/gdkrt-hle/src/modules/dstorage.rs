@@ -169,14 +169,39 @@ extern "system" fn create_status_array(
 }
 
 /// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// name), plus the queue's options, which the title sets to 1.
+/// The console SDK's header: bit 0 is "auto-submit disabled", so the queue
+/// waits for the title's Submit instead of submitting itself half full
+/// (honoured with [`options_on`]).
 #[repr(C)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    options: u64,
+}
+
+/// [`QueueDesc::options`]: the queue submits only at the title's Submit.
+const AUTO_SUBMIT_DISABLED: u64 = 1;
+
+/// mac: `DSTORAGE_OPTIONS=1` (off by default): a queue created
+/// with auto-submit disabled is not submitted half full, only at the
+/// title's Submit (and when it is full while the title waits to enqueue,
+/// which it could not get out of otherwise). Without it every queue
+/// submits itself half full, holding back its reads into physical pages,
+/// whose page lists the title may not have written yet.
+fn options_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DSTORAGE_OPTIONS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "DSTORAGE_OPTIONS=1: DirectStorage queues created with auto-submit disabled wait for the title's Submit"
+            );
+        }
+        on
+    })
 }
 
 extern "system" fn create_queue(
@@ -195,7 +220,7 @@ extern "system" fn create_queue(
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.options,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -205,7 +230,8 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.auto_submit = auto_submits(options_on(), desc.options);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -379,6 +405,12 @@ fn order_on() -> bool {
     })
 }
 
+/// Whether a queue created with `options` submits itself half full;
+/// `honoured`: [`options_on`].
+fn auto_submits(honoured: bool, options: u64) -> bool {
+    !(honoured && options & AUTO_SUBMIT_DISABLED != 0)
+}
+
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
@@ -402,6 +434,9 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Whether the queue submits itself half full (unless the title
+    /// disabled that, [`options_on`]).
+    auto_submit: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -691,6 +726,7 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            auto_submit: true,
         }
     }
 
@@ -880,6 +916,15 @@ fn queue(this: QueueRef, command: Command) {
             }
             lanes.submit(id);
             scheduler.work.notify_all();
+        } else if !lane.auto_submit && !lane.unsubmitted.is_empty() {
+            // mac: full of requests that wait for a Submit the title cannot
+            // make while it waits here (`DSTORAGE_OPTIONS`).
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("dstorage: a full queue with auto-submit disabled submitted before the title's Submit");
+            }
+            lanes.submit(id);
+            scheduler.work.notify_all();
         }
         lanes = scheduler
             .finished
@@ -890,7 +935,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
         lanes.submit_as(id, false);
         scheduler.work.notify_all();
@@ -1279,7 +1324,7 @@ mod tests {
             capacity: 0x80,
             priority: 0,
             name: c"test".as_ptr(),
-            unknown: 1,
+            options: 1,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -1358,7 +1403,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source), 0x20);
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
-        assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+        assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
     }
 
     #[test]
@@ -1449,6 +1494,14 @@ mod tests {
     }
 
     #[test]
+    fn only_an_honoured_option_stops_a_queue_submitting_itself() {
+        assert!(auto_submits(false, AUTO_SUBMIT_DISABLED));
+        assert!(auto_submits(true, 0));
+        assert!(auto_submits(true, 2));
+        assert!(!auto_submits(true, AUTO_SUBMIT_DISABLED));
+    }
+
+    #[test]
     fn half_a_queue_submits_itself() {
         let (_dir, file) = file_with(&pattern(64));
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
@@ -1458,7 +1511,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"small".as_ptr(),
-            unknown: 1,
+            options: 1,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -1904,7 +1957,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"pages".as_ptr(),
-            unknown: 1,
+            options: 1,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
