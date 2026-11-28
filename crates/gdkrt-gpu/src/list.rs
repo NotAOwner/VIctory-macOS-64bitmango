@@ -1461,13 +1461,12 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// owns until it is reset, which the CPU writes and the GPU reads at the
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+/// `E_NOTIMPL` as a pointer). Both arguments are 32-bit (the console SDK's
+/// `AllocateFromCommandAllocatorX`, `cargo xtask gdk-slots`): the high
+/// halves of their registers are whatever the caller left there.
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -2965,6 +2964,15 @@ void main(uint3 g : SV_GroupID) {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
+        // A caller passing 32-bit arguments leaves the registers' high
+        // halves as they were: they are not part of the size or alignment.
+        // SAFETY: on x64 a u32 argument takes the whole register, so this is
+        // how a caller with stale high halves reaches the function.
+        let narrow: extern "system" fn(This, u32, u32) -> *mut u8 = allocate_upload;
+        let dirty: extern "system" fn(This, u64, u64) -> *mut u8 =
+            unsafe { std::mem::transmute(narrow) };
+        let q = dirty(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100);
+        assert!(!q.is_null() && (q as usize).is_multiple_of(0x100));
         assert_eq!(reset(list, allocator, null), S_OK);
         assert!(
             // SAFETY: the list is ours.
