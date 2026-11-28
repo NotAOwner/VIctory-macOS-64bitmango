@@ -118,6 +118,32 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS and FreeType, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds gdkrt. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
+## Controls
+
+Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboard drives one stand-in pad, and only while the game's window has focus (`crates/gdkrt-hle/src/modules/gameinput.rs`, `FALLBACK_BUTTONS` and `fallback`):
+
+| Key | Pad input |
+|---|---|
+| W / S | Left stick up / down |
+| A / D | Left stick left / right |
+| I / K | Right stick up / down |
+| J / L | Right stick left / right |
+| Z | Left trigger |
+| C | Right trigger |
+| Enter | A |
+| Backspace | B |
+| X | X |
+| Y | Y |
+| Arrow keys | D-pad up, down, left, right |
+| Q | Left shoulder |
+| E | Right shoulder |
+| F | Left stick click |
+| H | Right stick click |
+| Esc | Menu |
+| Tab | View |
+
+In the public build only Xbox pads reach XInput, because Wine is built `--without-sdl` (`tools/macos/build-crossover-wine.sh`).
+
 ## CrossOver's Wine is patched
 
 `tools/macos/build-crossover-wine.sh` applies the patches in `tools/macos/patches` to CrossOver's source. One of them, `wineserver-view-tree.patch`, is UwUCammie's from fxceless/gdkrt-fork#184 (see #155 and WineHQ bug 60868). Wine's server keeps a process's memory views in a list and walks the list on every map and unmap request. The patch also keeps them in a red-black tree by base address, so those requests take O(log n). The protocol is unchanged.
