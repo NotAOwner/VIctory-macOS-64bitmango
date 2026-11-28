@@ -145,6 +145,8 @@ fn blocks_differing(a: &[u8], b: &[u8], base: usize, start: usize, end: usize) -
 fn copy_back_spans_matches_default_across_marked_and_snapshot_cases() {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
 
+    // A D3D12 host test: not beside the frame tick test.
+    let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
         return;
     };
@@ -376,6 +378,8 @@ fn copy_back_spans_matches_default_across_marked_and_snapshot_cases() {
 fn alias_inside_same_copy_and_across_copies_matches_whole_pages() {
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
 
+    // A D3D12 host test: not beside the frame tick test.
+    let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
         return;
     };
@@ -553,6 +557,8 @@ fn alias_inside_same_copy_and_across_copies_matches_whole_pages() {
 fn one_view_per_page_guards_one_view_per_call_and_matches_whole_pages() {
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
 
+    // A D3D12 host test: not beside the frame tick test.
+    let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
         return;
     };
@@ -638,6 +644,8 @@ fn one_view_per_page_guards_one_view_per_call_and_matches_whole_pages() {
 #[test]
 fn concurrent_title_thread_writes_during_copy_back_are_never_lost() {
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    // Its title thread writes flat out: not beside the frame tick test.
+    let _timing = crate::frame::timing_tests();
 
     let Some(host) = host() else {
         return;
@@ -813,6 +821,8 @@ fn concurrent_title_thread_writes_during_copy_back_are_never_lost() {
 #[test]
 #[ignore = "probe: counts title writes lost between a copy-back's read and its re-guard on both paths"]
 fn probe_title_writes_lost_between_a_copy_backs_read_and_its_reguard() {
+    // Its title thread writes flat out: not beside the frame tick test.
+    let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
         return;
     };
@@ -902,6 +912,8 @@ fn probe_title_writes_lost_between_a_copy_backs_read_and_its_reguard() {
 fn world_marked_and_snapshot_copy_back() {
     const TOTAL_PAGES: usize = 2_784; // ~174 MiB heap
     const MARKED_PAGES: usize = 2_033;
+    // A D3D12 host test: not beside the frame tick test.
+    let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
         return;
     };
