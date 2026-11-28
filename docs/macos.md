@@ -333,6 +333,8 @@ Per frame it adds two small dispatches after `CS_CacheScreenSpaceRadiance` (2,30
 
 Under Rosetta with D3DMetal, memory the title commits read-write with `XMemVirtualAlloc`, in whole 64 KiB pages, is pointed at the pages of a D3DMetal buffer with `mach_vm_remap` (#204). The GPU then reads and writes the title's own memory, so those buffers need no host copy, no copy-back after a submission that wrote them, and no refresh before one. A probe at start-up falls back to the copies if the remap does not work, and `ALIAS_BUFFERS=0` keeps the copies. On this line it is off unless `ALIAS_BUFFERS=1`, and it needs `COPY_ORDER=split` (refused otherwise, with a line that says why): title copies are made on the CPU before the GPU runs the submission, and in aliased memory only the split's cuts keep them behind the commands recorded before them. Here GPU writes into aliased memory mark the other trackers without opening their write guards, memory the title frees or decommits through the host and commits again is pointed back at its buffer, and the end of the frame line counts what took the zero-copy path against the copy path.
 
+Such a buffer is one host buffer of the region's length, which can exceed 512 MiB. Root views are raw views from a copy's first byte, and D3DMetal returns zeros for raw loads past a view's end, so under Wine raw views hold up to 2 GiB instead of D3D12's 2^27 elements (512 MiB). `RAW_VIEWS_512MIB=1` keeps the old size.
+
 ## Optional switches for slow storage, low memory and speed
 
 None of these changes the default. Each is read from the environment when the game starts, and all of them are tools for testers, so please post what you see on #131 or #135 when you try one.
