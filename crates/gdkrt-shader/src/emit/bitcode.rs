@@ -1628,6 +1628,8 @@ impl Writer {
     /// inside `FUNCTION_BLOCK` (`cur_width == 4`).
     #[inline(always)]
     fn record_phi2(&mut self, ty: u64, v0: u64, b0: u64, v1: u64, b1: u64) {
+        // HDR below is built for abbreviation width 4 (FUNCTION_BLOCK's).
+        debug_assert_eq!(self.cur_width, 4);
         let bytes = &mut self.bytes;
         let mut cur = self.cur;
         let mut bits = self.bits;
