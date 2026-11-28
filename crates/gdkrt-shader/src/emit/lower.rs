@@ -30,6 +30,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod halves;
+mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
@@ -215,6 +216,15 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`lower_pruned`] makes a fresh [`exchange::Kept`] for each
+    /// retry, as each did before they were kept.
+    pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the retries [`lower_pruned`] made on this thread.
+    pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_pruned(parts, None)
 }
@@ -227,9 +237,16 @@ pub(crate) fn lower_pruned(
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
     loop {
+        // Tests: a fresh one for each retry, as before it was kept.
+        #[cfg(test)]
+        let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
+        #[cfg(test)]
+        let kept = fresh.as_ref().unwrap_or(&kept);
         match Lower::new(parts, &bad, keep, &kept).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
+                #[cfg(test)]
+                RETRIES.set(RETRIES.get() + 1);
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -10943,64 +10960,7 @@ impl<'a> Lower<'a> {
     /// (the loop redefines their conditions). Fewer conditions are weaker,
     /// so keeping only the last few stays sound.
     fn live_edges(&self) -> Set<(Value, usize)> {
-        const MAX_KNOWN: usize = 4;
-        /// What is known of the lanes along a path: the last few branch
-        /// conditions taken, in order (a value, not a heap allocation:
-        /// shaders with control flow push thousands of them).
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        struct Known {
-            conditions: [(Bool, bool); MAX_KNOWN],
-            len: usize,
-        }
-        impl Known {
-            fn get(&self) -> &[(Bool, bool)] {
-                &self.conditions[..self.len]
-            }
-            /// With `c` after the others, the oldest dropped past the limit.
-            fn and(mut self, c: (Bool, bool)) -> Known {
-                if self.len == MAX_KNOWN {
-                    self.conditions.copy_within(1.., 0);
-                    self.len -= 1;
-                }
-                self.conditions[self.len] = c;
-                self.len += 1;
-                self
-            }
-            /// Its conditions as a set: sorted, each once, the rest of the
-            /// array as in an empty one.
-            fn set(&self) -> Known {
-                let mut c = self.conditions;
-                c[..self.len].sort_unstable();
-                let mut set = Known {
-                    conditions: [(Bool::FALSE, false); MAX_KNOWN],
-                    len: 0,
-                };
-                for &x in &c[..self.len] {
-                    if set.len == 0 || set.conditions[set.len - 1] != x {
-                        set.conditions[set.len] = x;
-                        set.len += 1;
-                    }
-                }
-                set
-            }
-            /// Whether `sets` holds a subset of this set (one made by
-            /// [`Known::set`]): at most 2^4 lookups.
-            fn covered(&self, sets: &Set<Known>) -> bool {
-                (0..1u32 << self.len).any(|pick| {
-                    let mut sub = Known {
-                        conditions: [(Bool::FALSE, false); MAX_KNOWN],
-                        len: 0,
-                    };
-                    for (i, &x) in self.get().iter().enumerate() {
-                        if pick >> i & 1 == 1 {
-                            sub.conditions[sub.len] = x;
-                            sub.len += 1;
-                        }
-                    }
-                    sets.contains(&sub)
-                })
-            }
-        }
+        use self::known::{Known, MAX_KNOWN};
         let none = Known {
             conditions: [(Bool::FALSE, false); MAX_KNOWN],
             len: 0,

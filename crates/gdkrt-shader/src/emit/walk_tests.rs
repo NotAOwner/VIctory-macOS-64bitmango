@@ -11,7 +11,9 @@
 //! the wave ..."), also inside an `if` and under a branch on a flag that is
 //! the same for the whole group.
 
-use super::halves_local_tests::{PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, native, sop1, store};
+use super::halves_local_tests::{
+    PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, native, sop1, store, vop1,
+};
 use super::lower::{self, HalvesLocal, Mac};
 use super::walk;
 use crate::{gfx10, io, ir, resource, structure};
@@ -313,6 +315,66 @@ fn a_count_where_only_some_lanes_ran_is_handed_over() {
             v.validate(&mut on.dxil.clone())
                 .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e}"));
         }
+    }
+}
+
+/// [`under_a_group_branch`] with a tail that makes the lowering start over
+/// once: an SCC joined from a compare and from a signed add's carry (which
+/// has no DXIL form here), read by `s_cselect_b32` into a value nothing
+/// stores.
+fn with_a_retry() -> Vec<u32> {
+    let mut w = under_a_group_branch();
+    assert_eq!(w.pop(), Some(S_ENDPGM));
+    w.extend([
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        scc1(1),
+        0x8114_8100,    // s_add_i32 s20, s0, 1
+        0x8515_8081,    // s_cselect_b32 s21, 1, 0
+        vop1(5, 1, 21), // v_mov_b32 v5, s21
+        S_ENDPGM,
+    ]);
+    w
+}
+
+/// The exchanges' program-only analyses are kept across a lowering's
+/// retries (`exchange::Kept`, halfwave50 PR #13): a program that hands a
+/// count over and starts over translates to the same DXIL as with fresh
+/// ones for each retry, with the walk and with whole waves.
+#[test]
+fn kept_exchange_analyses_lower_as_fresh_ones() {
+    let words = with_a_retry();
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text: Vec<String> = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.text(true))
+        .collect();
+    for want in [
+        "s_cmp_eq_u32 s0, 0",
+        "s_add_i32 s20, s0, 1",
+        "s_cselect_b32 s21, 1, 0",
+        "v_mov_b32 v5, s21",
+    ] {
+        assert!(text.iter().any(|t| t == want), "{want:?} not in {text:?}");
+    }
+    let whole = Mac {
+        whole_wave: true,
+        ..walking()
+    };
+    for mac in [walking(), whole] {
+        let lowered = |fresh| {
+            lower::FRESH_KEPT.set(fresh);
+            lower::RETRIES.set(0);
+            let l = halves(&words, false, mac);
+            lower::FRESH_KEPT.set(false);
+            (l.expect("translated"), lower::RETRIES.get())
+        };
+        let (kept, retries) = lowered(false);
+        let (fresh, fresh_retries) = lowered(true);
+        assert!(retries > 0, "{mac:?}: no retry");
+        assert_eq!(retries, fresh_retries, "{mac:?}");
+        assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1), "{mac:?}");
+        assert_eq!(kept.dxil, fresh.dxil, "{mac:?}");
     }
 }
 
