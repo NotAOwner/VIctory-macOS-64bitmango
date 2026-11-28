@@ -346,6 +346,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// The counts ([`NOW`], [`ALL`]) are the process's: a test that asserts
+    /// by how much they moved holds this first, so that no other such test
+    /// moves them meanwhile on another thread (a poisoned lock still serves).
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
     /// The counts since the start: per path looked, reverted, stale; lost.
     pub(crate) fn counts() -> [u64; 10] {
         let all = ALL.each_ref().map(|n| n.load(Relaxed));
@@ -386,6 +391,7 @@ pub(crate) mod tests {
     /// them only with the count on.
     #[test]
     fn stale_pages_are_lost_only_while_the_copy_still_lacks_the_titles_write() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let before = counts();
         let (copy, other) = (0x5a5a_0000usize, 0x5a5b_0000usize);
         let at = 0x7_0000_0000usize + 3 * PAGE;

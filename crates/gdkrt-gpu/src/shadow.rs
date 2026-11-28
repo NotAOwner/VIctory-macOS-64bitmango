@@ -4436,7 +4436,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn copy_back_races_are_counted_by_outcome_on_marked_pages() {
         use crate::copy_back_race::Stage;
-        use crate::copy_back_race::tests::{Here, counts, since};
+        use crate::copy_back_race::tests::{Here, SERIAL, counts, since};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = host() else {
             return;
         };
@@ -4523,7 +4524,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn copy_back_races_are_counted_by_outcome_on_snapshots_and_computed_addresses() {
         use crate::copy_back_race::Stage;
-        use crate::copy_back_race::tests::{Here, counts, since};
+        use crate::copy_back_race::tests::{Here, SERIAL, counts, since};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = host() else {
             return;
         };
