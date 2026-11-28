@@ -1451,6 +1451,17 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
     let _ = this;
 }
 
+/// [`sync`] at the top and at the bottom of the pipe, apart so that
+/// `SYNC_CENSUS` can tell them apart.
+extern "system" fn sync_top(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    crate::sync_census::note(crate::sync_census::Site::SyncTop, flags, control, address, size);
+    sync(this, flags, control, address, size);
+}
+extern "system" fn sync_bottom(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    crate::sync_census::note(crate::sync_census::Site::SyncBottom, flags, control, address, size);
+    sync(this, flags, control, address, size);
+}
+
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
@@ -2032,10 +2043,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Write32, flush, flags, 0, 0);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
 }
-pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Write64, flush, flags, 0, 0);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2130,8 +2143,8 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
     (98, state::dispatch_mesh_x as *const ()),      // 0x310
     (99, driver_hint as *const ()),                 // 0x318
     // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_top as *const ()),
+    (130, sync_bottom as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 

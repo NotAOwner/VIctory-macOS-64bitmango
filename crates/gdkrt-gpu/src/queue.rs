@@ -458,7 +458,8 @@ pub(crate) struct Plane {
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Execute2, flags, u32::from(token != 0), 0, 0);
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
@@ -467,9 +468,11 @@ extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
-    _bottom: *const u8,
-    _top: *const u8,
+    bottom: *const crate::sync_census::SyncParams,
+    top: *const crate::sync_census::SyncParams,
 ) -> HRESULT {
+    crate::sync_census::note_params(crate::sync_census::Site::Signal2Bottom, bottom);
+    crate::sync_census::note_params(crate::sync_census::Site::Signal2Top, top);
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers.

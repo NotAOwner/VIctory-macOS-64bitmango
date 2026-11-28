@@ -140,6 +140,7 @@ pub mod signature;
 // plain std, so its tests run everywhere.
 mod serial_clocks;
 mod mac_switches;
+mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
