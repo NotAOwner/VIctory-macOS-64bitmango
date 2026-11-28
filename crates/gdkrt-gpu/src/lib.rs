@@ -55,6 +55,10 @@ mod composite;
 #[cfg(windows)]
 mod compute;
 pub mod console;
+// mac: `COPY_BACK_RACE_COUNT=1`, a count only; plain std, so its
+// tests run everywhere.
+#[cfg(any(windows, test))]
+mod copy_back_race;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 // mac: `DEPTH_TOUCH_LOG=1`, log only.
