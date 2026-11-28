@@ -595,6 +595,10 @@ impl State {
             (_, RootType::Other(gdkrt_shader::emit::USER_DISPATCH_THREADS)) => {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
+            // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
+            (_, RootType::Other(gdkrt_shader::emit::USER_FRAME_SECONDS)) => {
+                crate::exposure_rate::step_bits()
+            }
             (Some(Root::View(address)), RootType::Descriptor) if dword < 2 => {
                 (address >> (32 * dword)) as u32
             }

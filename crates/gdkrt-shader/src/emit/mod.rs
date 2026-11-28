@@ -466,6 +466,11 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// count of 0 puts every lane on. The code is the one fxceless/gdkrt-fork
 /// and gdkrt-macOS #527 use.
 pub const USER_DISPATCH_THREADS: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host fills with the
+/// time between its last two presents, in seconds as an `f32` (mac): read
+/// only by translations made with [`Options::frame_seconds_at`], in place
+/// of the title's dword there.
+pub const USER_FRAME_SECONDS: u32 = 0x107;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,6 +663,13 @@ pub struct Options {
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
     pub cross_page_reads: bool,
+    /// The dword at this byte of a constant buffer in a descriptor table,
+    /// read by a scalar buffer load at a constant offset, is the host's
+    /// frame time instead: user data [`USER_FRAME_SECONDS`]
+    /// (`lower::Mac::frame_seconds_at`). Set for one program only, the
+    /// title's auto-exposure step (`EXPOSURE_REALTIME`,
+    /// `notes/white-flash.md`). The shader cache keys on it. Mac.
+    pub frame_seconds_at: Option<u32>,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1157,6 +1169,7 @@ fn emit_form(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
+            frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
