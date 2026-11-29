@@ -50,6 +50,10 @@ use crate::host::{HostList, host, transition, uav_barrier};
 
 const SOURCE: &str = include_str!("indirect-clamp.hlsl");
 
+/// mac: `DISPATCH_BATCH`, the clamps of a run of indirect
+/// dispatches batched in the title's own host list.
+pub(crate) mod dispatch_batch;
+
 /// The most groups in x the clamp lets a dispatch run (2^20 groups in all
 /// still bound it). The title's tile passes are dispatches of one group per
 /// 8x4 tile of the picture, 67,440 and 47,760 for its two tile classes in a

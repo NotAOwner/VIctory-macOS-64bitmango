@@ -2410,8 +2410,21 @@ impl State {
                 clamps.note_op(|| format!("hoisted clamp of indirect kind {kind} max {max} at {arguments:#x}"));
                 Some(out)
             });
-        let inline = hoisted.is_none();
-        if inline {
+        // mac: `DISPATCH_BATCH`: a dispatch of one record and no
+        // count, clamped in a batch of its run in this list
+        // (`crate::indirect::dispatch_batch`).
+        let batched = (hoisted.is_none()
+            && kind == DISPATCH
+            && max == 1
+            && counter.is_none()
+            && crate::mac_switches::dispatch_batch_at(list.ab()))
+        .then(|| {
+            let gpu = args.gpu(arguments);
+            crate::indirect::dispatch_batch::bound(list, (gpu - args.offset(arguments), gpu), stride)
+        })
+        .flatten();
+        let inline = hoisted.is_none() && batched.is_none();
+        if hoisted.is_none() {
             args.refresh(list, arguments, len);
         }
         if let Some((s, at)) = &counter {
@@ -2427,15 +2440,26 @@ impl State {
         if let Some((s, at)) = &counter {
             crate::alias_verify::check(crate::alias_verify::Bind::Count, s, *at, 4);
         }
-        let (clamped, clamped_at) = match hoisted {
-            Some(h) => {
+        let in_batch = batched.is_some();
+        let (clamped, clamped_at) = match (hoisted, batched) {
+            (Some(h), _) => {
                 // The dispatch may write arguments a later draw reads.
                 if kind == DISPATCH {
                     list.count_dispatch();
                 }
                 h
             }
-            None => {
+            (None, Some((out, at, recorded))) => {
+                // The batch binds a compute pipeline of its own.
+                if recorded {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+                // The dispatch may write arguments a later draw reads.
+                list.count_dispatch();
+                (out, at)
+            }
+            (None, None) => {
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own.
                 let Some(clamped) = crate::indirect::bound(list, args.gpu(arguments), (kind, stride, max), counted) else {
@@ -2468,6 +2492,9 @@ impl State {
         if !ran {
             if inline {
                 crate::indirect::done(list, &clamped);
+            }
+            if in_batch {
+                crate::indirect::dispatch_batch::not_run(list);
             }
             #[cfg(feature = "diagnostics")]
             match crate::pipeline::host_pipeline(self.pipeline as This) {
