@@ -1966,6 +1966,7 @@ impl Host {
             (self.submissions(by, if title.is_some() { runs } else { &[] }), None)
         };
         let _holding = Holding::enter();
+        let mut split_owed = false;
         // mac (`relay`, `LANDER=2`): flights stay in the air while
         // this one is prepared. A title list of this one still in the air
         // lands first (its preludes, scratch and arguments are rewritten);
@@ -1978,8 +1979,14 @@ impl Host {
             // (its look), not landed. Its copy changes what that part's
             // shaders read; what that part writes, a copy reads or writes
             // only through the title-copy gates, which wait for landings.
+            // mac (`RELAY_GPU_COPIES=1`): owed until its first
+            // title copy made on the CPU; one made on the GPU goes behind.
             if runs.iter().any(|l| l.deferred().after_copy) {
-                relay::ran_all(lander::Why::Split);
+                if relay::gpu_copies::on() {
+                    split_owed = true;
+                } else {
+                    relay::ran_all(lander::Why::Split);
+                }
             }
             self.relay_looks(0);
             self.relay_lost(&mut submitted);
@@ -2139,6 +2146,9 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch { overlap_only: crate::mac_switches::flush_overlapping(), ..Batch::default() };
+        if split_owed {
+            batch.gpu_copies.owe_split();
+        }
         for (i, list) in runs.iter().enumerate() {
             // Its first title copy opens a list the copy-order split cut.
             batch.cut = list.after_copy();
@@ -2171,6 +2181,13 @@ impl Host {
             }
             crate::serial_clocks::since(preluding, Part::Preludes);
             lists.push(list.list.cast().ok());
+        }
+        // mac (`RELAY_GPU_COPIES`): the title copies made on the GPU,
+        // first, behind what is in the air on the same queue.
+        if let Some(copies) = batch.gpu_copies.record(self) {
+            lists.insert(0, Some(copies));
+            firsts.iter_mut().skip(1).for_each(|f| *f += 1);
+            native_boundaries.iter_mut().for_each(|b| *b += 1);
         }
         // (What lies between the lists' steps and preludes is not timed.)
         part = crate::serial_clocks::now();
@@ -2299,7 +2316,8 @@ impl Host {
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
             // mac (`relay`): the cap on lists in the air, the shared marks.
             let plan = relay_reads.and_then(|reads| {
-                let plan = Host::relay_plan(title.1, uploads.is_some(), reads);
+                let mut plan = Host::relay_plan(title.1, uploads.is_some(), reads);
+                batch.gpu_copies.plan(&mut plan);
                 // (`LANDER=verify2`: left plainly, the plan counted.)
                 if relay::verifying() {
                     relay::verify_give(*submitted + 1, &plan);
@@ -2733,13 +2751,15 @@ impl Host {
             back,
             withheld,
             marked,
-            batch,
+            mut batch,
             heaps,
             copying,
             #[cfg(feature = "diagnostics")]
             faults,
         } = look;
         crate::shadow::copy_back_taken(marked);
+        // mac (`RELAY_GPU_COPIES`): what its GPU copies wrote, told.
+        batch.gpu_copies.landed();
         if plain {
             self.finish_reads();
         }
@@ -4502,15 +4522,33 @@ impl HostList {
                     Step::Memory(_) => C::StepMemoryUs,
                 },
             );
+            // mac (`RELAY_GPU_COPIES`): the GPU copies pending in this
+            // submission that a CPU step here meets are made on the CPU first.
+            match step {
+                &Step::Copy(dst, src, len) | &Step::Move(dst, src, len) => {
+                    batch.gpu_copies.meet(&[(dst, len)], &[(src, len)]);
+                }
+                &Step::Fill(_, src, len) => batch.gpu_copies.meet(&[], &[(src, len)]),
+                &Step::Own(_, at, n) => batch.gpu_copies.meet(&[], &[(at, n)]),
+                Step::Host(_) => batch.gpu_copies.meet_all(),
+                _ => {}
+            }
             let copied = match step {
                 &Step::Copy(dst, src, len) | &Step::Move(dst, src, len) => {
                     // mac (`lander`): not into or out of what the landing writes.
+                    let mut on_gpu = false;
                     if relay::on() {
                         // (Log only: the copy a split's later part opens with.)
                         if batch.cut {
                             relay::split_copy(dst, src, len);
                         }
-                        relay::title_copy(dst, src, len, false);
+                        // mac (`RELAY_GPU_COPIES`): one that would
+                        // wait for a flight goes to the GPU behind it.
+                        on_gpu = batch.gpu_copies.take(dst, src, len, matches!(step, Step::Move(..)), batch.cut);
+                        if !on_gpu {
+                            batch.gpu_copies.before_cpu_copy();
+                            relay::title_copy(dst, src, len, false);
+                        }
                     } else {
                         lander::range(lander::Why::Copy, dst, len);
                         lander::range(lander::Why::Copy, src, len);
@@ -4531,10 +4569,13 @@ impl HostList {
                     // mac: `ALIAS_PHYSICAL=verify`: into view memory?
                     crate::alias_verify::title_copy(dst, len);
                     crate::alias::title_copy(dst, len, std::mem::take(&mut batch.cut));
-                    if matches!(step, Step::Move(..)) {
+                    if on_gpu {
+                        // (Its bytes come with the GPU copy.)
+                    } else if matches!(step, Step::Move(..)) {
                         move_mapped(dst as *mut u8, src as *const u8, len);
                     } else {
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                        batch.gpu_copies.copied_on_cpu(dst, len);
                     }
                     len
                 }
@@ -4794,6 +4835,9 @@ struct Batch {
     /// The list being prepared starts after a copy-order cut and has not
     /// made a title copy yet (`crate::alias::title_copy`).
     cut: bool,
+    /// mac (`RELAY_GPU_COPIES`): title copies made on the GPU at the
+    /// front of the submission, kept until its landing.
+    gpu_copies: relay::gpu_copies::Copies,
     /// mac: from gdkrt-macOS #452 (`FLUSH_OVERLAPPING=1`): a title
     /// copy not into memory shown twice flushes only the pending refreshes
     /// its window can change ([`Batch::title_copied`]).

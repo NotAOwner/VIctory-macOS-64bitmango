@@ -3512,6 +3512,102 @@ mod tests {
         }
     }
 
+    /// mac (`RELAY_GPU_COPIES=1`, `notes/relay.md` "Title copies on
+    /// the GPU"): a title copy into what a flight writes on the GPU in place
+    /// (aliased memory, a declared range; its landing slow) goes to the GPU
+    /// behind it: no wait for that flight, no split wait for a copy-order
+    /// split's later part, and title memory (the aliased copy's own bytes)
+    /// after the landings is the plain order's. With `=verify` the old path,
+    /// checked at the landing: nothing differs. A destination shown at a
+    /// second address keeps the old path. Needs Rosetta (the aliasing).
+    #[test]
+    fn relay_a_title_copy_into_what_a_flight_writes_goes_to_the_gpu_in_order() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::gpu_copies;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if !crate::watch::rosetta() {
+            eprintln!("skipped: needs Rosetta (the aliasing)");
+            return;
+        }
+        let _exclusive = Exclusive::enter(true, false, false);
+        let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let page = crate::watch::PAGE;
+        let p = crate::watch::tests::pool(2);
+        assert!(crate::alias::alias_region(p, 2 * page, false));
+        let shadow = crate::shadow::find_aliased(p as u64, (p + 2 * page) as u64).expect("an aliased copy");
+        let (dst, src) = (p, p + page);
+        // The first writes 0x22 over the destination page on the GPU, as it
+        // declares, and lands slowly; the second (or a split's later part)
+        // copies 64 bytes of the source (0x55) into it at 64.
+        let run = |split: bool| {
+            // SAFETY: our pool's pages.
+            unsafe {
+                std::ptr::write_bytes(dst as *mut u8, 0, page);
+                std::ptr::write_bytes(src as *mut u8, 0x55, page);
+            }
+            let before = (waits(Why::Copy), waits(Why::Split), gpu_copies::counts());
+            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
+            let (up, data) = host.upload_buffer(page as u64).expect("an upload buffer");
+            // SAFETY: the upload buffer's own mapping, `page` bytes.
+            unsafe { std::ptr::write_bytes(data, 0x22, page) };
+            // SAFETY: an open list; both buffers hold `page` bytes there.
+            unsafe { lists[0].list.CopyBufferRegion(&shadow.buffer, shadow.offset(dst as u64), &up, 0, page as u64) };
+            lists[0].keep(&up);
+            shadow.gpu_writes(&lists[0], dst as u64, page as u64, false);
+            lists[0].defer_after(|| std::thread::sleep(Duration::from_millis(150)));
+            if split {
+                lists[1].starts_after_copy();
+            }
+            lists[1].defer_copy((dst + 64) as *mut u8, src as *const u8, 64);
+            lists.iter().for_each(|l| l.close());
+            let parts = if split { copy_order_parts(lists.to_vec()) } else { lists.iter().map(|l| vec![l.clone()]).collect() };
+            assert_eq!(parts.len(), 2);
+            let mut back = Vec::new();
+            for part in parts {
+                back.extend(host.execute_title(1, part));
+            }
+            settle(By::Signal);
+            drop(back);
+            drop(take_done());
+            // SAFETY: our pool's page.
+            let bytes = unsafe { std::slice::from_raw_parts(dst as *const u8, page) }.to_vec();
+            let after = (waits(Why::Copy), waits(Why::Split), gpu_copies::counts());
+            (bytes, after.0 - before.0, after.1 - before.1, [0, 1, 2, 3].map(|i| {
+                let (a, b) = ([after.2.0, after.2.1, after.2.2, after.2.3], [before.2.0, before.2.1, before.2.2, before.2.3]);
+                a[i] - b[i]
+            }))
+        };
+        let plain: Vec<u8> = (0..page).map(|i| if (64..128).contains(&i) { 0x55 } else { 0x22 }).collect();
+        for split in [false, true] {
+            for mode in [1u64, 2, 3] {
+                gpu_copies::FORCED.store(mode, Relaxed);
+                let (bytes, copy_waits, split_waits, [done, _, checked, differed]) = run(split);
+                assert!(bytes == plain, "mode {mode}, split {split}: the copy's bytes over the flight's, as in the plain order");
+                if mode == 2 {
+                    assert_eq!(done, 1, "split {split}: made on the GPU");
+                    assert_eq!((copy_waits, split_waits), (0, 0), "split {split}: no wait for the flight, no split wait");
+                } else {
+                    assert_eq!(done, 0, "mode {mode}, split {split}: the old path");
+                }
+                if mode == 3 {
+                    assert_eq!((checked, differed), (1, 0), "split {split}: checked at the landing, nothing differed");
+                }
+            }
+        }
+        // Shown at a second address: the old path, the same bytes.
+        let q = crate::watch::tests::pool(1);
+        crate::watch::title_memory_aliased(q, &[dst]);
+        gpu_copies::FORCED.store(2, Relaxed);
+        let two = gpu_copies::kept_two();
+        let (bytes, _, _, [done, ..]) = run(false);
+        assert!(bytes == plain, "two addresses: the plain order's bytes");
+        assert_eq!((done, gpu_copies::kept_two() - two), (0, 1), "two addresses: kept the old path, counted");
+        gpu_copies::FORCED.store(0, Relaxed);
+    }
+
     /// mac (`LANDER=verify2`): a submission that writes a page
     /// outside what the relay planned for it is counted (b); a page it
     /// wrote back that the title writes before the next hand-over is

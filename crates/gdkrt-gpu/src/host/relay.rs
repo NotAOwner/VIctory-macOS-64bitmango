@@ -43,6 +43,7 @@ use super::lander::{self, Why, join, touches};
 use crate::shadow::Shadow;
 
 mod ahead;
+pub(crate) mod gpu_copies;
 #[cfg(test)]
 pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
 
@@ -134,6 +135,10 @@ struct Flight {
     /// mac: the value waits met ahead by what its landing will leave
     /// ([`met_ahead`]), read back at its landing ([`check_ahead`]).
     ahead: Vec<Ahead>,
+    /// mac (`RELAY_GPU_COPIES`): title memory its landing writes on
+    /// the CPU (what it lands, its bottom-of-pipe writes; after its look,
+    /// the write set's part outside the copies), joined.
+    landing: Vec<(usize, usize)>,
 }
 
 /// mac: a value wait met ahead by a flight's bottom-of-pipe write.
@@ -472,6 +477,8 @@ pub(crate) fn fly(value: u64, mut plan: Plan) -> u64 {
         join(list, std::iter::empty());
     }
     join(&mut plan.reads, std::iter::empty());
+    let mut landing = plan.lands.clone();
+    join(&mut landing, plan.values.iter().map(|&(at, _, n)| (at, at.saturating_add(n))));
     let mut written = std::mem::take(&mut plan.lands);
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let index = plan.copies.iter().enumerate().map(|(i, (c, _))| (Arc::as_ptr(c) as usize, i)).collect();
@@ -491,6 +498,7 @@ pub(crate) fn fly(value: u64, mut plan: Plan) -> u64 {
         looked: false,
         signals: Some(Vec::new()),
         ahead: Vec::new(),
+        landing,
     });
     let (n, lists) = (l.flights.len() as u64, l.lists as u64);
     AIR.store(true, Release);
@@ -524,11 +532,14 @@ pub(crate) fn looked(seq: u64, set: lander::WriteSet, work: Box<dyn FnOnce() + S
     for (_, list) in copies.iter_mut() {
         join(list, std::iter::empty());
     }
+    let mut landing = extra.clone();
     let mut written = extra;
     join(&mut written, copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let mut l = line();
     l.lost |= lost;
     if let Some(f) = l.flights.iter_mut().find(|f| f.seq == seq) {
+        join(&mut landing, f.plan.values.iter().map(|&(at, _, n)| (at, at.saturating_add(n))));
+        f.landing = landing;
         f.index = copies.iter().enumerate().map(|(i, (c, _))| (Arc::as_ptr(c) as usize, i)).collect();
         f.plan.copies = copies;
         f.written = written;
@@ -757,18 +768,43 @@ pub(crate) fn title_copy(dst: usize, src: usize, len: usize, fill: bool) {
     if len == 0 || !in_air() {
         return;
     }
-    let (d, s) = ((dst, dst.saturating_add(len)), (src, src.saturating_add(len)));
-    let writes = |f: &Flight, (a, b): (usize, usize)| f.everywhere || touches(&f.written, a, b);
     if !fill {
-        if last(|f| writes(f, d)).is_some() {
-            count_hit(G_COPY, &[d], |f, a, b| writes(f, (a, b)));
-            COPIES[INTO].fetch_add(1, Relaxed);
+        if last(|f| writes(f, (dst, dst.saturating_add(len)))).is_some() {
             COPIES[INTO_ALIASED].fetch_add(u64::from(gpu_copy_candidate(dst, src, len)), Relaxed);
         }
-        wait_for(Why::Copy, |f| writes(f, d));
-        // Only the GPU run: a look clears the flight's reads.
-        wait_ran(Why::CopyRead, |f| touches(&f.plan.reads, d.0, d.1));
+        title_copy_into(dst, len);
     }
+    title_copy_from(src, len, fill);
+}
+
+/// Whether flight `f` may write `[a, b)`.
+fn writes(f: &Flight, (a, b): (usize, usize)) -> bool {
+    f.everywhere || touches(&f.written, a, b)
+}
+
+/// [`title_copy`]'s destination part (not a fill): the flights that may
+/// write it, then the GPU run of those whose shaders read it.
+pub(crate) fn title_copy_into(dst: usize, len: usize) {
+    if len == 0 || !in_air() {
+        return;
+    }
+    let d = (dst, dst.saturating_add(len));
+    if last(|f| writes(f, d)).is_some() {
+        count_hit(G_COPY, &[d], |f, a, b| writes(f, (a, b)));
+        COPIES[INTO].fetch_add(1, Relaxed);
+    }
+    wait_for(Why::Copy, |f| writes(f, d));
+    // Only the GPU run: a look clears the flight's reads.
+    wait_ran(Why::CopyRead, |f| touches(&f.plan.reads, d.0, d.1));
+}
+
+/// [`title_copy`]'s source part: the flights that may write it (or read
+/// ahead of them, `RELAY_READ_AHEAD`).
+pub(crate) fn title_copy_from(src: usize, len: usize, fill: bool) {
+    if len == 0 || !in_air() {
+        return;
+    }
+    let s = (src, src.saturating_add(len));
     if let Some(upto) = last(|f| writes(f, s)) {
         STATS[READ_ONLY].fetch_add(1, Relaxed);
         // mac (`RELAY_READ_AHEAD`, after notmytempo `fill_ahead`):
@@ -783,6 +819,32 @@ pub(crate) fn title_copy(dst: usize, src: usize, len: usize, fill: bool) {
         }
         wait_for(Why::ReadOnly, |f| writes(f, s));
     }
+}
+
+/// mac (`RELAY_GPU_COPIES`): what the flights in the air are to a
+/// title copy into `dst` from `src` of `len` bytes: whether its gates would
+/// wait (a flight may write either side, or its shaders read the
+/// destination), and whether every flight that may write either side
+/// writes it only on the GPU, in place (an aliased copy's range, or title-
+/// memory programs), not at its landing on the CPU (what it lands, a
+/// bottom-of-pipe write, a copy-back of a copy of its own).
+pub(crate) fn copy_in_air(dst: usize, src: usize, len: usize) -> (bool, bool) {
+    if len == 0 || !in_air() {
+        return (false, true);
+    }
+    let sides = [(dst, dst.saturating_add(len)), (src, src.saturating_add(len))];
+    let (mut waits, mut in_place) = (false, true);
+    for f in line().flights.iter() {
+        for (a, b) in sides {
+            if writes(f, (a, b)) {
+                waits = true;
+                in_place &= !touches(&f.landing, a, b)
+                    && f.plan.copies.iter().all(|(c, r)| c.is_aliased() || !touches(r, a, b));
+            }
+        }
+        waits |= touches(&f.plan.reads, sides[0].0, sides[0].1);
+    }
+    (waits, in_place)
 }
 
 /// mac (log only): title copies into what a flight may write, and of them
@@ -1124,6 +1186,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         COPIES[SPLIT].swap(0, Relaxed) as f64 / f,
         COPIES[SPLIT_ALIASED].swap(0, Relaxed) as f64 / f,
     ) + &ahead::line_part(frames)
+        + &gpu_copies::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".

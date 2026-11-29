@@ -2709,6 +2709,28 @@ pub(crate) fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
         .map(|(_, s)| s.clone())
 }
 
+/// mac (`RELAY_GPU_COPIES`, `crate::host::relay::gpu_copies`):
+/// whether a host copy of its own (not aliased) holds any of `[from, to)`:
+/// a title buffer's copy, a window's, a widened view, or a carved range
+/// (served by one). A GPU copy into aliased memory there would leave it
+/// stale within its submission.
+pub(crate) fn own_copy_over(from: u64, to: u64) -> bool {
+    if from >= to || carved(from, to) || !widened_in(from as usize, to as usize).is_empty() {
+        return from < to;
+    }
+    let own = |c: &Option<Arc<Shadow>>| c.as_ref().is_some_and(|c| !c.is_aliased());
+    {
+        let map = buffers_read();
+        let lowest = from.saturating_sub(MAX_SPAN.load(Ordering::Relaxed));
+        if map.range((lowest, 0)..(to, 0)).any(|(&(s, _), e)| s < to && e.end > from && own(&e.shadow)) {
+            return true;
+        }
+    }
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
+    map.range((lowest, 0)..(to, 0)).any(|(&(s, l), c)| s < to && s.saturating_add(l) > from && !c.is_aliased())
+}
+
 /// mac: whether an aliased region holds any of `[address, end)` (E5's
 /// counter, `crate::host::unwaited::flights::two`).
 pub(crate) fn touches_aliased(address: u64, end: u64) -> bool {
