@@ -861,7 +861,7 @@ impl Shadow {
             .insert((address, address + len));
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
-            // mac (`NMT_PAGES=copies`): a page its take left open
+            // mac (`NMT_PAGES=copies|views`): a page its take left open
             // (unguarded, still changed) is taken again now that it is
             // armed: guarded, and copied as it is now. Left so, the
             // copy-back would find it changed with nothing saved and keep
@@ -873,7 +873,7 @@ impl Shadow {
             // may still write there through another copy is waited for
             // first, as a refresh at the flush would (`lander::at_flush`):
             // the retake reads title memory, so those writes must be in it.
-            if crate::nmt_pages::copies() && !t.unchanged(address, address + len) {
+            if crate::nmt_pages::keeps_open() && !t.unchanged(address, address + len) {
                 crate::host::lander::range(crate::host::lander::Why::Refresh, address, len);
                 self.update(address, len);
             }

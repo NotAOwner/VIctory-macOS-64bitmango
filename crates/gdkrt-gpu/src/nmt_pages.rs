@@ -130,6 +130,17 @@ pub(crate) fn copies() -> bool {
     mode() & COPIES != 0
 }
 
+/// Whether pages shown at more than [`MANY_VIEWS`] addresses go unguarded.
+pub(crate) fn views() -> bool {
+    mode() & VIEWS != 0
+}
+
+/// Whether a take may leave pages open (`copies` or `views`): a page a
+/// submission arms is then taken again (`crate::shadow::Shadow::writing`).
+pub(crate) fn keeps_open() -> bool {
+    mode() & (COPIES | VIEWS) != 0
+}
+
 /// What kind of tracker holds a page (`crate::watch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -321,13 +332,15 @@ pub(crate) mod tests {
     #[test]
     fn the_parts_follow_the_mode() {
         set(Some("0"));
-        assert!(!counting() && !copies());
+        assert!(!counting() && !copies() && !views());
         set(Some("count"));
-        assert!(counting() && !copies());
+        assert!(counting() && !copies() && !views());
         set(Some("copies"));
-        assert!(counting() && copies());
+        assert!(counting() && copies() && !views());
+        set(Some("views"));
+        assert!(counting() && !copies() && views());
         set(Some("1"));
-        assert!(counting() && copies());
+        assert!(counting() && copies() && views());
         set(None);
     }
 

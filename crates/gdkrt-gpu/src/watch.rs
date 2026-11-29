@@ -1167,6 +1167,14 @@ impl Tracked {
             crate::nmt_copies::add(crate::nmt_copies::C::WaitedUs, at.elapsed().as_micros() as u64);
             std::time::Instant::now()
         });
+        // (Before this tracker's own lock: the armed check takes its
+        // saved bytes' lock.) From notmytempo (`NMT_PAGES=views`): pages shown at many
+        // addresses stay changed, unguarded, and so do their other mappings.
+        if crate::nmt_pages::views() {
+            let (rest, kept) = self.split_many_views(&g, &whole);
+            whole = rest;
+            crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
+        }
         let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         drop(waited);
@@ -1245,6 +1253,28 @@ impl Tracked {
         whole.retain(|p| kept.binary_search(p).is_err());
     }
 
+    /// From notmytempo gdkrt-fault-tracking.patch (`MANY_VIEWS` in
+    /// `protect`: a block shown at more than 64 addresses is not guarded;
+    /// `NMT_PAGES=views`): of the whole pages `whole` (sorted) a
+    /// take is about to guard, those shown at more than `MANY_VIEWS`
+    /// addresses (the runtime's links, under the guard lock `g`) are taken
+    /// out, with how many: they stay changed, so this take and every one
+    /// after copies them, and neither they nor their other mappings are
+    /// guarded for this tracker (a take of a page with many links guarded
+    /// every one of them, and a write at any marked them all).
+    ///
+    /// Ours: not a page shaders may write (armed), as in
+    /// [`Tracked::keep_zero_copy_open`].
+    fn split_many_views(&self, g: &Guards, whole: &[usize]) -> (Vec<usize>, u64) {
+        let many = |p: &usize| g.alias_of.get(p).is_some_and(|o| o.len() > crate::nmt_pages::MANY_VIEWS);
+        if !whole.iter().any(many) {
+            return (whole.to_vec(), 0);
+        }
+        let saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
+        let (kept, rest): (Vec<usize>, Vec<usize>) = whole.iter().partition(|&p| many(p) && !saved.armed(*p));
+        (rest, kept.len() as u64)
+    }
+
     /// From notmytempo gdkrt-recording-and-guards.patch (`guard`'s read
     /// side: a range its sets show settled needs no write lock, and what
     /// memory a range is is asked with no lock held): [`Tracked::take_split`]
@@ -1276,6 +1306,18 @@ impl Tracked {
         let vetted = vetted_pages();
         let mut unknown: Vec<usize> = {
             let g = guards_read();
+            // From notmytempo (`NMT_PAGES=views`): pages shown at
+            // many addresses stay changed, unguarded.
+            let kept;
+            let whole = if crate::nmt_pages::views() {
+                let (rest, many) = self.split_many_views(&g, whole);
+                kept = many;
+                rest
+            } else {
+                kept = 0;
+                whole.to_vec()
+            };
+            let whole = &whole[..];
             let guarded = |p: &usize| g.protected.contains(p);
             let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
             let all = !OPENED.load(Ordering::Acquire)
@@ -1290,6 +1332,7 @@ impl Tracked {
                 }
                 set_dirty(self.changed.2, !changed.is_empty());
                 add(C::ReadTakes, 1);
+                crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
                 return Ok(());
             }
             let unknown = |p: &usize| !guarded(p) && !(vetted && g.vetted.contains_key(p));
@@ -2501,6 +2544,34 @@ pub(crate) mod tests {
         HOT_OPEN.with(|k| k.set(0));
         // SAFETY: allocated above, no tracker holds it.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// From notmytempo (`NMT_PAGES=views`): a page shown at more
+    /// than 64 addresses is left unguarded and copied at every take; armed,
+    /// it is guarded at its take as before.
+    #[test]
+    fn a_page_shown_at_many_addresses_is_left_open_with_views() {
+        crate::nmt_pages::tests::set(Some("views"));
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        // Links to 65 addresses with nothing mapped (only the links count).
+        let far: Vec<usize> = (0..65).map(|k| 0x7e00_0000_0000 + k * PAGE).collect();
+        title_memory_aliased(p, &far);
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert!(writable(p), "shown at many addresses: left open");
+        assert!(read_only(p + PAGE), "the other page is guarded");
+        assert!(t.changed(p / PAGE) && !t.clean());
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)], "copied at every take");
+        // Shaders may write it: guarded at its take.
+        t.arm(p, p + PAGE);
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)]);
+        assert!(read_only(p), "armed: guarded");
+        assert!(!t.changed(p / PAGE));
+        t.disarm();
+        title_memory_remapped(p, PAGE);
+        drop(t);
+        crate::nmt_pages::tests::set(None);
+        free(p);
     }
 
     #[test]
