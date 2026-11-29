@@ -76,8 +76,13 @@ pub(crate) struct Shadow {
     /// the runtime's, copied whole each time).
     tracked: Option<crate::watch::Tracked>,
     /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<std::collections::HashSet<(usize, usize)>>,
+    /// title memory there is older than the copy. mac (from notmytempo
+    /// shadow.rs `Flights::declare`, ryriiiigh): each counted once per
+    /// submission that declared it (the count, the last submission), freed
+    /// when the last of them is copied back ([`release_pending`]). Only the relay
+    /// (`LANDER=2`) numbers submissions; elsewhere every count is 1,
+    /// as the set it was.
+    pending: Mutex<Pending>,
     /// The copy's bytes before the submission ran where its shaders write:
     /// what the GPU wrote differs. Disjoint segments (offset, bytes) in
     /// order, and the 64 KiB pieces (by title address) already compared.
@@ -244,6 +249,39 @@ impl Widened {
 /// uses one form: the one its first capture chose.
 #[derive(Default)]
 struct Snapshot(Vec<(usize, Vec<u8>)>, std::collections::HashSet<usize>, crate::snapshot_spans::Spans);
+
+/// [`Shadow::pending`]: per range, how many submissions not copied back
+/// declared it, and the last that did.
+type Pending = std::collections::HashMap<(usize, usize), (u32, u64)>;
+
+/// Submission `by` declares `range`: counted once for it, however often it
+/// declares it (from notmytempo shadow.rs `Flights::declare`). `by` 0 (no
+/// relay) never counts twice: a set, as before.
+fn hold_pending(pending: &mut Pending, range: (usize, usize), by: u64) {
+    pending
+        .entry(range)
+        .and_modify(|(n, last)| {
+            if *last != by {
+                *n += 1;
+                *last = by;
+            }
+        })
+        .or_insert((1, by));
+}
+
+/// One submission that declared `range` is copied back: whether it was
+/// declared (from notmytempo shadow.rs `Flights::done`); freed only when no
+/// other submission still holds it.
+fn release_pending(pending: &mut Pending, range: (usize, usize)) -> bool {
+    match pending.get_mut(&range) {
+        Some((n, _)) if *n > 1 => {
+            *n -= 1;
+            true
+        }
+        Some(_) => pending.remove(&range).is_some(),
+        None => false,
+    }
+}
 
 impl Snapshot {
     /// Nothing kept, in either form.
@@ -842,23 +880,24 @@ impl Shadow {
     /// a title write there before the copy-back keeps the page's bytes from
     /// before it ([`crate::watch::Tracked::arm`]).
     pub(crate) fn writing(&self, address: usize, len: usize, marked: bool) {
+        self.writing_by(address, len, marked, 0);
+    }
+
+    /// [`Shadow::writing`] for submission `by` (mac: the relay's number of
+    /// the submission being prepared, `crate::host::relay::declare`; 0
+    /// without it): its pending range is counted for it ([`hold_pending`]).
+    pub(crate) fn writing_by(&self, address: usize, len: usize, marked: bool, by: u64) {
         if self.aliased {
             // Nothing to keep: shaders write title memory itself. A range
             // whose writes are not marked (root views) is noted, so that its
             // copy-back tells the other trackers over it; marked writes are
             // told page by page from the marks ([`Shadow::copy_back_marked`]).
             if !marked {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((address, address + len));
+                hold_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len), by);
             }
             return;
         }
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((address, address + len));
+        hold_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len), by);
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
             // mac (`NMT_PAGES=copies|views`): a page its take left open
@@ -991,11 +1030,14 @@ impl Shadow {
             // Writes meant to stay out of title memory (`crate::memory::
             // withholding`, `back` false) are in it already; their marks were
             // dropped, so the range is told whole, and counted.
-            let declared = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(address, address + len));
+            // mac: counted per submission ([`release_pending`]): with the relay a
+            // later flight declaring the same range keeps it declared, so
+            // its own copy-back tells the trackers too.
+            let declared = release_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len));
+            // mac (`LANDER=verify2`): the relay's order of it.
+            if declared && crate::host::relay::verifying() {
+                crate::host::relay::verify_released(std::ptr::from_ref(self) as usize, address, address + len);
+            }
             let (from, to) = self.inside(address, len);
             if from < to && (declared || !back) {
                 let start = self.start as usize;
@@ -1123,8 +1165,10 @@ impl Shadow {
         }
         // Every submitted step that declared the range is done with it (one
         // submission runs at a time), and the snapshot with the last range.
+        // mac: the relay still waits for a flight writing a copy that is
+        // not aliased (`crate::host::relay::declare`), so a count here is 1.
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.remove(&(address, address + len));
+        release_pending(&mut pending, (address, address + len));
         if pending.is_empty() {
             compared.clear();
             for (_, bytes) in segments.drain(..) {
@@ -1447,7 +1491,7 @@ impl Shadow {
             return false;
         }
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.iter().any(|&(a, b)| a < to && b > from) {
+        if pending.keys().any(|&(a, b)| a < to && b > from) {
             return false;
         }
         drop(pending);
@@ -1482,7 +1526,7 @@ impl Shadow {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
@@ -1589,7 +1633,7 @@ impl Shadow {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .any(|&(a, e)| a < to && e > from);
         self.copy_taken(from, to, busy, false, taken.0, taken.1)
     }
@@ -1693,6 +1737,13 @@ impl Shadow {
             add(C::WholeUs, started.elapsed().as_micros() as u64);
         }
         to - from
+    }
+
+    /// Tests: how many submissions not copied back hold `[from, to)`
+    /// pending (mac, [`hold_pending`]).
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self, from: usize, to: usize) -> u32 {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&(from, to)).map_or(0, |p| p.0)
     }
 
     /// Whether the copy may be brought up to date while a submission still
@@ -2656,6 +2707,28 @@ pub(crate) fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
         .rev()
         .find(|(_, s)| s.start + s.len >= end)
         .map(|(_, s)| s.clone())
+}
+
+/// mac (`RELAY_GPU_COPIES`, `crate::host::relay::gpu_copies`):
+/// whether a host copy of its own (not aliased) holds any of `[from, to)`:
+/// a title buffer's copy, a window's, a widened view, or a carved range
+/// (served by one). A GPU copy into aliased memory there would leave it
+/// stale within its submission.
+pub(crate) fn own_copy_over(from: u64, to: u64) -> bool {
+    if from >= to || carved(from, to) || !widened_in(from as usize, to as usize).is_empty() {
+        return from < to;
+    }
+    let own = |c: &Option<Arc<Shadow>>| c.as_ref().is_some_and(|c| !c.is_aliased());
+    {
+        let map = buffers_read();
+        let lowest = from.saturating_sub(MAX_SPAN.load(Ordering::Relaxed));
+        if map.range((lowest, 0)..(to, 0)).any(|(&(s, _), e)| s < to && e.end > from && own(&e.shadow)) {
+            return true;
+        }
+    }
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let lowest = from.saturating_sub(LOOSE_SPAN.load(Ordering::Relaxed));
+    map.range((lowest, 0)..(to, 0)).any(|(&(s, l), c)| s < to && s.saturating_add(l) > from && !c.is_aliased())
 }
 
 /// mac: whether an aliased region holds any of `[address, end)` (E5's

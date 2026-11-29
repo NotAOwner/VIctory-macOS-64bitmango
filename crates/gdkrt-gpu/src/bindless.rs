@@ -1594,6 +1594,22 @@ pub(crate) fn written_reach(viewed: &Viewed, page: usize, mut each: impl FnMut(&
     }
 }
 
+/// mac (`LANDER=2`, the boat's pages outside the plan, 30
+/// November): of the table slots `indices`, the unordered buffer views they
+/// hold now (copy, title address, bytes), under one take of the census
+/// lock. A draw declares the view it read in a slot when it is recorded
+/// (`crate::draw`'s `readable`); the title may write the slot again before
+/// the submission (why `Step::Slot` brings the view now in it up to date),
+/// and shaders then write through a view no list declared.
+pub(crate) fn slot_writes(viewed: &Viewed, indices: &[u32], mut each: impl FnMut(&Arc<Shadow>, u64, u64)) {
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    for index in indices {
+        if let Some(Seen::Buffer(shadow, address, len, true)) = inner.slots.get(index) {
+            each(shadow, *address, *len);
+        }
+    }
+}
+
 /// Past this many unordered ranges in one copy, [`written_ranges`] gives
 /// their hull (the walk is done under the heap's lock, per submission).
 const UNION_MAX: usize = 4096;

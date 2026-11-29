@@ -1326,38 +1326,49 @@ impl Host {
         };
         let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
         let mut marked_reach: super::relay::ByCopy = Vec::new();
+        // mac (the boat's pages outside the plan, 30 November): the table
+        // slots the lists' draws read, by heap, and what they declared.
+        let mut slots: Vec<(std::sync::Arc<crate::bindless::Viewed>, Vec<u32>)> = Vec::new();
+        let mut declared: Vec<(usize, usize)> = Vec::new();
+        // A write shaders may make: `[at, at + n)` of `copy`, marked or not.
+        let mut write = |plan: &mut super::relay::Plan, copy: &std::sync::Arc<crate::shadow::Shadow>, at: usize, n: usize, marked: bool| {
+            plan.marks |= marked;
+            // mac (the marked-write plan, 29 November): until the look reads
+            // the marks, what a marked write reaches: its view's range (a
+            // view's mark entry names the pages of the bytes written through
+            // it from its first byte, `Shadow::mark_entry`), in the whole
+            // pages the marks name, cut to the copy. The copy whole before:
+            // on the console textures and buffers share memory, and the
+            // texture and title-copy gates met it far from the write.
+            // verify2's (b) counts a marked page outside it.
+            if marked {
+                let (from, len) = copy.page_range(at as u64, n as u64);
+                let range = (from as usize, (from + len) as usize);
+                match marked_reach.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                    Some((_, list)) => list.push(range),
+                    None => marked_reach.push((copy.clone(), vec![range])),
+                }
+                return;
+            }
+            let range = (at, at + n);
+            plan.kinds.push((range.0, range.1, super::relay::KIND_DECLARED));
+            match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                Some((_, list)) => list.push(range),
+                None => plan.copies.push((copy.clone(), vec![range])),
+            }
+        };
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
                 match step {
                     Step::GpuWrite(copy, at, n, marked, _) => {
-                        plan.marks |= *marked;
-                        // mac (the marked-write plan, 29 November): until the
-                        // look reads the marks, what a marked write reaches:
-                        // its view's range (a view's mark entry names the
-                        // pages of the bytes written through it from its
-                        // first byte, `Shadow::mark_entry`), in the whole
-                        // pages the marks name, cut to the copy. The copy
-                        // whole before: on the console textures and buffers
-                        // share memory, and the texture and title-copy gates
-                        // met it far from the write. verify2's (b) counts a
-                        // marked page outside it.
-                        if *marked {
-                            let (from, len) = copy.page_range(*at as u64, *n as u64);
-                            let range = (from as usize, (from + len) as usize);
-                            match marked_reach.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                                Some((_, list)) => list.push(range),
-                                None => marked_reach.push((copy.clone(), vec![range])),
-                            }
-                            continue;
-                        }
-                        let range = (*at, at + n);
-                        plan.kinds.push((range.0, range.1, super::relay::KIND_DECLARED));
-                        match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                            Some((_, list)) => list.push(range),
-                            None => plan.copies.push((copy.clone(), vec![range])),
-                        }
+                        declared.push((*at, at + n));
+                        write(&mut plan, copy, *at, *n, *marked);
                     }
+                    Step::Slot(viewed, index) => match slots.iter_mut().find(|(v, _)| std::sync::Arc::ptr_eq(v, viewed)) {
+                        Some((_, list)) => list.push(*index),
+                        None => slots.push((viewed.clone(), vec![*index])),
+                    },
                     Step::Memory(_) => {
                         plan.memory = true;
                         plan.marks = true;
@@ -1384,6 +1395,34 @@ impl Host {
                 };
                 (at, value, n)
             }));
+        }
+        // mac (the boat's pages outside the plan, 30 November): a table
+        // slot's view now, where the title wrote the slot again after the
+        // draw that declared the view it read (the boat's verify2: 89 marked
+        // pages of an aliased region outside the plan, one submission):
+        // shaders write through the view now. Planned as the draw would have
+        // declared it (`crate::draw`'s `readable`; marked where its copy
+        // marks); views a list declares already add nothing.
+        if !slots.is_empty() {
+            let started = Instant::now();
+            super::lander::join(&mut declared, std::iter::empty());
+            let mut looked = 0u64;
+            let mut now = Vec::new();
+            for (viewed, indices) in &slots {
+                looked += indices.len() as u64;
+                crate::bindless::slot_writes(viewed, indices, |copy, at, n| {
+                    let n = n.min(copy.left(at)) as usize;
+                    let at = at as usize;
+                    if n > 0 && !super::lander::covers(&declared, at, at + n) {
+                        now.push((copy.clone(), at, n));
+                    }
+                });
+            }
+            let changed = now.len() as u64;
+            for (copy, at, n) in now {
+                write(&mut plan, &copy, at, n, copy.marked());
+            }
+            super::relay::slots_planned(looked, changed, started);
         }
         // Per copy: the marked writes' pages joined, their hull past
         // `MARKED_MOST` ranges (as `crate::bindless::written_reach`). A copy
@@ -2871,6 +2910,71 @@ mod tests {
         drop(take_done());
     }
 
+    /// mac (`LANDER=2`, `RELAY_READ_AHEAD=1`; after
+    /// notmytempo `fill_ahead`): a fill and a title copy that only read what
+    /// a flight may write do not wait for it. Where its landing leaves those
+    /// bytes as they were, the result is the plain order's and nothing is
+    /// counted; where it changes them (the case forced wrong), the check at
+    /// its landing counts it, and the next such read waits again.
+    #[test]
+    fn relay_read_ahead_does_not_settle_and_counts_bytes_a_landing_changed() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::{AHEAD_FORCED, ahead_counts, ahead_reset};
+        let x = vec![42u8; 4096];
+        let (mut y, mut z) = (vec![0u8; 1024], vec![0u8; 1024]);
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        AHEAD_FORCED.store(1, Relaxed);
+        ahead_reset();
+        let (waited, (changed, _)) = (waits(Why::ReadOnly), ahead_counts());
+        // Right: the landing writes x's bytes again; the fill reads ahead.
+        let first = relay_list(host, x.as_ptr() as usize, vec![42; 4096], None, 150, &order, 1);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = std::sync::Arc::new(host.new_list().unwrap());
+        second.defer_fill(y.as_mut_ptr(), x.as_ptr(), 1024);
+        second.close();
+        let ahead = ahead_counts().1;
+        let back2 = host.execute_title(1, vec![second]);
+        assert!(ahead_counts().1 > ahead, "the fill read ahead");
+        settle(By::Signal);
+        assert!(y.iter().all(|&v| v == 42), "the plain order's bytes");
+        assert_eq!(waits(Why::ReadOnly), waited, "no settle for it");
+        assert_eq!(ahead_counts().0, changed, "nothing counted where the landing left the bytes");
+        // Forced wrong: the landing changes x; the copy read ahead took the
+        // old bytes, and the check counts it.
+        let third = relay_list(host, x.as_ptr() as usize, vec![43; 4096], None, 150, &order, 3);
+        third.close();
+        let back3 = host.execute_title(1, vec![third]);
+        let fourth = std::sync::Arc::new(host.new_list().unwrap());
+        fourth.defer_copy(z.as_mut_ptr(), x.as_ptr(), 1024);
+        fourth.close();
+        let back4 = host.execute_title(1, vec![fourth]);
+        settle(By::Signal);
+        assert!(z.iter().all(|&v| v == 42), "read ahead of the landing");
+        assert_eq!(ahead_counts().0, changed + 1, "the check counted the bytes the landing changed");
+        assert_eq!(waits(Why::ReadOnly), waited, "no settle for it either");
+        // From then on such reads wait (counted) and read the landed bytes.
+        let fifth = relay_list(host, x.as_ptr() as usize, vec![44; 4096], None, 150, &order, 5);
+        fifth.close();
+        let back5 = host.execute_title(1, vec![fifth]);
+        let sixth = std::sync::Arc::new(host.new_list().unwrap());
+        sixth.defer_copy(z.as_mut_ptr(), x.as_ptr(), 1024);
+        sixth.close();
+        let back6 = host.execute_title(1, vec![sixth]);
+        settle(By::Signal);
+        assert!(z.iter().all(|&v| v == 44), "waited for the landing");
+        assert!(waits(Why::ReadOnly) > waited, "the read waited, counted");
+        AHEAD_FORCED.store(0, Relaxed);
+        ahead_reset();
+        drop((back, back2, back3, back4, back5, back6));
+        drop(take_done());
+    }
+
     /// mac (`LANDER`): a sequence of landings and title copies that
     /// read them leaves the same title memory with the lander off, on (one
     /// in the air) and with the relay (several).
@@ -3226,6 +3330,8 @@ mod tests {
             });
         };
         let before = (waits(Why::Declare), waits(Why::Marks));
+        let declared = relay::declare_counts();
+        assert!(!cp.is_aliased(), "a copy that is not aliased (a snapshot per copy)");
         // Declared on the same copy.
         let first = std::sync::Arc::new(host.new_list().unwrap());
         first.defer_gpu_write(&cp, p, PAGE, false);
@@ -3240,6 +3346,8 @@ mod tests {
         settle(By::Signal);
         assert!(waits(Why::Declare) > before.0, "the declaration waited, counted");
         assert!(landed_first, "for the first's landing");
+        let now = relay::declare_counts();
+        assert!(now.1 > declared.1 && now.0 == declared.0, "counted as still waiting (not aliased), none gone ahead");
         // Marked writes on two copies, the GPU held 200 ms.
         let held = hold_queue(host, 200);
         let third = std::sync::Arc::new(host.new_list().unwrap());
@@ -3264,6 +3372,91 @@ mod tests {
         drop((cp, cq));
         crate::watch::tests::free(p);
         crate::watch::tests::free(q);
+    }
+
+    /// mac (`LANDER=2`, 30 November; after notmytempo shadow.rs
+    /// `Flights`): writes declared on an aliased copy by two flights in the
+    /// air at once (the same range, overlapping ranges, disjoint ranges) do
+    /// not wait (counted as gone ahead); a range stays pending until its last
+    /// declaring flight has landed (still pending after the first, free after
+    /// the second); the flights land in send order and leave title memory as
+    /// the plain order does. With verify2 the second declaration is counted
+    /// as one the relay lets go ahead, and no copy-back in the relay's order
+    /// finds its range released.
+    #[test]
+    fn relay_declarations_on_an_aliased_copy_go_ahead_and_are_held_per_flight() {
+        use crate::host::lander::{Why, waits};
+        use crate::watch::PAGE;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let Some((buffer, data)) = host.shared_buffer((4 * PAGE) as u64) else {
+            return; // no host GPU here
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        // Title memory is the buffer's own (aliased): its mapping.
+        let base = data as usize;
+        let copy = crate::shadow::Shadow::new_aliased(buffer, data, gpu, base as u64, (4 * PAGE) as u64);
+        crate::shadow::register_aliased(copy.clone());
+        let r = |from: usize, pages: usize| (base + from * PAGE, base + (from + pages) * PAGE);
+        // (first's range, second's range) in pages.
+        let cases = [(r(0, 2), r(0, 2)), (r(0, 2), r(1, 2)), (r(0, 1), r(2, 1))];
+        let run = |mode: u8, (one, two): ((usize, usize), (usize, usize))| {
+            // SAFETY: the buffer's mapping, ours.
+            unsafe { std::ptr::write_bytes(data, 0, 4 * PAGE) };
+            crate::host::lander::FORCED.store(mode, Relaxed);
+            let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let (declare, ahead, given) = (waits(Why::Declare), relay::declare_counts(), relay::ahead());
+            // Each landing writes 4 KiB of title memory, the second's over
+            // part of the first's.
+            let first = relay_list(host, base, vec![1; 4096], None, 100, &order, 1);
+            first.defer_gpu_write(&copy, one.0, one.1 - one.0, false);
+            first.close();
+            let back = host.execute_title(1, vec![first]);
+            // The GPU held: the second stays in the air after the first lands.
+            let held = (mode == 4).then(|| hold_queue(host, 700));
+            let second = relay_list(host, base + 2048, vec![2; 4096], None, 0, &order, 2);
+            second.defer_gpu_write(&copy, two.0, two.1 - two.0, false);
+            second.close();
+            let back2 = host.execute_title(1, vec![second]);
+            if mode == 4 {
+                assert_eq!(waits(Why::Declare), declare, "the declaration did not wait");
+                assert_eq!(relay::declare_counts().0, ahead.0 + 1, "counted as gone ahead");
+                assert!(relay::ahead() > given, "the second was given with the first in the air");
+                let started = Instant::now();
+                while !order.lock().unwrap().contains(&1) && started.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(*order.lock().unwrap(), vec![1], "the first landed, the second is held");
+                assert_eq!(copy.pending_count(two.0, two.1), 1, "the second's range is still pending");
+                if one != two {
+                    assert_eq!(copy.pending_count(one.0, one.1), 0, "the first's range is free");
+                }
+            }
+            if let Some(held) = held {
+                held.join().unwrap();
+            }
+            settle(By::Signal);
+            assert_eq!(*order.lock().unwrap(), vec![1, 2], "landed in send order");
+            assert_eq!(copy.pending_count(one.0, one.1) + copy.pending_count(two.0, two.1), 0, "free after the second");
+            drop((back, back2));
+            drop(take_done());
+            // SAFETY: as above.
+            unsafe { std::slice::from_raw_parts(data, 4 * PAGE) }.to_vec()
+        };
+        for case in cases {
+            let plain = run(1, case);
+            assert!(plain[..2048].iter().all(|&b| b == 1) && plain[2048..6144].iter().all(|&b| b == 2));
+            assert_eq!(run(4, case), plain, "with the relay: the plain order's title memory");
+            relay::verify_held_clear();
+            let (early, _) = (relay::verify_freed_early(), relay::verify_declare_counts());
+            assert_eq!(run(5, case), plain, "with verify2");
+            assert!(relay::verify_declare_counts().0 >= 1, "verify2: counted as one the relay lets go ahead");
+            assert_eq!(relay::verify_freed_early(), early, "verify2: no range found released early");
+        }
+        assert!(crate::shadow::unregister_aliased(base as u64));
     }
 
     /// mac (`LANDER=2`): a later part of a copy-order split is
@@ -3317,6 +3510,102 @@ mod tests {
             drop(back);
             drop(take_done());
         }
+    }
+
+    /// mac (`RELAY_GPU_COPIES=1`, `notes/relay.md` "Title copies on
+    /// the GPU"): a title copy into what a flight writes on the GPU in place
+    /// (aliased memory, a declared range; its landing slow) goes to the GPU
+    /// behind it: no wait for that flight, no split wait for a copy-order
+    /// split's later part, and title memory (the aliased copy's own bytes)
+    /// after the landings is the plain order's. With `=verify` the old path,
+    /// checked at the landing: nothing differs. A destination shown at a
+    /// second address keeps the old path. Needs Rosetta (the aliasing).
+    #[test]
+    fn relay_a_title_copy_into_what_a_flight_writes_goes_to_the_gpu_in_order() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::gpu_copies;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if !crate::watch::rosetta() {
+            eprintln!("skipped: needs Rosetta (the aliasing)");
+            return;
+        }
+        let _exclusive = Exclusive::enter(true, false, false);
+        let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let page = crate::watch::PAGE;
+        let p = crate::watch::tests::pool(2);
+        assert!(crate::alias::alias_region(p, 2 * page, false));
+        let shadow = crate::shadow::find_aliased(p as u64, (p + 2 * page) as u64).expect("an aliased copy");
+        let (dst, src) = (p, p + page);
+        // The first writes 0x22 over the destination page on the GPU, as it
+        // declares, and lands slowly; the second (or a split's later part)
+        // copies 64 bytes of the source (0x55) into it at 64.
+        let run = |split: bool| {
+            // SAFETY: our pool's pages.
+            unsafe {
+                std::ptr::write_bytes(dst as *mut u8, 0, page);
+                std::ptr::write_bytes(src as *mut u8, 0x55, page);
+            }
+            let before = (waits(Why::Copy), waits(Why::Split), gpu_copies::counts());
+            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
+            let (up, data) = host.upload_buffer(page as u64).expect("an upload buffer");
+            // SAFETY: the upload buffer's own mapping, `page` bytes.
+            unsafe { std::ptr::write_bytes(data, 0x22, page) };
+            // SAFETY: an open list; both buffers hold `page` bytes there.
+            unsafe { lists[0].list.CopyBufferRegion(&shadow.buffer, shadow.offset(dst as u64), &up, 0, page as u64) };
+            lists[0].keep(&up);
+            shadow.gpu_writes(&lists[0], dst as u64, page as u64, false);
+            lists[0].defer_after(|| std::thread::sleep(Duration::from_millis(150)));
+            if split {
+                lists[1].starts_after_copy();
+            }
+            lists[1].defer_copy((dst + 64) as *mut u8, src as *const u8, 64);
+            lists.iter().for_each(|l| l.close());
+            let parts = if split { copy_order_parts(lists.to_vec()) } else { lists.iter().map(|l| vec![l.clone()]).collect() };
+            assert_eq!(parts.len(), 2);
+            let mut back = Vec::new();
+            for part in parts {
+                back.extend(host.execute_title(1, part));
+            }
+            settle(By::Signal);
+            drop(back);
+            drop(take_done());
+            // SAFETY: our pool's page.
+            let bytes = unsafe { std::slice::from_raw_parts(dst as *const u8, page) }.to_vec();
+            let after = (waits(Why::Copy), waits(Why::Split), gpu_copies::counts());
+            (bytes, after.0 - before.0, after.1 - before.1, [0, 1, 2, 3].map(|i| {
+                let (a, b) = ([after.2.0, after.2.1, after.2.2, after.2.3], [before.2.0, before.2.1, before.2.2, before.2.3]);
+                a[i] - b[i]
+            }))
+        };
+        let plain: Vec<u8> = (0..page).map(|i| if (64..128).contains(&i) { 0x55 } else { 0x22 }).collect();
+        for split in [false, true] {
+            for mode in [1u64, 2, 3] {
+                gpu_copies::FORCED.store(mode, Relaxed);
+                let (bytes, copy_waits, split_waits, [done, _, checked, differed]) = run(split);
+                assert!(bytes == plain, "mode {mode}, split {split}: the copy's bytes over the flight's, as in the plain order");
+                if mode == 2 {
+                    assert_eq!(done, 1, "split {split}: made on the GPU");
+                    assert_eq!((copy_waits, split_waits), (0, 0), "split {split}: no wait for the flight, no split wait");
+                } else {
+                    assert_eq!(done, 0, "mode {mode}, split {split}: the old path");
+                }
+                if mode == 3 {
+                    assert_eq!((checked, differed), (1, 0), "split {split}: checked at the landing, nothing differed");
+                }
+            }
+        }
+        // Shown at a second address: the old path, the same bytes.
+        let q = crate::watch::tests::pool(1);
+        crate::watch::title_memory_aliased(q, &[dst]);
+        gpu_copies::FORCED.store(2, Relaxed);
+        let two = gpu_copies::kept_two();
+        let (bytes, _, _, [done, ..]) = run(false);
+        assert!(bytes == plain, "two addresses: the plain order's bytes");
+        assert_eq!((done, gpu_copies::kept_two() - two), (0, 1), "two addresses: kept the old path, counted");
+        gpu_copies::FORCED.store(0, Relaxed);
     }
 
     /// mac (`LANDER=verify2`): a submission that writes a page
@@ -3527,6 +3816,82 @@ mod tests {
         }
         drop(plan);
         drop(lists);
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (the boat's pages outside the plan, 30 November): a draw declares
+    /// the unordered view it read in a table slot (page 1); the title writes
+    /// the slot again before the submission (a view on page 3). Shaders
+    /// write through the view now and mark its page: the plan of the
+    /// declarations alone missed it (verify2's (b) counted it); the plan now
+    /// holds it, counted as a slot view no list declared, and verify2 finds
+    /// nothing outside. An unchanged slot adds nothing.
+    #[test]
+    fn relay_plans_a_table_slot_the_title_wrote_after_the_draw() {
+        use crate::bindless::{Seen, Viewed};
+        use crate::host::lander::WriteSet;
+        use crate::host::relay::{self, KIND_MARKED, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let marked = copy.marked();
+        let viewed = std::sync::Arc::new(Viewed::new(false));
+        // The draw: the view in slot 7 then, on page 1, declared.
+        viewed.set_seen(7, Some(Seen::Buffer(copy.clone(), (p + PAGE + 0x100) as u64, 0x200, true)));
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        list.defer_gpu_write(&copy, p + PAGE + 0x100, 0x200, marked);
+        list.defer_slot(&viewed, 7);
+        list.close();
+        let changed = relay::slots_changed();
+        let page1 = if marked { (p + PAGE, p + 2 * PAGE) } else { (p + PAGE + 0x100, p + PAGE + 0x300) };
+        let page3 = if marked { (p + 3 * PAGE, p + 4 * PAGE) } else { (p + 3 * PAGE + 0x40, p + 3 * PAGE + 0x140) };
+        let of_copy = |plan: &Plan| -> Vec<(usize, usize)> {
+            let mut l: Vec<(usize, usize)> = plan
+                .copies
+                .iter()
+                .filter(|(c, _)| std::sync::Arc::ptr_eq(c, &copy))
+                .flat_map(|(_, l)| l.iter().copied())
+                .collect();
+            l.sort_unstable();
+            l
+        };
+        // The slot as the draw read it: the declaration only.
+        let before = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        assert_eq!(of_copy(&before), vec![page1], "the declared view only");
+        assert_eq!(relay::slots_changed(), changed, "an unchanged slot adds nothing");
+        // The title writes the slot again: a view on page 3.
+        viewed.set_seen(7, Some(Seen::Buffer(copy.clone(), (p + 3 * PAGE + 0x40) as u64, 0x100, true)));
+        let plan = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        assert_eq!(of_copy(&plan), vec![page1, page3], "the declared view and the view now in the slot");
+        assert_eq!(relay::slots_changed(), changed + 1, "counted as a view no list declared");
+        if marked {
+            assert!(plan.kinds.contains(&(page3.0, page3.1, KIND_MARKED)), "planned as a marked write: {:x?}", plan.kinds);
+            // verify2: the look has the declared range and the page the
+            // shaders marked through the view now.
+            let landed = || {
+                let mut set = WriteSet::default();
+                set.copy(&copy, p + PAGE + 0x100, 0x200, true);
+                set.marked_page(&copy, p + 3 * PAGE);
+                set
+            };
+            let found = relay::verify_found();
+            relay::verify_give(u64::MAX - 4, &before);
+            relay::verify_landed(u64::MAX - 4, landed(), Duration::ZERO);
+            assert_eq!(relay::verify_found().1, found.1 + 1, "the declarations' plan missed the page (verify2's (b))");
+            relay::verify_give(u64::MAX - 3, &plan);
+            relay::verify_landed(u64::MAX - 3, landed(), Duration::ZERO);
+            assert_eq!(relay::verify_found().1, found.1 + 1, "the plan now holds it: nothing outside");
+        }
+        viewed.set_seen(7, None);
+        drop((before, plan, list));
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
