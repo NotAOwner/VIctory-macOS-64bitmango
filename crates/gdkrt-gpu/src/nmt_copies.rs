@@ -179,12 +179,79 @@ pub(crate) fn log(frames: f64, copy_ms: f64, copy_mb: f64) {
     tracing::info!("{}", line(mode(), copy_ms, copy_mb, wall, &n, frames));
 }
 
-/// A copy of `len` bytes of title memory into a host copy: the big ones
-/// are counted.
-pub(crate) fn copied(len: usize) {
-    if len >= BIG {
-        add(C::Big, 1);
-        add(C::BigBytes, len as u64);
+/// Whether a copy of `len` bytes into a host copy is made in pieces
+/// ([`cut`]); counts the big ones.
+pub(crate) fn wide(len: usize) -> bool {
+    if len < BIG {
+        return false;
+    }
+    add(C::Big, 1);
+    add(C::BigBytes, len as u64);
+    mode() & WIDE != 0
+}
+
+/// Piece `i` of a copy of `len` bytes: `(offset, bytes)`, [`PIECE`] bytes
+/// but the last.
+fn piece(i: usize, len: usize) -> (usize, usize) {
+    let at = i * PIECE;
+    (at, PIECE.min(len - at))
+}
+
+/// All the pieces of a copy of `len` bytes.
+#[cfg(test)]
+fn pieces(len: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..len.div_ceil(PIECE)).map(move |i| piece(i, len))
+}
+
+/// From notmytempo gdkrt-wide-copy.patch (`wide_each`, `copy_mapped`):
+/// `copy(at, len)` for each piece of `[0, len)`, on this thread and on the
+/// texture workers that are free. The pieces have nothing to do with one
+/// another: each is read and stored as the whole would be, by whichever
+/// thread takes it.
+///
+/// Ours: the helpers are spawned onto the workers, and this thread takes
+/// pieces itself and then waits only for pieces a helper took (each a
+/// plain copy that runs to its end). It never runs another job of the pool
+/// while it waits, so a refresh that holds its copy's locks cannot pick up
+/// work that waits for them; a helper that starts after the last piece was
+/// taken finds nothing and touches nothing.
+#[cfg(windows)]
+pub(crate) fn cut(len: usize, copy: impl Fn(usize, usize) + Send + Sync + 'static) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    add(C::Cut, 1);
+    let n = len.div_ceil(PIECE);
+    struct Work<F> {
+        next: AtomicUsize,
+        done: AtomicUsize,
+        n: usize,
+        len: usize,
+        copy: F,
+    }
+    impl<F: Fn(usize, usize)> Work<F> {
+        fn run(&self) {
+            loop {
+                let i = self.next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if i >= self.n {
+                    return;
+                }
+                let (at, bytes) = piece(i, self.len);
+                (self.copy)(at, bytes);
+                self.done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+    let work = Arc::new(Work { next: AtomicUsize::new(0), done: AtomicUsize::new(0), n, len, copy });
+    if let Some(pool) = crate::texture::worker_pool() {
+        for _ in 1..n.min(pool.current_num_threads() + 1) {
+            let work = work.clone();
+            pool.spawn(move || work.run());
+        }
+    }
+    work.run();
+    while work.done.load(std::sync::atomic::Ordering::Acquire) < n {
+        std::hint::spin_loop();
+        std::thread::yield_now();
     }
 }
 
@@ -225,6 +292,38 @@ pub(crate) mod tests {
         MODE.with(|m| m.set(Some(rule(Some("1")))));
         assert!(counting() && locks());
         MODE.with(|m| m.set(None));
+    }
+
+    #[test]
+    fn big_copies_are_cut_in_pieces_that_cover_them() {
+        MODE.with(|m| m.set(Some(rule(Some("wide")))));
+        assert!(!wide(BIG - 1));
+        assert!(wide(BIG));
+        MODE.with(|m| m.set(Some(rule(Some("count")))));
+        assert!(!wide(BIG), "counted, not cut");
+        MODE.with(|m| m.set(None));
+        let len = 3 * PIECE + 5;
+        let p: Vec<_> = pieces(len).collect();
+        assert_eq!(p, vec![(0, PIECE), (PIECE, PIECE), (2 * PIECE, PIECE), (3 * PIECE, 5)]);
+        assert_eq!(p.iter().map(|&(_, n)| n).sum::<usize>(), len);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cut_copy_copies_every_piece_once() {
+        let len = 3 * PIECE + 5;
+        let src: Vec<u8> = (0..len).map(|i| (i * 7 + i / PIECE) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let (to, from) = (dst.as_mut_ptr() as usize, src.as_ptr() as usize);
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        cut(len, move |at, n| {
+            counted.fetch_add(1, Relaxed);
+            // SAFETY: inside both buffers, which outlive the cut; pieces apart.
+            unsafe { std::ptr::copy_nonoverlapping((from + at) as *const u8, (to + at) as *mut u8, n) };
+        });
+        assert_eq!(calls.load(Relaxed), 4);
+        assert!(dst == src);
     }
 
     #[test]

@@ -5186,9 +5186,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
-    // mac: big copies counted (`NMT_COPIES`).
-    if !title_dst {
-        crate::nmt_copies::copied(len);
+    // From notmytempo gdkrt-wide-copy.patch (`NMT_COPIES=wide`):
+    // a big copy into a host copy in pieces, on several threads; each piece
+    // is copied (and its unmapped pages found) as the whole would be. Big
+    // copies counted either way.
+    if !title_dst && crate::nmt_copies::wide(len) {
+        let (to, from) = (dst as usize, src as usize);
+        crate::nmt_copies::cut(len, move |at, n| copy_mapped((to + at) as *mut u8, (from + at) as *const u8, n, false));
+        return;
     }
     // The kernel writes the destination: it must not be guarded meanwhile.
     let _writing = title_dst.then(|| crate::watch::writing(dst as usize, len));
