@@ -190,6 +190,35 @@ pub(crate) fn pump_held_if_free(why: Why) {
     let _ = why;
 }
 
+/// Tests: `segment` held on `queue` behind `waits`, then a pump; whether
+/// the queue still holds work.
+#[cfg(all(test, windows))]
+pub(crate) fn hold_and_pump(
+    queue: This,
+    segment: std::sync::Arc<crate::host::HostList>,
+    waits: Vec<crate::hold::ValueWait>,
+) -> bool {
+    let mut held = held();
+    held.push(queue as usize, Item::Segment(segment, waits));
+    pump(&mut held, Why::Submission);
+    held.holds_work(queue as usize)
+}
+
+/// Tests: whether `queue` holds work.
+#[cfg(all(test, windows))]
+pub(crate) fn holds(queue: This) -> bool {
+    held().holds_work(queue as usize)
+}
+
+/// Tests: a graphics queue of ours (kept for the run).
+#[cfg(all(test, windows))]
+pub(crate) fn test_queue() -> This {
+    let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+    let mut q = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+    q
+}
+
 /// How long a queue's head may wait before it runs anyway.
 // shortcut: a safety valve against a wait nothing satisfies (a write we do
 // not make), which would hold the title's fences until its 30 s watchdog
@@ -307,6 +336,9 @@ fn pump(held: &mut Holding, why: Why) {
         signal: &mut signal,
         owed: &mut owed,
         ahead: unwaited::prewarms(),
+        // mac (`LANDER=2`): a value a flight's landing will leave
+        // there meets it (from notmytempo's `late_met`).
+        met_ahead: &|wait| crate::host::relay::on() && crate::host::relay::met_ahead(wait),
         joining,
     });
     crate::host::joined::count(&pumped);

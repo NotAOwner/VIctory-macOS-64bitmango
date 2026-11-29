@@ -136,6 +136,7 @@ fn verdict<S>(
     piece: &[(S, bool)],
     leaves: &dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
     read: &dyn Fn(u64, u8) -> Option<u64>,
+    met_ahead: &dyn Fn(&ValueWait) -> bool,
 ) -> Verdict {
     let (mut via, mut unknown, mut memory) = (0, 0, false);
     for wait in waits {
@@ -144,6 +145,7 @@ fn verdict<S>(
             Some(_) => return Verdict::Piece,
             None => match wait.holds(read) {
                 Some(true) => {}
+                Some(false) if met_ahead(wait) => {}
                 Some(false) => memory = true,
                 None => unknown += 1,
             },
@@ -211,7 +213,7 @@ impl<S> Held<S> {
                         Some((Item::Segment(head, waits), since, fresh)) => {
                             let joining = w.joining.as_ref().expect("joining");
                             let (leaves, can_join) = (joining.leaves, joining.can_join);
-                            let mut v = verdict(waits, &piece.segments, leaves, w.read);
+                            let mut v = verdict(waits, &piece.segments, leaves, w.read, w.met_ahead);
                             // What a piece left to the host GPU owes may be
                             // what they wait for: finished first, as
                             // without the switch, and looked at again.
@@ -226,7 +228,7 @@ impl<S> Held<S> {
                                     Vec::new()
                                 };
                                 if (w.owed)(waits.as_slice(), &next) {
-                                    v = verdict(waits, &piece.segments, leaves, w.read);
+                                    v = verdict(waits, &piece.segments, leaves, w.read, w.met_ahead);
                                 }
                             }
                             match v {
@@ -437,6 +439,7 @@ mod tests {
             signal: &mut signal,
             owed: &mut owed,
             ahead: false,
+            met_ahead: &|_| false,
             joining: Some(Joining { leaves: &leaves, can_join: &can_join, run: &mut run }),
         })
     }
