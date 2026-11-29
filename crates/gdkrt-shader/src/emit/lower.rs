@@ -790,7 +790,7 @@ impl<'a> Lower<'a> {
             }
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
+        let mut writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
@@ -886,11 +886,20 @@ impl<'a> Lower<'a> {
             }
             // Mac: UAV accesses that lean on the console wave's lockstep
             // across 32-lane host waves (`uav_order`; trustno1 #2421),
-            // counted for the log.
+            // counted for the log, ordered with `halves_order`.
             let order = uav_order::applies(x)
                 .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
                 .flatten();
             uav_order::note(order.as_ref());
+            // Ordered with group barriers that fence UAVs too (title memory
+            // stores do not count for `writes_uavs` above).
+            if x.mac.halves_order
+                && let Some(order) = order
+                && !order.barriers.is_empty()
+            {
+                split_barriers.extend(order.barriers);
+                writes_uavs = true;
+            }
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {

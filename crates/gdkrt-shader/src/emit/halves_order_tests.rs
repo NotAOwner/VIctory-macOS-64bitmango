@@ -5,8 +5,9 @@
 
 use super::halves_local_tests::{PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, native, sop1, store};
 use super::lower::uav_order::{Order, analyze};
+use super::lower::{self, Mac};
 use crate::structure::Set;
-use crate::{gfx10, ir, resource, structure};
+use crate::{gfx10, io, ir, resource, structure};
 
 const EXEC: u8 = 126;
 const VCC: u8 = 106;
@@ -147,4 +148,98 @@ fn a_load_after_a_store_both_in_divergent_code_is_counted_unordered() {
     assert!(o.needed());
     assert!(at.is_empty());
     assert_eq!(un, ["buffer_load_dword"]);
+}
+
+/// `body` lowered as a wave64 group of `threads` on a host of 32-lane waves
+/// (or of 64), with `HALVES_ORDER` (`Mac::halves_order`) as `on`:
+/// the group barriers placed for split waves (`Lowered::split_barriers`).
+fn barriers(body: &[u32], threads: u32, host_wave32: bool, on: bool) -> usize {
+    let words = program(body);
+    let native = native(&words, threads, 0);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        view_marks: false,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        narrow_waves: host_wave32,
+        halves_local: Default::default(),
+        mac: Mac {
+            halves_order: on,
+            ..Default::default()
+        },
+        host_wave32,
+    })
+    .expect("lower")
+    .split_barriers
+}
+
+/// With the switch, the barrier goes in (also for a group of two console
+/// waves); without it, on a host of 64-lane waves, or in a group one host
+/// wave holds, the program is as before.
+#[test]
+fn the_switch_places_the_barriers_on_32_lane_hosts_only() {
+    let body = cat(&[&store(0, 0), &load(4, 4), &[S_WAITCNT_VM], &store(4, 8)]);
+    assert_eq!(barriers(&body, 64, true, true), 1);
+    assert_eq!(barriers(&body, 128, true, true), 1);
+    assert_eq!(barriers(&body, 64, true, false), 0, "switch off");
+    assert_eq!(barriers(&body, 64, false, true), 0, "64-lane host");
+    assert_eq!(barriers(&body, 32, true, true), 0, "one host wave");
+    let before = cat(&[&store(0, 0), &[THREAD_0, SAVEEXEC, execz(3)], &load(4, 4), &[S_WAITCNT_VM, RESTORE]]);
+    assert_eq!(barriers(&before, 64, true, true), 1, "at the end before the branch");
+    let unordered = cat(&[&[THREAD_0, SAVEEXEC, execz(5)], &store(0, 0), &load(4, 4), &[S_WAITCNT_VM, RESTORE]]);
+    assert_eq!(barriers(&unordered, 64, true, true), 0, "nowhere to put one");
+}
+
+/// The barrier is written: one more `dx.op.barrier` call than without.
+#[test]
+fn the_barrier_is_written() {
+    let body = cat(&[&store(0, 0), &load(4, 4), &[S_WAITCNT_VM], &store(4, 8)]);
+    let words = program(&body);
+    let native = native(&words, 64, 0);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let lower = |on: bool| {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: true,
+            halves_local: Default::default(),
+            mac: Mac {
+                halves_order: on,
+                ..Default::default()
+            },
+            host_wave32: true,
+        })
+        .expect("lower")
+    };
+    let (off, on) = (lower(false), lower(true));
+    assert_eq!(on.barriers, off.barriers + 1);
 }

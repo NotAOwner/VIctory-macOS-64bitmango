@@ -291,14 +291,22 @@ fn halves_scan() {
                     ..run
                 },
             );
-            (base.is_ok(), order, compare(&base, &strict))
+            let ordered = crate::emit::translate_with(
+                &bytes,
+                crate::emit::Options {
+                    halves_order: true,
+                    ..run
+                },
+            );
+            (base.is_ok(), order, compare(&base, &strict), compare(&base, &ordered))
         }));
-        let Ok((translated, order, strict)) = r else {
+        let Ok((translated, order, strict, ordered)) = r else {
             add("panicked".into());
             continue;
         };
         add(format!("translated: {translated}"));
         add(format!("#2389 strict: {strict}"));
+        add(format!("#2421 HALVES_ORDER=1: {ordered}"));
         let mut line = Vec::new();
         if strict != "same" {
             line.push(format!("strict={strict}"));
@@ -311,7 +319,7 @@ fn halves_scan() {
             if unordered > 0 {
                 add("#2421 with unordered sites".into());
             }
-            line.push(format!("order barriers={barriers} unordered={unordered}"));
+            line.push(format!("order barriers={barriers} unordered={unordered} ordered={ordered}"));
         }
         if !line.is_empty() {
             writeln!(per, "{hash} threads={threads} translated={translated} {}", line.join(" ")).unwrap();

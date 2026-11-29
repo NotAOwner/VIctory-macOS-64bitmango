@@ -685,6 +685,19 @@ pub struct Options {
     /// of kept. From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker,
     /// 8dd30fc6). The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
+    /// A wave64 compute program of more than 32 threads, on a host of
+    /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
+    /// UAV store with no group barrier between, which the console wave's
+    /// lockstep orders, gets group barriers with the UAV fence where every
+    /// lane of the group runs together: before such a load, or at the end
+    /// of a block before divergent code that reaches one
+    /// (`lower::uav_order`). A load in divergent code that only divergent
+    /// stores reach stays as it was. Exact where it applies; it costs a
+    /// group barrier per site, and since addresses are not looked at, also
+    /// in programs whose lanes only load back their own stores. Hand port
+    /// of trustno1-coder/gdkrt-NVIDIA #2421 (steven-seagull27, 8be4a73f).
+    /// The shader cache keys on it. Mac.
+    pub halves_order: bool,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1200,6 +1213,7 @@ fn emit_form(
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
+            halves_order: options.halves_order,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {

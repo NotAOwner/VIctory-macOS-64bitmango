@@ -167,6 +167,28 @@ pub(crate) fn lds_rounds() -> bool {
     })
 }
 
+/// Hand port of trustno1-coder/gdkrt-NVIDIA #2421 (steven-seagull27,
+/// 8be4a73f): whether a wave64 compute program of more than 32 threads that
+/// loads a UAV after a UAV store with no group barrier between gets group
+/// barriers where every lane of the group runs together
+/// (`gdkrt_shader::emit::Options::halves_order`): only with
+/// `HALVES_ORDER=1`. The console wave's lockstep orders such a load
+/// after another lane's store; two 32-lane host waves do not. The programs
+/// that have it are logged at translation either way ("UAV order across
+/// 32-lane halves").
+pub(crate) fn halves_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HALVES_ORDER").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HALVES_ORDER=1: wave64 compute programs that load a UAV after another lane's store get group barriers where every lane runs together"
+            );
+        }
+        on
+    })
+}
+
 /// From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
