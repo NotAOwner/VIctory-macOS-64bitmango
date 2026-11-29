@@ -93,6 +93,9 @@ pub(crate) struct Plan {
     pub(crate) reads: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes: address, the value if known, bytes.
     pub(crate) values: Vec<(usize, Option<u64>, usize)>,
+    /// `verify2` only: what its lists declare and land, joined, without the
+    /// copies the heaps' unordered views reach (`Host::relay_plan`).
+    pub(crate) declared: Vec<(usize, usize)>,
 }
 
 struct Flight {
@@ -710,30 +713,56 @@ struct Planned {
     value: u64,
     /// What it may write (joined).
     written: Vec<(usize, usize)>,
+    /// Of it, what its lists declare and land (without the copies the
+    /// heaps' unordered views reach).
+    declared: Vec<(usize, usize)>,
     /// It may write every copy until its look.
     everywhere: bool,
     /// It may set marks.
     marks: bool,
 }
 
-/// Pages watched until the next hand-over: copy, from, to.
-type Watched = Vec<(Arc<Shadow>, usize, usize)>;
+/// Bits of 4-byte words of a 64 KiB page.
+type Words = Box<[u64; 256]>;
+
+/// A page watched until the next hand-over.
+struct WatchedPage {
+    copy: Arc<Shadow>,
+    from: usize,
+    to: usize,
+    /// The words of its page whose bytes the plain landing took from the
+    /// GPU (the copy differed from what it held before the submission);
+    /// none: the GPU changed nothing there.
+    gpu: Option<Words>,
+    /// In a declared range of the copy: bytes are kept for a landing after
+    /// a title write (a snapshot, or the page armed). Else (a marked page
+    /// no list declared, e.g. through the heap's views) a title write
+    /// before the landing has the marked copy-back keep the title's page
+    /// and drop the GPU's bytes (`Shadow::marked_pages`).
+    kept: bool,
+}
+
+type Watched = Vec<WatchedPage>;
 
 struct Verify {
     /// Given, not finished yet, in send order.
     given: VecDeque<Planned>,
     /// The pages that went back since the last hand-over.
     watched: Watched,
+    /// The words the plain landing's copy-backs took from the GPU, by page
+    /// ([`verify_changed`]), until [`verify_landed`] takes them.
+    changed: std::collections::BTreeMap<usize, Words>,
 }
 
-static VERIFY: Mutex<Verify> = Mutex::new(Verify { given: VecDeque::new(), watched: Vec::new() });
+static VERIFY: Mutex<Verify> =
+    Mutex::new(Verify { given: VecDeque::new(), watched: Vec::new(), changed: std::collections::BTreeMap::new() });
 
 fn verify() -> MutexGuard<'static, Verify> {
     VERIFY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Since the last line (`verify2`).
-static VSTATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static VSTATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const V_GIVEN: usize = 0;
 /// Pages watched, and those the title wrote before the next hand-over.
 const V_WATCHED: usize = 1;
@@ -746,9 +775,28 @@ const V_MISSED_MARKS: usize = 5;
 /// The plain landing's ns, and finishes with no plan (not paired).
 const V_LANDING_NS: usize = 6;
 const V_UNPAIRED: usize = 7;
+/// Of the pages outside the plan: marked pages, declared ranges, lands.
+const V_OUT_MARKED: usize = 8;
+const V_OUT_DECLARED: usize = 9;
+const V_OUT_LANDS: usize = 10;
+/// Pages written that the plan covers only through the copies the heaps'
+/// unordered views reach.
+const V_HEAPS: usize = 11;
+/// Of the watched pages the title wrote: those with bytes the landing took
+/// from the GPU, of them those with nothing kept for a landing after the
+/// title write, and those where the title's bytes overlap the GPU's (pages,
+/// bytes).
+const V_WRITTEN_GPU: usize = 12;
+const V_UNKEPT: usize = 13;
+const V_OVERLAP: usize = 14;
+const V_OVERLAP_BYTES: usize = 15;
 /// Over the run (tests and the warnings).
 static V_WRITTEN_ALL: AtomicU64 = AtomicU64::new(0);
 static V_MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+static V_OVERLAP_ALL: AtomicU64 = AtomicU64::new(0);
+static V_UNKEPT_ALL: AtomicU64 = AtomicU64::new(0);
+/// Detail lines of pages outside the plan, over the run.
+static V_DETAILS: AtomicU64 = AtomicU64::new(0);
 
 /// `verify2`: submission `value` is given with `plan` (under the submission
 /// lock, before it is left). First, the pages watched since the last
@@ -758,21 +806,106 @@ pub(crate) fn verify_give(value: u64, plan: &Plan) {
     verify_watched(&watched);
     let mut written = plan.lands.clone();
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
-    verify().given.push_back(Planned { value, written, everywhere: plan.memory, marks: plan.marks });
+    let declared = plan.declared.clone();
+    verify().given.push_back(Planned { value, written, declared, everywhere: plan.memory, marks: plan.marks });
     VSTATS[V_GIVEN].fetch_add(1, Relaxed);
 }
 
-/// The pages of `watched` the title wrote since they went back.
+/// `verify2`, from the plain landing's copy-backs (`crate::shadow`): the
+/// copy's bytes `host` at title address `at`, which held `old` before the
+/// submission, are about to be merged into title memory there. The words
+/// where they differ are noted for [`verify_landed`].
+pub(crate) fn verify_changed(at: usize, host: &[u8], old: &[u8]) {
+    const CHUNK: usize = 64;
+    let page = crate::watch::PAGE;
+    let n = host.len().min(old.len());
+    if host[..n] == old[..n] {
+        return;
+    }
+    let mut words: Vec<usize> = Vec::new();
+    for i in (0..n).step_by(CHUNK) {
+        let e = (i + CHUNK).min(n);
+        if host[i..e] == old[i..e] {
+            continue;
+        }
+        for k in i..e {
+            if host[k] != old[k] && words.last() != Some(&((at + k) / 4)) {
+                words.push((at + k) / 4);
+            }
+        }
+    }
+    if words.is_empty() {
+        return;
+    }
+    let mut v = verify();
+    for w in words {
+        let a = w * 4;
+        let bits = v.changed.entry(a / page * page).or_insert_with(|| Box::new([0; 256]));
+        let d = a % page / 4;
+        bits[d / 64] |= 1 << (d % 64);
+    }
+}
+
+/// The pages of `watched` the title wrote since they went back (a), and of
+/// them those where it wrote over bytes the landing took from the GPU.
 fn verify_watched(watched: &Watched) {
-    let written = watched.iter().filter(|(copy, x, y)| copy.tracker().is_some_and(|t| !t.unchanged(*x, *y))).count() as u64;
+    let page = crate::watch::PAGE;
+    let (mut written, mut gpu, mut unkept, mut overlap, mut bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut title = Vec::new();
+    for w in watched {
+        if w.copy.tracker().is_none_or(|t| t.unchanged(w.from, w.to)) {
+            continue;
+        }
+        written += 1;
+        let Some(bits) = &w.gpu else { continue };
+        gpu += 1;
+        unkept += u64::from(!w.kept);
+        // The copy holds what the landing wrote (the tracker says no
+        // refresh took the page since); title memory, the title's write.
+        title.resize(w.to - w.from, 0);
+        if !crate::host::read_into(w.from as *const u8, &mut title) {
+            continue;
+        }
+        let base = w.from / page * page;
+        let n = title
+            .iter()
+            .zip(w.copy.host_bytes(w.from, w.to))
+            .enumerate()
+            .filter(|&(k, (a, b))| {
+                let d = (w.from - base + k) / 4;
+                a != b && bits[d / 64] >> (d % 64) & 1 == 1
+            })
+            .count() as u64;
+        if n > 0 {
+            overlap += 1;
+            bytes += n;
+        }
+    }
     VSTATS[V_WATCHED].fetch_add(watched.len() as u64, Relaxed);
-    VSTATS[V_WRITTEN].fetch_add(written, Relaxed);
+    for (at, n) in [(V_WRITTEN, written), (V_WRITTEN_GPU, gpu), (V_UNKEPT, unkept), (V_OVERLAP, overlap), (V_OVERLAP_BYTES, bytes)] {
+        VSTATS[at].fetch_add(n, Relaxed);
+    }
     if written > 0 && V_WRITTEN_ALL.fetch_add(written, Relaxed) == 0 {
         tracing::warn!(
             written,
             watched = watched.len(),
             "LANDER=verify2: the title wrote pages a submission wrote back before the next hand-over \
              (with the relay, before that submission's landing)"
+        );
+    }
+    if overlap > 0 && V_OVERLAP_ALL.fetch_add(overlap, Relaxed) == 0 {
+        tracing::warn!(
+            overlap,
+            bytes,
+            "LANDER=verify2: the title wrote over bytes a landing took from the GPU before the next \
+             hand-over (with the relay its landing comes after and puts the GPU's bytes over the title's)"
+        );
+    }
+    if unkept > 0 && V_UNKEPT_ALL.fetch_add(unkept, Relaxed) == 0 {
+        tracing::warn!(
+            unkept,
+            "LANDER=verify2: the title wrote a page with GPU bytes that no declared range keeps (with the \
+             relay the marked copy-back would keep the title's page and drop the GPU's bytes)"
         );
     }
 }
@@ -785,11 +918,15 @@ fn pages(from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
 
 /// `verify2`: submission `value` was finished plainly (its landing took
 /// `landing`); `set`: what it wrote (the look's write set). Counted: (b)
-/// what it wrote outside the relay's plan of it (pages; marks with none
-/// planned), which the relay's gates before its look would have missed;
-/// and the pages that go back are watched until the next hand-over (a).
+/// what it wrote outside the relay's plan of it (pages, by kind; marks with
+/// none planned), which the relay's gates before its look would have
+/// missed, and what the plan covers only through the heaps' copies; and
+/// the pages that go back are watched until the next hand-over (a).
 pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::time::Duration) {
-    let (copies, extra, check, marked) = set.into_verify();
+    let page = crate::watch::PAGE;
+    let set = set.into_verify();
+    // What this landing took from the GPU (also any waited finish's before).
+    let changed = std::mem::take(&mut verify().changed);
     VSTATS[V_LANDING_NS].fetch_add(landing.as_nanos() as u64, Relaxed);
     let planned = {
         let mut v = verify();
@@ -804,20 +941,52 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
         return;
     };
     if !planned.everywhere {
-        let mut outside = 0u64;
-        let own = copies.iter().flat_map(|(copy, list)| {
+        let (mut outside, mut heaps) = (0u64, 0u64);
+        let mut kinds = [0u64; 3];
+        let mut found = |x: usize, y: usize, kind: usize, copy: Option<&Arc<Shadow>>| {
+            if !lander::covers(&planned.written, x, y) {
+                outside += 1;
+                kinds[kind] += 1;
+                if V_DETAILS.fetch_add(1, Relaxed) < 8 {
+                    let (start, len) = copy.map_or((0, 0), |c| c.range());
+                    tracing::warn!(
+                        value,
+                        page = format_args!("{x:#x}..{y:#x}"),
+                        kind = ["a marked page", "a declared range", "a landing"][kind],
+                        copy = format_args!("{start:#x}+{len:#x}"),
+                        marked_copy = copy.is_some_and(|c| c.marked()),
+                        "LANDER=verify2: a page written outside what the relay planned"
+                    );
+                }
+            } else if !lander::covers(&planned.declared, x, y) {
+                heaps += 1;
+            }
+        };
+        for (copy, list) in &set.copies {
             let (start, len) = copy.range();
             let (start, end) = (start as usize, (start + len) as usize);
-            list.iter().map(move |&(a, b)| (a.max(start), b.min(end)))
-        });
-        for (a, b) in own.chain(extra.iter().copied()).filter(|r| r.0 < r.1) {
-            outside += pages(a, b).filter(|&(x, y)| !lander::covers(&planned.written, x, y)).count() as u64;
+            let marked = set.marked.get(&(Arc::as_ptr(copy) as usize));
+            for &(a, b) in list {
+                for (x, y) in pages(a.max(start), b.min(end)).filter(|r| r.0 < r.1) {
+                    let kind = usize::from(!marked.is_some_and(|m| m.contains(&(x / page * page))));
+                    found(x, y, kind, Some(copy));
+                }
+            }
         }
-        let marks = marked && !planned.marks;
+        for &(a, b) in &set.extra {
+            for (x, y) in pages(a, b).filter(|r| r.0 < r.1) {
+                found(x, y, 2, None);
+            }
+        }
+        let marks = !set.marked.is_empty() && !planned.marks;
+        VSTATS[V_HEAPS].fetch_add(heaps, Relaxed);
         if outside > 0 || marks {
             VSTATS[V_MISSED].fetch_add(1, Relaxed);
             VSTATS[V_MISSED_PAGES].fetch_add(outside, Relaxed);
             VSTATS[V_MISSED_MARKS].fetch_add(u64::from(marks), Relaxed);
+            for (at, n) in [(V_OUT_MARKED, kinds[0]), (V_OUT_DECLARED, kinds[1]), (V_OUT_LANDS, kinds[2])] {
+                VSTATS[at].fetch_add(n, Relaxed);
+            }
             if V_MISSED_ALL.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(
                     value,
@@ -829,16 +998,24 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
         }
     }
     // The pages that went back, the title having written none since the
-    // copy took them (the copy-back included).
+    // copy took them (the copy-back included), with the words the landing
+    // took from the GPU and whether a declared range keeps their bytes.
     let mut watched = Watched::new();
-    for (copy, ranges) in check {
+    for (copy, ranges) in set.check {
         let Some(t) = copy.tracker().filter(|_| !copy.is_aliased()) else { continue };
         let (start, len) = copy.range();
         let (start, end) = (start as usize, (start + len) as usize);
+        let mut declared = set.declared.get(&(Arc::as_ptr(&copy) as usize)).cloned().unwrap_or_default();
+        join(&mut declared, std::iter::empty());
         for &(a, b) in &ranges {
             for (x, y) in pages(a.max(start), b.min(end)) {
                 if x < y && t.untracked(x, y).is_empty() && t.unchanged(x, y) {
-                    watched.push((copy.clone(), x, y));
+                    let gpu = changed.get(&(x / page * page)).filter(|bits| {
+                        let (d, e) = ((x % page) / 4, (y - 1) % page / 4);
+                        (d..=e).any(|d| bits[d / 64] >> (d % 64) & 1 == 1)
+                    });
+                    let kept = lander::covers(&declared, x, y);
+                    watched.push(WatchedPage { copy: copy.clone(), from: x, to: y, gpu: gpu.cloned(), kept });
                 }
             }
         }
@@ -846,35 +1023,54 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
     verify().watched.extend(watched);
 }
 
-/// `verify2`: watched pages the title wrote, and submissions that wrote
-/// outside their plan, over the run (tests); the pages still watched are
-/// looked at first.
+/// `verify2`, over the run (tests; the pages still watched are looked at
+/// first): watched pages the title wrote, submissions that wrote outside
+/// their plan, pages where the title wrote over the GPU's bytes, pages the
+/// title wrote with GPU bytes no declared range keeps.
 #[cfg(test)]
-pub(crate) fn verify_found() -> (u64, u64) {
+pub(crate) fn verify_found() -> (u64, u64, u64, u64) {
     let watched = std::mem::take(&mut verify().watched);
     verify_watched(&watched);
-    (V_WRITTEN_ALL.load(Relaxed), V_MISSED_ALL.load(Relaxed))
+    (V_WRITTEN_ALL.load(Relaxed), V_MISSED_ALL.load(Relaxed), V_OVERLAP_ALL.load(Relaxed), V_UNKEPT_ALL.load(Relaxed))
+}
+
+/// `verify2`, tests: pages written that the plan covered only through the
+/// heaps' copies, since the last line (taken).
+#[cfg(test)]
+pub(crate) fn verify_heaps() -> u64 {
+    VSTATS[V_HEAPS].swap(0, Relaxed)
 }
 
 /// The `lander:` line with `verify2` (per frame); `outside`: pages landed
 /// outside the write set (the title-memory page-table path).
 pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
     let f = frames.max(1.0);
-    let s: Vec<u64> = VSTATS.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let s: Vec<f64> = VSTATS.iter().map(|a| a.swap(0, Relaxed) as f64 / f).collect();
     format!(
         "lander (LANDER=verify2: the plain finish, the relay's bookkeeping beside it): {:.1} submissions \
          left a frame, plain landing {:.1} ms; (a) pages written back that the title wrote before the next \
-         hand-over {:.2} (of {:.0} watched; must be 0); (b) submissions that wrote outside what the relay planned \
-         {:.2} ({:.1} pages; {:.2} marked with no marks planned; must be 0), pages landed outside the write set \
-         {:.1} (must be 0); finishes not paired with a plan {:.2}",
-        s[V_GIVEN] as f64 / f,
-        s[V_LANDING_NS] as f64 / 1e6 / f,
-        s[V_WRITTEN] as f64 / f,
-        s[V_WATCHED] as f64 / f,
-        s[V_MISSED] as f64 / f,
-        s[V_MISSED_PAGES] as f64 / f,
-        s[V_MISSED_MARKS] as f64 / f,
+         hand-over {:.2} (of {:.0} watched; must be 0), of them with bytes the landing took from the GPU {:.2}, \
+         where the title wrote over those bytes {:.2} ({:.1} bytes; these end differently with the relay), with \
+         GPU bytes no declared range keeps {:.2} (the relay's landing would drop them); (b) submissions that wrote \
+         outside what the relay planned {:.2} ({:.1} pages: {:.1} marked, {:.1} declared, {:.1} landed; {:.2} \
+         marked with no marks planned; must be 0), pages the plan covers only through the heaps' unordered copies \
+         {:.1}; pages landed outside the write set {:.1} (must be 0); finishes not paired with a plan {:.2}",
+        s[V_GIVEN],
+        s[V_LANDING_NS] / 1e6,
+        s[V_WRITTEN],
+        s[V_WATCHED],
+        s[V_WRITTEN_GPU],
+        s[V_OVERLAP],
+        s[V_OVERLAP_BYTES],
+        s[V_UNKEPT],
+        s[V_MISSED],
+        s[V_MISSED_PAGES],
+        s[V_OUT_MARKED],
+        s[V_OUT_DECLARED],
+        s[V_OUT_LANDS],
+        s[V_MISSED_MARKS],
+        s[V_HEAPS],
         outside,
-        s[V_UNPAIRED] as f64 / f,
+        s[V_UNPAIRED],
     )
 }

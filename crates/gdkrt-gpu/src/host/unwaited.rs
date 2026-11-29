@@ -1348,6 +1348,10 @@ impl Host {
                 (at, value, n)
             }));
         }
+        if super::relay::verifying() {
+            super::lander::join(&mut plan.declared, plan.lands.iter().copied());
+            super::lander::join(&mut plan.declared, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
+        }
         plan
     }
 
@@ -3177,6 +3181,58 @@ mod tests {
         set.copy(&copy, p + 2 * PAGE, PAGE, true);
         relay::verify_landed(u64::MAX - 1, set, Duration::ZERO);
         assert_eq!(relay::verify_found(), after, "nothing outside the plan, nothing written since");
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (verify2, the brief's item 2): the landing merges the GPU's
+    /// changed bytes into title memory as it reads it, so a title write
+    /// before a relay landing matters where it overlaps those bytes, or
+    /// where nothing was kept for the landing (a marked page no list
+    /// declared). verify2 counts both on the pages the title wrote.
+    #[test]
+    fn relay_verify2_counts_title_writes_over_the_bytes_a_landing_took_from_the_gpu() {
+        use crate::host::relay::{self, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let Some(copy) = crate::shadow::find(p as u64, (4 * PAGE) as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let mut batch = Batch::default();
+        batch.add(&copy, p, 4 * PAGE);
+        batch.flush();
+        let found = relay::verify_found();
+        // Pages 0 and 1 declared, page 2 a marked page no list declared; the
+        // landing took word 2 (bytes 8 to 11) of each from the GPU.
+        let plan = Plan { copies: vec![(copy.clone(), vec![(p, p + 3 * PAGE)])], declared: vec![(p, p + 2 * PAGE)], ..Default::default() };
+        relay::verify_give(u64::MAX - 2, &plan);
+        let byte = |at: usize| copy.host_bytes(at, at + 1)[0];
+        for k in 0..3 {
+            let at = p + k * PAGE;
+            let now = copy.host_bytes(at, at + 16).to_vec();
+            let mut old = now.clone();
+            old[9] ^= 0x5a;
+            relay::verify_changed(at, &now, &old);
+        }
+        let mut set = crate::host::lander::WriteSet::default();
+        set.copy(&copy, p, 2 * PAGE, true);
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 2, set, Duration::ZERO);
+        // The title writes over the GPU's word on page 0, beside it on page 1
+        // (byte 100), and page 2 beside it too.
+        for (at, by) in [(p + 8, byte(p + 8)), (p + PAGE + 100, byte(p + PAGE + 100)), (p + 2 * PAGE + 200, byte(p + 2 * PAGE + 200))] {
+            // SAFETY: our pool, guarded since the copy took it.
+            unsafe { (at as *mut u8).write_volatile(!by) };
+        }
+        let after = relay::verify_found();
+        assert_eq!(after.0, found.0 + 3, "three pages the title wrote");
+        assert_eq!(after.2, found.2 + 1, "one where it wrote over the GPU's bytes");
+        assert_eq!(after.3, found.3 + 1, "one with GPU bytes no declared range keeps");
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);

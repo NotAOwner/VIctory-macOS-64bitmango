@@ -1063,6 +1063,10 @@ impl Shadow {
                         crate::copy_back_race::healed(std::ptr::from_ref(self) as usize, (start + at) / PAGE);
                         crate::copy_back_race::digest(title)
                     });
+                    // mac (`LANDER=verify2`): the words the GPU changed.
+                    if crate::host::relay::verifying() {
+                        crate::host::relay::verify_changed(start + at, host, old);
+                    }
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
                     if merge_writeback(title, host, old) {
@@ -1301,6 +1305,11 @@ impl Shadow {
                 let faulted = saved.is_none() && t.changed(page / PAGE);
                 (looks, crate::copy_back_race::digest(&title), faulted)
             });
+            // mac (`LANDER=verify2`): the words the GPU changed.
+            if crate::host::relay::verifying() {
+                let old = saved.as_ref().map_or(&title[..], |before| &before[from - page..to - page]);
+                crate::host::relay::verify_changed(from, host, old);
+            }
             let differs = match &saved {
                 // The title's bytes are the copy's from before: what differs
                 // is the shaders'.
