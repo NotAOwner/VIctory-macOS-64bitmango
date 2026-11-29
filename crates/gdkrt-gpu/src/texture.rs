@@ -91,6 +91,9 @@ enum TrackedSubresource {
     /// Last successfully uploaded bytes were all zeros (including unmapped
     /// pages), so an all-unmapped or all-zero refresh needs no detile.
     AllZero,
+    /// mac (`NMT_TEX=compare`): last successfully uploaded bytes are
+    /// those kept in [`Last::kept`].
+    Kept,
 }
 
 /// What was last detiled. Memory not tracked keeps the bytes (compared to
@@ -115,10 +118,37 @@ struct Last {
     uploaded: bool,
     /// Tracked memory: per-subresource content state last detiled.
     states: Vec<TrackedSubresource>,
+    /// mac (`NMT_TEX=compare`): tracked memory, per subresource, the
+    /// bytes last read for it ([`TrackedSubresource::Kept`] while they are
+    /// those last detiled).
+    kept: Vec<Option<crate::nmt_tex::Kept>>,
     /// Tracked memory: 64 KiB page numbers known to be unmapped from earlier
     /// `take_split` calls, cleared when a later `take_split` reports them
     /// mapped.
     unmapped: std::collections::BTreeSet<usize>,
+}
+
+impl Last {
+    /// Whether subresource `i`'s `bytes`, just read, differ from those last
+    /// detiled for it, its state left saying what they are now: hashed, or
+    /// with `NMT_TEX=compare` (from notmytempo
+    /// gdkrt-texture-checks.patch) compared with the bytes kept from then
+    /// and kept, hashed as before where there is no room to keep them
+    /// ([`crate::nmt_tex::changed`]).
+    fn changed(&mut self, i: usize, bytes: &[u8]) -> bool {
+        if crate::nmt_tex::compare() {
+            if self.kept.len() < self.states.len() {
+                self.kept.resize_with(self.states.len(), || None);
+            }
+            let trusted = self.states[i] == TrackedSubresource::Kept;
+            if let Some(changed) = crate::nmt_tex::changed(&mut self.kept[i], trusted, bytes) {
+                self.states[i] = TrackedSubresource::Kept;
+                return changed;
+            }
+        }
+        let hash = crate::nmt_tex::timed(crate::nmt_tex::C::HashNs, bytes.len(), || blake3::hash(bytes));
+        std::mem::replace(&mut self.states[i], TrackedSubresource::Hashed(hash)) != TrackedSubresource::Hashed(hash)
+    }
 }
 
 /// Per subresource of `layout` (`mips` per array slice; a 3D texture's
@@ -829,6 +859,8 @@ impl Staging {
         last.valid = false;
         last.uploaded = false;
         last.states.clear();
+        // mac (`NMT_TEX=compare`): given back to the budget.
+        last.kept.clear();
         self.force_refresh
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -975,11 +1007,8 @@ impl Staging {
                             std::mem::replace(&mut last.states[i], TrackedSubresource::AllZero);
                         return forced || prev != TrackedSubresource::AllZero;
                     }
-                    let bytes = &read[a..b];
-                    let hash = crate::nmt_tex::timed(crate::nmt_tex::C::HashNs, bytes.len(), || blake3::hash(bytes));
-                    let prev =
-                        std::mem::replace(&mut last.states[i], TrackedSubresource::Hashed(hash));
-                    forced || prev != TrackedSubresource::Hashed(hash)
+                    let changed = last.changed(i, &read[a..b]);
+                    forced || changed
                 })
                 .map(|i| (i as u32, None))
                 .collect::<Vec<Sub>>();
@@ -1262,20 +1291,15 @@ impl Staging {
                     None => {
                         let (a, b) = span(i);
                         let (a0, b0) = (start + a, start + b);
-                        let state = if split
+                        let changed = if split
                             && (all_pages_unmapped(&last.unmapped, a0, b0) || read[a..b].iter().all(|&x| x == 0))
                         {
-                            TrackedSubresource::AllZero
+                            let state = TrackedSubresource::AllZero;
+                            std::mem::replace(&mut last.states[i], state) != state
                         } else {
-                            let bytes = &read[a..b];
-                            TrackedSubresource::Hashed(crate::nmt_tex::timed(
-                                crate::nmt_tex::C::HashNs,
-                                bytes.len(),
-                                || blake3::hash(bytes),
-                            ))
+                            last.changed(i, &read[a..b])
                         };
-                        let prev = std::mem::replace(&mut last.states[i], state);
-                        (prev != state).then_some((i as u32, None))
+                        changed.then_some((i as u32, None))
                     }
                 })
                 .collect();

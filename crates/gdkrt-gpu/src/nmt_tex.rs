@@ -11,16 +11,25 @@
 //!   comparing with kept bytes and detiling; the upload list's gathering and
 //!   recording on the submitting thread; the eviction pass's parts. The
 //!   baseline to compare the others with.
+//! - `compare` (from notmytempo gdkrt-texture-checks.patch and
+//!   gdkrt-partial-texture-inputs.patch): a tracked texture's subresource
+//!   that shares its pages with other data is told changed by comparing its
+//!   bytes with the bytes kept from its last detile, not by hashing them
+//!   (BLAKE3 under Rosetta: about 0.45 GB/s; a compare runs at memory
+//!   speed). At most [`KEPT_BUDGET`] kept in all, [`KEPT_MOST`] per
+//!   subresource; past that, hashed as before.
 //! - `1` or `all`: all of them.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The line's counters and clocks.
 const COUNT: u8 = 1;
-const ALL: u8 = COUNT;
+/// Kept bytes compared instead of hashes.
+const COMPARE: u8 = 2;
+const ALL: u8 = COUNT | COMPARE;
 
 /// `NMT_TEX`'s rule: the parts it switches on. Words it does not
 /// know are left out.
@@ -29,6 +38,7 @@ fn rule(value: Option<&str>) -> u8 {
     for word in value.unwrap_or("").split(',').map(str::trim) {
         mode |= match word {
             "count" => COUNT,
+            "compare" => COUNT | COMPARE,
             "1" | "all" => ALL,
             _ => 0,
         };
@@ -37,7 +47,18 @@ fn rule(value: Option<&str>) -> u8 {
 }
 
 fn name(mode: u8) -> String {
-    if mode == 0 { "off".into() } else { "count".into() }
+    if mode == 0 {
+        return "off".into();
+    }
+    if mode == ALL {
+        return "1".into();
+    }
+    let words: Vec<&str> = [(COMPARE, "compare")]
+        .into_iter()
+        .filter(|&(bit, _)| mode & bit != 0)
+        .map(|(_, w)| w)
+        .collect();
+    if words.is_empty() { "count".into() } else { words.join(",") }
 }
 
 fn mode() -> u8 {
@@ -51,7 +72,8 @@ fn mode() -> u8 {
         if mode != 0 {
             tracing::info!(
                 mode = %name(mode),
-                "NMT_TEX: texture refreshes and the eviction pass split on a line every 5 s (count: counted only)"
+                "NMT_TEX: textures refreshed the notmytempo way, split on a line every 5 s (count: counted \
+                 only; compare: kept bytes compared instead of hashes)"
             );
         }
         mode
@@ -66,6 +88,11 @@ pub(crate) fn init() {
 /// Whether the line's clocks run.
 pub(crate) fn counting() -> bool {
     mode() & COUNT != 0
+}
+
+/// Whether kept bytes are compared instead of hashes.
+pub(crate) fn compare() -> bool {
+    mode() & COMPARE != 0
 }
 
 /// What is counted between two lines: nanoseconds and bytes in pairs for
@@ -147,6 +174,74 @@ pub(crate) fn since(c: C, from: Option<std::time::Instant>) -> Option<std::time:
     Some(now)
 }
 
+/// Bytes kept in all, and the most one subresource keeps (notmytempo's
+/// `SNAPSHOT_BUDGET` and `MAX_SNAPSHOT_TEXTURE`).
+pub(crate) const KEPT_BUDGET: usize = 1 << 30;
+pub(crate) const KEPT_MOST: usize = 64 << 20;
+static KEPT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The bytes of a subresource as last detiled, inside [`KEPT_BUDGET`].
+pub(crate) struct Kept(Box<[u8]>);
+
+impl Kept {
+    /// A copy of `bytes`, if there is room.
+    fn new(bytes: &[u8]) -> Option<Self> {
+        let len = bytes.len();
+        if !(1..=KEPT_MOST).contains(&len) {
+            return None;
+        }
+        KEPT_BYTES
+            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(len).filter(|&t| t <= KEPT_BUDGET))
+            .ok()?;
+        let mut kept = Vec::new();
+        if kept.try_reserve_exact(len).is_err() {
+            KEPT_BYTES.fetch_sub(len, Relaxed);
+            return None;
+        }
+        kept.extend_from_slice(bytes);
+        Some(Self(kept.into_boxed_slice()))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        KEPT_BYTES.fetch_sub(self.0.len(), Relaxed);
+    }
+}
+
+/// From notmytempo gdkrt-texture-checks.patch (`refresh_contents`) and
+/// gdkrt-partial-texture-inputs.patch (`check_partial`): whether `bytes`,
+/// a subresource's bytes just read, differ from those last detiled, told
+/// by `kept`. `trusted`: `kept` holds the bytes last detiled (its state
+/// says so; a failed detile or a whole-page bypass since makes it not).
+/// `kept` is left holding `bytes`. `None` if there is no room to keep them:
+/// the caller hashes as before.
+///
+/// Ours: per subresource of tracked memory, where theirs is per texture of
+/// untracked memory; an untrusted or new `kept` counts as changed (one
+/// detile more than a hash that happened to match, never one less).
+pub(crate) fn changed(kept: &mut Option<Kept>, trusted: bool, bytes: &[u8]) -> Option<bool> {
+    match kept {
+        Some(k) if k.0.len() == bytes.len() => {
+            if trusted && timed(C::CompareNs, bytes.len(), || *k.0 == *bytes) {
+                add(C::KeptEqual, 1);
+                return Some(false);
+            }
+            k.0.copy_from_slice(bytes);
+        }
+        _ => {
+            *kept = None;
+            let Some(k) = Kept::new(bytes) else {
+                add(C::KeptNoRoom, 1);
+                return None;
+            };
+            *kept = Some(k);
+        }
+    }
+    add(C::KeptChanged, 1);
+    Some(true)
+}
+
 /// The line: `texture_ms` and `texture_mb` are the frame line's textures
 /// (thread time and bytes read per frame), `n` the counts since the last
 /// line over `frames` frames, `kept` the bytes kept now, `micro` the
@@ -210,7 +305,7 @@ pub(crate) fn log(frames: f64, texture_ms: f64, texture_mb: f64) {
         return;
     }
     let n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    tracing::info!("{}", line(mode, texture_ms, texture_mb, &n, 0, 0, frames));
+    tracing::info!("{}", line(mode, texture_ms, texture_mb, &n, KEPT_BYTES.load(Relaxed), 0, frames));
 }
 
 #[cfg(test)]
@@ -228,11 +323,59 @@ pub(crate) mod tests {
         assert_eq!(rule(Some("0")), 0);
         assert_eq!(rule(Some("off")), 0);
         assert_eq!(rule(Some("count")), COUNT);
+        assert_eq!(rule(Some("compare")), COUNT | COMPARE);
+        assert_eq!(rule(Some("count, compare")), COUNT | COMPARE);
         assert_eq!(rule(Some("1")), ALL);
         assert_eq!(rule(Some("all")), ALL);
         assert_eq!(rule(Some("nonsense")), 0);
-        assert_eq!(name(rule(Some("count"))), "count");
+        for v in ["count", "compare", "1"] {
+            assert_eq!(name(rule(Some(v))), v);
+        }
         assert_eq!(name(0), "off");
+    }
+
+    #[test]
+    fn the_parts_follow_the_mode() {
+        MODE.with(|m| m.set(Some(0)));
+        assert!(!counting() && !compare());
+        MODE.with(|m| m.set(Some(rule(Some("count")))));
+        assert!(counting() && !compare());
+        MODE.with(|m| m.set(Some(rule(Some("compare")))));
+        assert!(counting() && compare());
+        MODE.with(|m| m.set(None));
+    }
+
+    #[test]
+    fn kept_bytes_tell_a_change_as_a_hash_does() {
+        MODE.with(|m| m.set(Some(rule(Some("compare")))));
+        let mut kept = None;
+        // Nothing kept yet: changed, and kept.
+        assert_eq!(changed(&mut kept, false, &[1, 2, 3]), Some(true));
+        assert!(kept.is_some());
+        // The same bytes, trusted: unchanged.
+        assert_eq!(changed(&mut kept, true, &[1, 2, 3]), Some(false));
+        // Other bytes: changed, and those kept now.
+        assert_eq!(changed(&mut kept, true, &[1, 2, 4]), Some(true));
+        assert_eq!(changed(&mut kept, true, &[1, 2, 4]), Some(false));
+        // Not trusted (a failed detile since): changed even if equal.
+        assert_eq!(changed(&mut kept, false, &[1, 2, 4]), Some(true));
+        // Another length: kept anew.
+        assert_eq!(changed(&mut kept, true, &[9; 5]), Some(true));
+        assert_eq!(changed(&mut kept, true, &[9; 5]), Some(false));
+        // Too big to keep: hashed by the caller.
+        let mut none = None;
+        assert_eq!(changed(&mut none, true, &vec![0u8; KEPT_MOST + 1]), None);
+        assert!(none.is_none());
+        MODE.with(|m| m.set(None));
+    }
+
+    #[test]
+    fn kept_bytes_are_given_back_when_dropped() {
+        let k = Kept::new(&[7u8; 4096]).unwrap();
+        assert_eq!(k.0.len(), 4096);
+        assert!(KEPT_BYTES.load(Relaxed) >= 4096);
+        drop(k);
+        assert!(Kept::new(&[]).is_none(), "nothing to keep");
     }
 
     #[test]
@@ -245,8 +388,8 @@ pub(crate) mod tests {
         n[C::GatherNs as usize] = 185_000_000;
         n[C::EvictFull as usize] = 1;
         n[C::EvictStamped as usize] = 4;
-        let l = line(COUNT, 52.0, 54.0, &n, 3_000_000, 10, 5.0);
-        assert!(l.starts_with("textures (NMT_TEX=count): refreshes 52.0 ms of thread time for 54.0 MB"), "{l}");
+        let l = line(COUNT | COMPARE, 52.0, 54.0, &n, 3_000_000, 10, 5.0);
+        assert!(l.starts_with("textures (NMT_TEX=compare): refreshes 52.0 ms of thread time for 54.0 MB"), "{l}");
         assert!(l.contains("read 10.0 ms (50.0 MB), hashed 20.0 ms"), "{l}");
         assert!(l.contains("5 equal"), "{l}");
         assert!(l.contains("2 subresources by whole micro tiles"), "{l}");
