@@ -1,5 +1,6 @@
 //! The title's output size and render scale (`OUTPUT`,
-//! `RENDER_SCALE`, `UPSCALER`, `UI_SIZE`; each off
+//! `RENDER_SCALE`, `RENDER_SIZE`, `UPSCALER`,
+//! `UI_SIZE`; each off
 //! without it): places in the title's code and data changed at load, each
 //! compared byte for byte first and left alone, said so, if it differs
 //! (another build of the title).
@@ -34,7 +35,14 @@
 //!   the render targets are made for) is max(2/3, scale); with the switch
 //!   that `vmaxss` becomes a `vmovss`, so it is the scale asked for (by
 //!   shortside, halfwave50 issue #1, cell frame 273 to 254 ms at 0.5 on
-//!   4K). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
+//!   4K). The render size method (+0x7e9440, vtable +0x6300c40 slot 0x50)
+//!   clamps the scale to 0.2..1.0 (`vminss` with the 1.0 at +0x5fc6ed8);
+//!   the largest render size method (+0x7e9380, slot 0x58) reads +0x94
+//!   unclamped. Both are called once, from +0x1de4105, with the output
+//!   size; nothing there caps the render size at the output. A scale above
+//!   1.0 (a render size larger than the output, `RENDER_SIZE`)
+//!   turns that `vminss` into a `vmovaps` too, so both sizes are the scale
+//!   asked for. FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
 //!   2/3 on Series S. The fork also changes that one (`FFX_SCALE`),
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
@@ -109,26 +117,96 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     MODES.contains(&size).then_some(size)
 }
 
-/// `RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
-/// height): the title's own upscaler's scale (Series X; 2/3 without it).
-/// Tested at 1.0 (run res-4). The title's largest render size (+0x94,
-/// max(2/3, scale) without [`OWN_SCALE_MAX`]) is made the scale too, so
-/// below 2/3 the render targets shrink with it. `None` if unset or out of
-/// range (said why).
-pub fn asked_render_scale() -> Option<f32> {
-    let spec = std::env::var("RENDER_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
-    if scale.is_none() {
-        eprintln!("gdkrt: RENDER_SCALE={spec}: expected 0.5 to 1.0");
-    }
-    scale
+/// The largest render size a scale may give: the largest one tested
+/// (3840x2160, run res-4 at scale 1.0 on a 4K output).
+pub const MAX_RENDER: (u32, u32) = (3840, 2160);
+
+/// The output size the title has when `OUTPUT` is not set: its
+/// settings' 3840x2160 (as a Series X wrote them).
+pub const SETTINGS_OUTPUT: (u32, u32) = (3840, 2160);
+
+/// The render size the title's own upscaler gives for `output` at `scale`
+/// (+0x7e9440 without its clamp: the output times the scale in `f32`,
+/// truncated).
+pub fn render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
+    (
+        (output.0 as f32 * scale) as u32,
+        (output.1 as f32 * scale) as u32,
+    )
 }
 
+/// The render scale asked for: `RENDER_SIZE=<w>x<h>` (it needs
+/// `OUTPUT`, and wins over the scale if both are set) or
+/// `RENDER_SCALE=<s>`, with the output size it is for. `None` if
+/// neither is set or the one set is refused (said why).
+pub fn asked_render_scale(output: Option<(u32, u32)>) -> Option<f32> {
+    let size = std::env::var("RENDER_SIZE").ok();
+    let scale = std::env::var("RENDER_SCALE").ok();
+    match (size, scale) {
+        (Some(spec), other) => {
+            if other.is_some() {
+                eprintln!(
+                    "gdkrt: RENDER_SIZE and RENDER_SCALE both set: RENDER_SIZE={spec} is used"
+                );
+            }
+            let Some(output) = output else {
+                eprintln!(
+                    "gdkrt: RENDER_SIZE={spec}: needs OUTPUT (the scale is the render size over the output)"
+                );
+                return None;
+            };
+            let s = parse_render_size(&spec, output);
+            if s.is_none() {
+                eprintln!(
+                    "gdkrt: RENDER_SIZE={spec}: expected <w>x<h> of the output's shape ({}x{}) at 0.5 to 2.0 of it, at most {}x{}",
+                    output.0, output.1, MAX_RENDER.0, MAX_RENDER.1
+                );
+            }
+            s
+        }
+        (None, Some(spec)) => {
+            let output = output.unwrap_or(SETTINGS_OUTPUT);
+            let s = parse_render_scale(&spec).filter(|&s| fits(output, s));
+            if s.is_none() {
+                eprintln!(
+                    "gdkrt: RENDER_SCALE={spec}: expected 0.5 to 2.0, a render size of at most {}x{} for the output {}x{}",
+                    MAX_RENDER.0, MAX_RENDER.1, output.0, output.1
+                );
+            }
+            s
+        }
+        (None, None) => None,
+    }
+}
+
+/// A render size no larger than [`MAX_RENDER`].
+fn fits(output: (u32, u32), scale: f32) -> bool {
+    let (w, h) = render_size(output, scale);
+    w <= MAX_RENDER.0 && h <= MAX_RENDER.1
+}
+
+/// 0.5 to 2.0 (0.5: half the output's width and height; above 1.0 a
+/// render size larger than the output). The title's own clamp is 0.2 to
+/// 1.0; above 1.0 [`OWN_SCALE_CLAMP`] is lifted with it.
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim()
         .parse::<f32>()
         .ok()
-        .filter(|s| (0.5..=1.0).contains(s))
+        .filter(|s| (0.5..=2.0).contains(s))
+}
+
+/// `<w>x<h>` for `output`: the scale whose [`render_size`] is exactly that
+/// (the title has one scale for both sides, so the size must have the
+/// output's shape), 0.5 to 2.0, within [`MAX_RENDER`].
+pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let size: (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    let first = size.0 as f32 / output.0 as f32;
+    // Truncation can land one short; the next float up then reaches it.
+    [first, first.next_up()]
+        .into_iter()
+        .find(|&s| render_size(output, s) == size)
+        .filter(|&s| (0.5..=2.0).contains(&s) && fits(output, s))
 }
 
 /// `UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -224,6 +302,22 @@ pub fn own_scale_max_code() -> Vec<u8> {
     let mut c = OWN_SCALE_MAX.bytes.to_vec();
     c[2] = 0x10;
     c
+}
+
+/// The title's own upscaler's render size method, +0x7e9440: `vminss
+/// xmm1, xmm1, xmm0`, the scale clamped to at most 1.0 (xmm1 holds the 1.0
+/// of +0x5fc6ed8, a constant other code reads too, so the instruction is
+/// changed, not the constant).
+pub const OWN_SCALE_CLAMP: Site = Site {
+    at: 0x7e9459,
+    what: "the title's own upscaler's render scale clamp to 1.0",
+    bytes: &[0xc5, 0xf2, 0x5d, 0xc8], // vminss xmm1, xmm1, xmm0
+};
+
+/// What goes at [`OWN_SCALE_CLAMP`]: `vmovaps xmm1, xmm0`, the scale
+/// unclamped (its lower clamp, 0.2, stays).
+pub fn own_scale_clamp_code() -> Vec<u8> {
+    vec![0xc5, 0xf8, 0x28, 0xc8]
 }
 
 /// The upscaler's `divl 0x10c(%rdi)` (a round-robin distributor's divisor),
@@ -443,7 +537,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     // none: a smaller output with the pool check left in stops the title,
     // and the check gone without a smaller output is pointless.
     let mut asked: Vec<(Group, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
+    let output = asked_output();
+    if let Some((w, h)) = output {
         let mut group = vec![(&OUTPUT, output_code(w, h))];
         if (w, h) != (3840, 2160) {
             group.push((&POOL_CHECK, pool_check_code()));
@@ -456,15 +551,45 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             format!("{w}x{h}"),
         ));
     }
-    if let Some(s) = asked_render_scale() {
-        // The scale and the largest render size follow it together.
-        asked.push((
-            vec![
-                (&OWN_SCALE, own_scale_code(s)),
-                (&OWN_SCALE_MAX, own_scale_max_code()),
-            ],
-            format!("{s}"),
-        ));
+    let scale = asked_render_scale(output);
+    {
+        // One line on what the render scale is.
+        let out = output.unwrap_or(SETTINGS_OUTPUT);
+        let assumed = if output.is_none() {
+            " (the settings' size assumed)"
+        } else {
+            ""
+        };
+        let line = match scale {
+            Some(s) => {
+                let (w, h) = render_size(out, s);
+                format!(
+                    "resolution: render scale {s} asked: {w}x{h} render and largest render size for the {}x{} output{assumed} (written if the title's bytes match, lines below)",
+                    out.0, out.1
+                )
+            }
+            None => {
+                let (w, h) = render_size(out, 2.0 / 3.0);
+                format!(
+                    "resolution: render scale the title's own 2/3: {w}x{h} render for the {}x{} output{assumed}",
+                    out.0, out.1
+                )
+            }
+        };
+        tracing::info!("{line}");
+        println!("{line}");
+    }
+    if let Some(s) = scale {
+        // The scale and the largest render size follow it together; above
+        // 1.0 the render size method's clamp goes with them.
+        let mut group = vec![
+            (&OWN_SCALE, own_scale_code(s)),
+            (&OWN_SCALE_MAX, own_scale_max_code()),
+        ];
+        if s > 1.0 {
+            group.push((&OWN_SCALE_CLAMP, own_scale_clamp_code()));
+        }
+        asked.push((group, format!("{s}")));
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((
@@ -520,7 +645,58 @@ mod tests {
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
-        assert_eq!(parse_render_scale("1.5"), None);
+        assert_eq!(parse_render_scale("1.5"), Some(1.5));
+        assert_eq!(parse_render_scale("2.5"), None);
+    }
+
+    /// `RENDER_SIZE`: 2560x1440 for the 1920x1080 output (the
+    /// notmytempo comparison), exactly as the title truncates it; sizes of
+    /// another shape, outside 0.5 to 2.0 or past the largest tested one
+    /// are refused.
+    #[test]
+    fn render_sizes_parse() {
+        let s = parse_render_size("2560x1440", (1920, 1080)).unwrap();
+        assert!(s > 1.0);
+        assert_eq!(render_size((1920, 1080), s), (2560, 1440));
+        let own = parse_render_size("2560x1440", (3840, 2160)).unwrap();
+        assert_eq!(own, 2.0 / 3.0, "the title's own 2/3 at 4K");
+        assert_eq!(render_size((3840, 2160), own), (2560, 1440));
+        assert_eq!(render_size((1920, 1080), 2.0 / 3.0), (1280, 720));
+        assert_eq!(parse_render_size("2560x1080", (1920, 1080)), None);
+        assert_eq!(parse_render_size("800x450", (1920, 1080)), None);
+        assert_eq!(parse_render_size("3840x2160", (1280, 720)), None);
+        assert_eq!(parse_render_size("2560", (1920, 1080)), None);
+        // Every one of the title's sizes for every output it can reach.
+        for out in MODES {
+            for want in MODES {
+                let ratio = want.0 as f32 / out.0 as f32;
+                let got = parse_render_size(&format!("{}x{}", want.0, want.1), out);
+                if (0.5..=2.0).contains(&ratio) && want.0 <= MAX_RENDER.0 {
+                    let s = got.unwrap_or_else(|| panic!("{want:?} for {out:?}"));
+                    assert_eq!(render_size(out, s), want, "{want:?} for {out:?}");
+                } else {
+                    assert_eq!(got, None, "{want:?} for {out:?}");
+                }
+            }
+        }
+        // Other ratios (the later upscale tests): 1.5 and 1.25 at 1080p.
+        let s = parse_render_size("2880x1620", (1920, 1080)).unwrap();
+        assert_eq!(render_size((1920, 1080), s), (2880, 1620));
+        let s = parse_render_size("2400x1350", (1920, 1080)).unwrap();
+        assert_eq!(render_size((1920, 1080), s), (2400, 1350));
+        // A scale above what fits at 4K output.
+        assert!(!fits((3840, 2160), 1.5));
+        assert!(fits((1920, 1080), 2.0));
+    }
+
+    #[test]
+    fn the_clamp_code() {
+        let c = own_scale_clamp_code();
+        assert_eq!(c.len(), OWN_SCALE_CLAMP.bytes.len());
+        // The same register operands (ModRM 0xc8: xmm1, xmm0), vminss
+        // (F3 0F 5D, VEX vvvv xmm1) to vmovaps (0F 28, no vvvv).
+        assert_eq!(OWN_SCALE_CLAMP.bytes[3], c[3]);
+        assert_eq!((OWN_SCALE_CLAMP.bytes[2], c[2]), (0x5d, 0x28));
     }
 
     /// The calls and loads in the bytes compared are the ones the
