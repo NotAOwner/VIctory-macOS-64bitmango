@@ -672,6 +672,17 @@ pub struct Options {
     /// title's auto-exposure step (`EXPOSURE_REALTIME`,
     /// `notes/white-flash.md`). The shader cache keys on it. Mac.
     pub frame_seconds_at: Option<u32>,
+    /// In halves, the analysis of which values are the same in every lane
+    /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
+    /// read is kept for) no longer takes three lane-dependent inputs as
+    /// such: `v_div_fmas`'s VCC (no operand names it), the inline sources
+    /// 251-254 (VCCZ, EXECZ, SCC, the LDS direct read) and attribute
+    /// operands, and the implicit vector reads of a MAC's accumulator and
+    /// `v_swap_b32`'s other side. More conservative only: a first-lane read
+    /// of such a value is handed over across the halves or refused instead
+    /// of kept. From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker,
+    /// 8dd30fc6). The shader cache keys on it. Mac.
+    pub halves_uniform_strict: bool,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1175,6 +1186,7 @@ fn emit_form(
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
+            uniform_strict: options.halves_uniform_strict,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {

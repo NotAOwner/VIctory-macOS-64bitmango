@@ -215,6 +215,10 @@ pub(crate) struct Mac {
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).
     pub frame_seconds_at: Option<u32>,
+    /// In halves, three inputs that differ between lanes are not taken as
+    /// one value per console wave ([`super::halves::lane_uniform`],
+    /// `emit::Options::halves_uniform_strict`; from trustno1 #2389).
+    pub uniform_strict: bool,
 }
 
 thread_local! {

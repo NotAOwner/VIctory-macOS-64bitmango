@@ -270,6 +270,13 @@ pub fn halves_whole_wave() -> bool {
     crate::mac_switches::whole_wave()
 }
 
+/// Whether lane-dependent inputs stay out of the values one per console
+/// wave in halves (`gdkrt_shader::emit::Options::halves_uniform_strict`,
+/// `HALVES_UNIFORM_STRICT=1`; the rule is in `mac_switches`).
+pub fn halves_uniform_strict() -> bool {
+    crate::mac_switches::uniform_strict()
+}
+
 /// Whether programs run in either of those ways here: asked for, on a host
 /// of 32-lane waves (elsewhere the settings change no translation).
 #[cfg(windows)]
@@ -489,6 +496,16 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And lane-dependent inputs kept out of the values one per console wave
+    // (`HALVES_UNIFORM_STRICT=1`); off, nothing.
+    let key = if options.halves_uniform_strict {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves uniform strict");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -563,6 +580,7 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
+        halves_uniform_strict: crate::mac_switches::uniform_strict(),
     }
 }
 
@@ -982,6 +1000,17 @@ mod tests {
         assert_ne!(translation_build(off), translation_build(on(0x3a4)));
         assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { frame_seconds_at: None, ..off }));
+    }
+
+    /// Lane-dependent inputs kept out of the values one per console wave
+    /// (`Options::halves_uniform_strict`) change translations, so the cache
+    /// keys on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_halves_uniform_strict() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { halves_uniform_strict: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { halves_uniform_strict: false, ..off }));
     }
 
     fn shader() -> HostShader {

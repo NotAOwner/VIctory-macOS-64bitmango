@@ -167,6 +167,27 @@ pub(crate) fn lds_rounds() -> bool {
     })
 }
 
+/// From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker, 8dd30fc6): whether
+/// the analysis of values one per console wave in halves leaves out three
+/// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
+/// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;
+/// `gdkrt_shader::emit::Options::halves_uniform_strict`): only with
+/// `HALVES_UNIFORM_STRICT=1`. More conservative only: a first-lane
+/// read of such a value is handed over across the halves, or the program
+/// refused, where it was kept as the host wave's first lane before.
+pub(crate) fn uniform_strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HALVES_UNIFORM_STRICT").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes and implicit MAC/swap reads are not one value per console wave"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the halves' walk also opens regions holding whole-wave code, and
 /// a first-lane read under a narrowed EXEC is handed over across the halves
 /// (`gdkrt_shader::emit::Options::halves_whole_wave`; `notes/far-ray.md`):

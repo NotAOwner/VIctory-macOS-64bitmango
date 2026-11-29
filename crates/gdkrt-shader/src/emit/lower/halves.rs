@@ -573,6 +573,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
     let regions = branch_regions(st);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let per_lane = |v: Value| x.res.waterfall.reads.contains(&v);
+    // From trustno1 #2389 (FIocker): three inputs that differ between lanes
+    // are not taken as one value per wave (`emit::Options::halves_uniform_strict`).
+    let strict = x.mac.uniform_strict;
     let mut same: HashSet<Value> = HashSet::new();
     loop {
         let alike_atom = |same: &HashSet<Value>, a: &Atom| match *a {
@@ -700,6 +703,8 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                             && v.sdwa.is_none()
                             && !name.starts_with("v_mbcnt")
                             && !name.starts_with("v_cmpx")
+                            // VCC, which no operand names, per lane
+                            && !(strict && name.starts_with("v_div_fmas"))
                             && !name.contains("lane") =>
                     {
                         v.src.clone()
@@ -739,9 +744,20 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     Operand::Scalar { code, .. } if code != NULL => inst
                         .read(Reg::S(code))
                         .is_none_or(|x| !is_mask(x) && !per_lane(x) || known(&next, &x)),
+                    // EXECZ, VCCZ, SCC and the LDS direct read depend on
+                    // what runs, an attribute on the lane.
+                    Operand::Const(251..=254) | Operand::Attr { .. } => !strict,
                     _ => true,
                 });
-                if alike {
+                // Implicit vector reads outside the operands: a MAC's
+                // accumulator, a swap's other side.
+                let implicit = !strict
+                    || !(name == "v_swap_b32" || name.contains("mac_"))
+                    || inst
+                        .reads
+                        .iter()
+                        .all(|(r, x)| !matches!(r, Reg::V(_)) || known(&next, x));
+                if alike && implicit {
                     next.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                 }
             }
@@ -756,6 +772,144 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
 #[cfg(test)]
 mod tests {
     use super::ballot_bit;
+    use crate::emit::lower::{Mac, Parts};
+    use crate::ir::Reg;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{gfx10, io, ir, resource, structure};
+
+    /// A wave64 group of 64, for [`super::lane_uniform`]: `v0` is the
+    /// thread id, `v8` 1.0 in every lane. Then the three kinds of input
+    /// trustno1 #2389 (FIocker) names as taken for one value per wave:
+    /// `v_div_fmas`'s VCC (a per-lane compare), the inline sources VCCZ and
+    /// SCC, and a MAC's accumulator and a swap's other side (the thread id
+    /// in `v1` and `v2`). The results go to registers below the operands'
+    /// (`v1` to `v3`): the operand check also looks at every register read
+    /// above an operand's, where a VALU write's old value is one of the
+    /// reads.
+    const STRICT_INPUTS: [u32; 11] = [
+        0x7E10_02F2, // v_mov_b32 v8, 1.0
+        0x7D88_0085, // v_cmp_gt_u32 vcc, 5, v0
+        0xD56F_0003,
+        0x0422_1108, // v_div_fmas_f32 v3, v8, v8, v8
+        0x7E14_02FB, // v_mov_b32 v10, vccz
+        0x7E16_02FD, // v_mov_b32 v11, scc
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x5602_1108, // v_fmac_f32 v1, v8, v8
+        0x7E04_0300, // v_mov_b32 v2, v0
+        0x7E04_CB08, // v_swap_b32 v2, v8
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// Per instruction of [`STRICT_INPUTS`] (block 0), whether what it
+    /// writes to VGPRs is one value per console wave.
+    fn alike_writes(strict: bool) -> Vec<(String, bool)> {
+        let code: Vec<u8> = STRICT_INPUTS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 32).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let x = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: true,
+            halves_local: Default::default(),
+            mac: Mac {
+                uniform_strict: strict,
+                ..Default::default()
+            },
+            host_wave32: true,
+        };
+        let same = super::lane_uniform(&x);
+        p.blocks[0]
+            .insts
+            .iter()
+            .map(|i| {
+                let v: Vec<_> = i.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).collect();
+                (i.name().to_string(), !v.is_empty() && v.iter().all(|w| same.contains(&w.1)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_strict_inputs_are_what_their_comments_say() {
+        let code: Vec<u8> = STRICT_INPUTS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let names: Vec<_> = gfx10::decode(&code)
+            .expect("decodes")
+            .iter()
+            .map(|i| i.name().unwrap_or("?"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "v_mov_b32",
+                "v_cmp_gt_u32",
+                "v_div_fmas_f32",
+                "v_mov_b32",
+                "v_mov_b32",
+                "v_mov_b32",
+                "v_fmac_f32",
+                "v_mov_b32",
+                "v_swap_b32",
+                "s_endpgm",
+            ]
+        );
+    }
+
+    /// Without the switch the three inputs are taken as one value per wave
+    /// (trustno1 #2389's holes); with it, they are not. A constant and the
+    /// thread id are as before either way.
+    #[test]
+    fn lane_dependent_inputs_are_not_one_value_per_wave_when_strict() {
+        let old = alike_writes(false);
+        let new = alike_writes(true);
+        let at = |name: &str, nth: usize| {
+            old.iter()
+                .enumerate()
+                .filter(|(_, (n, _))| n == name)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("{name} #{nth} in {old:?}"))
+                .0
+        };
+        for (i, what) in [
+            (at("v_div_fmas_f32", 0), "v_div_fmas reads VCC per lane"),
+            (at("v_mov_b32", 1), "VCCZ"),
+            (at("v_mov_b32", 2), "SCC"),
+            (at("v_fmac_f32", 0), "a MAC's accumulator"),
+            (at("v_swap_b32", 0), "a swap's other side"),
+        ] {
+            assert!(old[i].1, "without the switch: {what} taken as alike (the hole): {old:?}");
+            assert!(!new[i].1, "strict: {what} is not one value per wave: {new:?}");
+        }
+        // The constant is alike, the thread id's copies are not, either way.
+        for alike in [&old, &new] {
+            assert!(alike[at("v_mov_b32", 0)].1, "{alike:?}");
+            assert!(!alike[at("v_mov_b32", 3)].1 && !alike[at("v_mov_b32", 4)].1, "{alike:?}");
+        }
+    }
 
     /// Whole, console lane 33 is bit 1 of the ballot's second word and is
     /// read at lane 33. In halves the host wave has 32 lanes and one ballot
