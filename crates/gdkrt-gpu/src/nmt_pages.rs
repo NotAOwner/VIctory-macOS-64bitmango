@@ -125,6 +125,11 @@ pub(crate) fn counting() -> bool {
     mode() & COUNT != 0
 }
 
+/// Whether host copies leave pages in zero-copy memory unguarded.
+pub(crate) fn copies() -> bool {
+    mode() & COPIES != 0
+}
+
 /// What kind of tracker holds a page (`crate::watch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -316,9 +321,13 @@ pub(crate) mod tests {
     #[test]
     fn the_parts_follow_the_mode() {
         set(Some("0"));
-        assert!(!counting());
+        assert!(!counting() && !copies());
         set(Some("count"));
-        assert!(counting());
+        assert!(counting() && !copies());
+        set(Some("copies"));
+        assert!(counting() && copies());
+        set(Some("1"));
+        assert!(counting() && copies());
         set(None);
     }
 

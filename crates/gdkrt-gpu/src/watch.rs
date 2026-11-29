@@ -1030,10 +1030,16 @@ fn count_aliased(taken: &[usize]) {
 }
 
 /// mac (`NMT_PAGES`): of `pages` (page numbers, in order), how many
-/// are in zero-copy memory, asked by runs of consecutive pages outside the
-/// guard lock (the aliased copies' registry has a lock of its own).
+/// are in zero-copy memory ([`zero_copy_pages`]).
 fn aliased_pages(pages: &[usize]) -> u64 {
-    let mut n = 0;
+    zero_copy_pages(pages).len() as u64
+}
+
+/// mac (`NMT_PAGES`): those of `pages` (page numbers, in order) in
+/// zero-copy memory, in order, asked by runs of consecutive pages outside
+/// the guard lock (the aliased copies' registry has a lock of its own).
+fn zero_copy_pages(pages: &[usize]) -> Vec<usize> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < pages.len() {
         let mut j = i + 1;
@@ -1042,13 +1048,13 @@ fn aliased_pages(pages: &[usize]) -> u64 {
         }
         let (first, last) = (pages[i], pages[j - 1] + 1);
         if crate::shadow::has_aliased_overlap((first * PAGE) as u64, (last * PAGE) as u64) {
-            n += (first..last)
-                .filter(|&p| crate::shadow::has_aliased_overlap((p * PAGE) as u64, ((p + 1) * PAGE) as u64))
-                .count() as u64;
+            out.extend(
+                (first..last).filter(|&p| crate::shadow::has_aliased_overlap((p * PAGE) as u64, ((p + 1) * PAGE) as u64)),
+            );
         }
         i = j;
     }
-    n
+    out
 }
 
 /// mac (`NMT_PAGES`): a write fault opened the guarded page `page`
@@ -1131,6 +1137,12 @@ impl Tracked {
             .copied()
             .filter(|&p| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to)
             .collect();
+        // From notmytempo (`NMT_PAGES=copies`): a host copy's pages
+        // in zero-copy memory that shaders may not write stay changed,
+        // unguarded, and are copied at every take.
+        if self.changed.3 && crate::nmt_pages::copies() {
+            self.keep_zero_copy_open(&mut whole);
+        }
         // From notmytempo (`NMT_COPIES=locks`): taken with the guard
         // lock shared if nothing is to be guarded, else what Windows says of
         // the pages to guard, asked before the lock is taken for writing.
@@ -1196,6 +1208,41 @@ impl Tracked {
             crate::nmt_pages::guarded(self.changed.5, newly.len() as u64, aliased_pages(&newly));
         }
         split_runs(&pages, from, to, &unmapped)
+    }
+
+    /// From notmytempo gdkrt-fault-tracking.patch (`exclude_in_place`,
+    /// `protect`: "untracked or in-place blocks stay dirty";
+    /// `NMT_PAGES=copies`): of the whole pages `whole` (sorted) a
+    /// host copy's take is about to guard, those in zero-copy memory are
+    /// taken out: they stay in the changed set, so this take and every one
+    /// after copies them, and no guard is set for this copy's sake (another
+    /// tracker holding them guards them as before, and its faults mark this
+    /// copy as ever).
+    ///
+    /// Theirs leaves memory the GPU reads in place unguarded; ours is the
+    /// aliased regions (`crate::alias`), where a lookup gets the zero-copy
+    /// buffer and a host copy is the exception, so the copies' bytes stay
+    /// small (the `copies` line shows them).
+    ///
+    /// Ours: not a page shaders may write (armed). The copy-back keeps the
+    /// title's bytes of a page found changed with nothing saved, so a page
+    /// left open there would lose the shaders' writes; armed before the
+    /// submission's take, such a page is guarded at it, as before
+    /// (`HOT_OPEN` keeps the same rule).
+    fn keep_zero_copy_open(&self, whole: &mut Vec<usize>) {
+        let zero_copy = zero_copy_pages(whole);
+        if zero_copy.is_empty() {
+            return;
+        }
+        let kept: Vec<usize> = {
+            let saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
+            zero_copy.into_iter().filter(|&p| !saved.armed(p)).collect()
+        };
+        if kept.is_empty() {
+            return;
+        }
+        crate::nmt_pages::add(crate::nmt_pages::C::KeptCopies, kept.len() as u64);
+        whole.retain(|p| kept.binary_search(p).is_err());
     }
 
     /// From notmytempo gdkrt-recording-and-guards.patch (`guard`'s read

@@ -861,6 +861,22 @@ impl Shadow {
             .insert((address, address + len));
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
+            // mac (`NMT_PAGES=copies`): a page its take left open
+            // (unguarded, still changed) is taken again now that it is
+            // armed: guarded, and copied as it is now. Left so, the
+            // copy-back would find it changed with nothing saved and keep
+            // The title's bytes over the shaders' (`prepare_marked`); and a
+            // refresh of the range made before this arming may already be
+            // done (refreshes go in batches). `lander::declare` waited for
+            // a landing of this copy just before (with `LANDER=2`,
+            // for every flight that writes it). What a landing or a flight
+            // may still write there through another copy is waited for
+            // first, as a refresh at the flush would (`lander::at_flush`):
+            // the retake reads title memory, so those writes must be in it.
+            if crate::nmt_pages::copies() && !t.unchanged(address, address + len) {
+                crate::host::lander::range(crate::host::lander::Why::Refresh, address, len);
+                self.update(address, len);
+            }
             return;
         }
         let (from, to) = self.inside(address, len);
