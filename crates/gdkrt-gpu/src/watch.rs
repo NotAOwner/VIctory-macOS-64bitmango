@@ -1677,6 +1677,21 @@ pub fn writing(at: usize, len: usize) -> Writing {
     Writing { first, last }
 }
 
+/// mac (`LANDER=verify`'s detail lines, `crate::host::lander`): what
+/// the guards hold of page `page` (a page number): read-only, a write the
+/// guards do not see under way, left open (`HOT_OPEN`), the trackers
+/// holding it, the pages known to show the same memory.
+pub(crate) fn page_state(page: usize) -> (bool, bool, bool, usize, usize) {
+    let g = guards_read();
+    (
+        g.protected.contains(&page),
+        g.busy.iter().any(|&(a, b)| (a..b).contains(&page)),
+        g.open.contains_key(&page),
+        g.holders.get(&page).map_or(0, Vec::len),
+        g.alias_of.get(&page).map_or(0, Vec::len),
+    )
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {

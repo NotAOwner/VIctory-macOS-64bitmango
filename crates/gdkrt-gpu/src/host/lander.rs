@@ -142,7 +142,7 @@ static WAITED_NS: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 /// thread, the looks' nanoseconds (on the finishing thread), refreshes cut
 /// around a landing, verify's pages compared and pages differing, and
 /// landings done inline (no thread), pages landed outside the write set.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const LANDINGS: usize = 0;
 const LANDING_NS: usize = 1;
 const LOOK_NS: usize = 2;
@@ -151,6 +151,19 @@ const COMPARED: usize = 4;
 const DIFFERING: usize = 5;
 const INLINE: usize = 6;
 const OUTSIDE: usize = 7;
+/// Verify, of the pages differing at the hand-over: marked pages the
+/// landing wrote back; pages seen differing at an earlier hand-over with the
+/// same bytes on both sides; pages with bytes the tracker does not track.
+const DIFF_WRITTEN: usize = 8;
+const DIFF_SEEN: usize = 9;
+const DIFF_UNTRACKED: usize = 10;
+/// Verify, at the landing's end (before the title is told): marked pages
+/// compared, differing; and the verify time on the submitting thread.
+const END_COMPARED: usize = 11;
+const END_DIFFERING: usize = 12;
+const VERIFY_NS: usize = 13;
+/// Verify: pages on memory the tracker does not track, compared apart.
+const UNTRACKED_COMPARED: usize = 14;
 /// Verify's differing pages over the run (tests and the warning).
 static DIFFERING_ALL: AtomicU64 = AtomicU64::new(0);
 
@@ -168,19 +181,43 @@ struct Landing {
     /// The title's Signals put behind it while it lands: fence, value,
     /// since when; `None` once they are told ([`tell`]).
     signals: Option<Vec<(usize, u64, Instant)>>,
-    /// Verify: the ranges to compare at the next hand-over (copies whose
-    /// bytes go back, not aliased).
-    check: ByCopy,
+    /// Verify: what to compare at the landing's end and the next hand-over.
+    check: Option<Arc<Checked>>,
+}
+
+/// Verify: a landing's pages to compare (copies whose bytes go back, not
+/// aliased), with what the detail lines name.
+struct Checked {
+    /// By copy: the ranges (declared ranges and marked pages, joined).
+    ranges: ByCopy,
+    /// By copy (its `Arc` pointer): the marked pages (page addresses,
+    /// sorted), which the landing's marked copy-back writes back.
+    marked: HashMap<usize, Vec<usize>>,
+    /// The submission: lists, whether one has programs using title memory
+    /// (`crate::memory`), declared ranges, the frame it was handed over in.
+    lists: usize,
+    memory: bool,
+    declared: usize,
+    frame: u64,
+    /// At the landing's end ([`verify_at_end`]), by (copy, page): the
+    /// digests of the copy's and title memory's bytes, if they were read.
+    end: Mutex<HashMap<(usize, usize), (u64, u64)>>,
+}
+
+impl Checked {
+    fn is_marked(&self, copy: &Arc<Shadow>, page: usize) -> bool {
+        self.marked.get(&(Arc::as_ptr(copy) as usize)).is_some_and(|p| p.binary_search(&page).is_ok())
+    }
 }
 
 struct State {
     landing: Option<Landing>,
     job: Option<Box<dyn FnOnce() + Send>>,
-    /// Verify: the last landing's ranges, for the hand-over after it.
-    landed: ByCopy,
+    /// Verify: the last landing's pages, for the hand-over after it.
+    landed: Option<Arc<Checked>>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { landing: None, job: None, landed: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State { landing: None, job: None, landed: None });
 /// Told when a job is handed over.
 static HANDED: Condvar = Condvar::new();
 /// Told when a landing ends.
@@ -190,6 +227,8 @@ static LANDING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IS_LANDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Verify: nanoseconds of [`verify_at_end`] in the landing running here.
+    static END_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn state() -> MutexGuard<'static, State> {
@@ -233,6 +272,9 @@ pub(crate) struct WriteSet {
     copies: ByCopy,
     extra: Vec<(usize, usize)>,
     check: ByCopy,
+    /// Verify: marked pages by copy, and the submission ([`WriteSet::kind`]).
+    marked: HashMap<usize, Vec<usize>>,
+    kind: (usize, bool, usize),
 }
 
 impl WriteSet {
@@ -259,19 +301,48 @@ impl WriteSet {
     pub(crate) fn lands(&mut self, from: usize, to: usize) {
         self.extra.push((from, to));
     }
+
+    /// The page at `page` of `copy`, which its shaders marked as written.
+    pub(crate) fn marked_page(&mut self, copy: &Arc<Shadow>, page: usize) {
+        self.copy(copy, page, crate::watch::PAGE, true);
+        if !copy.is_aliased() && mode() == Mode::Verify {
+            self.marked.entry(Arc::as_ptr(copy) as usize).or_default().push(page);
+        }
+    }
+
+    /// Verify's detail lines: the submission's lists, whether one has
+    /// programs using title memory, its declared ranges.
+    pub(crate) fn kind(&mut self, lists: usize, memory: bool, declared: usize) {
+        self.kind = (lists, memory, declared);
+    }
 }
 
 /// From the look: N's write set, published until `work` (the landing) has
 /// run on the lander's thread. R1: the landing before was waited for when
 /// N was given to the GPU.
 pub(crate) fn hand(set: WriteSet, work: Box<dyn FnOnce() + Send>) {
-    let WriteSet { mut copies, extra, mut check } = set;
+    let WriteSet { mut copies, extra, mut check, mut marked, kind } = set;
     let mut written = extra;
     for (_, list) in copies.iter_mut().chain(check.iter_mut()) {
         join(list, std::iter::empty());
     }
     join(&mut written, copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let index = copies.iter().enumerate().map(|(i, (c, _))| (Arc::as_ptr(c) as usize, i)).collect();
+    let check = (mode() == Mode::Verify).then(|| {
+        marked.values_mut().for_each(|p| {
+            p.sort_unstable();
+            p.dedup();
+        });
+        Arc::new(Checked {
+            ranges: check,
+            marked,
+            lists: kind.0,
+            memory: kind.1,
+            declared: kind.2,
+            frame: crate::queue::presented(),
+            end: Mutex::default(),
+        })
+    });
     let landing = Landing { index, copies, written, signals: Some(Vec::new()), check };
     let thread = lander_thread();
     {
@@ -322,10 +393,12 @@ fn land(work: Box<dyn FnOnce() + Send>) {
     let started = Instant::now();
     work();
     STATS[LANDINGS].fetch_add(1, Relaxed);
-    STATS[LANDING_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    // Verify's compare at the landing's end is not the landing's time.
+    let checking = END_NS.with(|n| n.replace(0));
+    STATS[LANDING_NS].fetch_add((started.elapsed().as_nanos() as u64).saturating_sub(checking), Relaxed);
     let mut s = state();
     let landing = s.landing.take();
-    s.landed = landing.map(|l| l.check).unwrap_or_default();
+    s.landed = landing.and_then(|l| l.check);
     LANDING.store(false, Release);
     drop(s);
     LANDED.notify_all();
@@ -503,6 +576,75 @@ pub(crate) fn refresh(copy: &Arc<Shadow>, address: usize, len: usize) -> Refresh
     Refresh::Parts(parts)
 }
 
+/// The copy's bytes of `[at, end)` (title addresses): cut to the copy
+/// `[start, start_end)`, as `Shadow::host_bytes` cuts them. The title bytes
+/// they are compared with start there too: a marked page is a whole 64 KiB
+/// page, and a copy may start inside its first one.
+fn cut(start: usize, start_end: usize, at: usize, end: usize) -> Option<(usize, usize)> {
+    let (a, b) = (at.max(start), end.min(start_end));
+    (a < b).then_some((a, b))
+}
+
+/// What a compare found (verify).
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Found {
+    compared: u64,
+    differing: u64,
+    /// Of `differing`: marked pages the landing wrote back.
+    written: u64,
+    /// Of `differing`: seen differing at an earlier compare, both sides as then.
+    seen: u64,
+    /// Pages with bytes the tracker does not track (the title writes them
+    /// unseen): compared apart, not in `compared` or `differing`.
+    untracked: u64,
+    untracked_differing: u64,
+    /// As the first runs (29 November) counted: the title read at the start
+    /// of the page or range, the copy's bytes at the copy's start.
+    as_first: u64,
+}
+
+/// Verify, at the landing's end on the lander's thread, before the title
+/// is told: the marked pages it wrote back must equal title memory where
+/// The title has not written them (its digests kept for the hand-over).
+pub(crate) fn verify_at_end() {
+    if mode() != Mode::Verify {
+        return;
+    }
+    let Some(check) = state().landing.as_ref().and_then(|l| l.check.clone()) else {
+        return;
+    };
+    let started = Instant::now();
+    let page = crate::watch::PAGE;
+    let mut title = vec![0u8; page];
+    let (mut compared, mut differing) = (0u64, 0u64);
+    let mut end = HashMap::new();
+    for (copy, _) in &check.ranges {
+        let (Some(t), Some(pages)) = (copy.tracker(), check.marked.get(&(Arc::as_ptr(copy) as usize))) else {
+            continue;
+        };
+        let (start, len) = copy.range();
+        let (start, start_end) = (start as usize, (start + len) as usize);
+        for &p in pages {
+            let Some((a, b)) = cut(start, start_end, p, p + page) else { continue };
+            let host = copy.host_bytes(a, b);
+            let title = &mut title[..host.len()];
+            if !t.unchanged(a, b) || !crate::host::read_into(a as *const u8, title) {
+                continue;
+            }
+            compared += 1;
+            if *host != *title && t.unchanged(a, b) {
+                differing += 1;
+            }
+            let digest = crate::copy_back_race::digest;
+            end.insert((Arc::as_ptr(copy) as usize, a), (digest(host), digest(title)));
+        }
+    }
+    *check.end.lock().unwrap_or_else(|e| e.into_inner()) = end;
+    STATS[END_COMPARED].fetch_add(compared, Relaxed);
+    STATS[END_DIFFERING].fetch_add(differing, Relaxed);
+    END_NS.with(|n| n.set(n.get() + started.elapsed().as_nanos() as u64));
+}
+
 /// Verify, at a hand-over after a landing: on the pages of the landing's
 /// ranges that go back, where the title has not written since, the copy
 /// must equal title memory (both paths leave them so). Counts the pages
@@ -511,34 +653,200 @@ pub(crate) fn verify_at_give() {
     if mode() != Mode::Verify {
         return;
     }
-    let check = std::mem::take(&mut state().landed);
+    let Some(check) = state().landed.take() else {
+        return;
+    };
+    let started = Instant::now();
+    let found = compare(&check, true);
+    STATS[COMPARED].fetch_add(found.compared, Relaxed);
+    STATS[DIFFERING].fetch_add(found.differing, Relaxed);
+    STATS[DIFF_WRITTEN].fetch_add(found.written, Relaxed);
+    STATS[DIFF_SEEN].fetch_add(found.seen, Relaxed);
+    STATS[DIFF_UNTRACKED].fetch_add(found.untracked_differing, Relaxed);
+    STATS[UNTRACKED_COMPARED].fetch_add(found.untracked, Relaxed);
+    AS_FIRST.fetch_add(found.as_first, Relaxed);
+    STATS[VERIFY_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    let differing = found.differing;
+    if differing > 0 && DIFFERING_ALL.fetch_add(differing, Relaxed) == 0 {
+        tracing::warn!(
+            differing,
+            compared = found.compared,
+            "LANDER=verify: pages a landing wrote differ from their copy"
+        );
+    }
+}
+
+/// Verify since the last line: pages differing as the first runs counted them.
+static AS_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// Verify: pages seen differing, by (copy, first byte): the digests of both
+/// sides then, how often, and the frame first seen in.
+#[allow(clippy::type_complexity)]
+static SEEN: Mutex<Option<HashMap<(usize, usize), (u64, u64, u32, u64)>>> = Mutex::new(None);
+
+/// Verify's compare of `check` with title memory (see [`verify_at_give`]);
+/// `details`: the first differing pages of a frame are named in lines of
+/// their own.
+fn compare(check: &Checked, details: bool) -> Found {
     let page = crate::watch::PAGE;
     let mut title = vec![0u8; page];
-    let (mut compared, mut differing) = (0u64, 0u64);
-    for (copy, ranges) in &check {
+    let mut first = vec![0u8; page];
+    let mut found = Found::default();
+    let end = std::mem::take(&mut *check.end.lock().unwrap_or_else(|e| e.into_inner()));
+    for (copy, ranges) in &check.ranges {
         let Some(t) = copy.tracker() else { continue };
+        let (start, len) = copy.range();
+        let (start, start_end) = (start as usize, (start + len) as usize);
         for &(from, to) in ranges {
             let mut at = from;
             while at < to {
-                let end = ((at / page + 1) * page).min(to);
-                let host = copy.host_bytes(at, end);
+                let here = at;
+                at = ((here / page + 1) * page).min(to);
+                let Some((a, b)) = cut(start, start_end, here, at) else { continue };
+                let host = copy.host_bytes(a, b);
                 let title = &mut title[..host.len()];
-                if !host.is_empty() && t.unchanged(at, end) && crate::host::read_into(at as *const u8, title) {
-                    compared += 1;
-                    // Still unchanged after the read: no title write raced it.
-                    if *host != *title && t.unchanged(at, end) {
-                        differing += 1;
+                if !t.unchanged(a, b) || !crate::host::read_into(a as *const u8, title) {
+                    continue;
+                }
+                // Still unchanged after the read: no title write raced it.
+                let differs = *host != *title && t.unchanged(a, b);
+                // As the first runs read it: title memory from `here`.
+                let as_first = if here < a {
+                    let first = &mut first[..host.len()];
+                    crate::host::read_into(here as *const u8, first) && *host != *first
+                } else {
+                    differs
+                };
+                found.as_first += u64::from(as_first);
+                let untracked: usize = t.untracked(a, b).iter().map(|r| r.1 - r.0).sum();
+                if untracked > 0 {
+                    found.untracked += 1;
+                    found.untracked_differing += u64::from(differs);
+                    if !differs {
+                        continue;
+                    }
+                } else {
+                    found.compared += 1;
+                    if differs {
+                        found.differing += 1;
                     }
                 }
-                at = end;
+                if !differs && !as_first {
+                    continue;
+                }
+                let digest = crate::copy_back_race::digest;
+                let (dh, dt) = (digest(host), digest(title));
+                let key = (Arc::as_ptr(copy) as usize, a);
+                let frame = crate::queue::presented();
+                let before = differs.then(|| {
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let seen = seen.get_or_insert_with(HashMap::new);
+                    let before = seen.get(&key).copied();
+                    if seen.len() < 1 << 14 || before.is_some() {
+                        let (n, since) = before.map_or((0, frame), |s| (s.2, s.3));
+                        seen.insert(key, (dh, dt, n + 1, since));
+                    }
+                    before
+                });
+                let same = before.flatten().is_some_and(|s| s.0 == dh && s.1 == dt);
+                let marked = check.is_marked(copy, here / page * page);
+                if differs && untracked == 0 {
+                    found.written += u64::from(marked);
+                    found.seen += u64::from(same);
+                }
+                if details && detail_allowed(frame) {
+                    let at_end = match end.get(&key) {
+                        None => "not read (not a marked page, or the title had written it)".to_owned(),
+                        Some(&(eh, et)) => format!(
+                            "{}; since then title memory {}, the copy {}",
+                            if eh == et { "equal" } else { "differing" },
+                            if et == dt { "the same" } else { "changed" },
+                            if eh == dh { "the same" } else { "changed" },
+                        ),
+                    };
+                    let off = host.iter().zip(title.iter()).position(|(h, t)| h != t);
+                    let bytes = |s: &[u8], o: usize| {
+                        s[o..(o + 8).min(s.len())].iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    };
+                    let (protected, busy, open, holders, aliases) = crate::watch::page_state(a / page);
+                    let what = if differs {
+                        "differs"
+                    } else {
+                        "differs only as the first runs read it (title memory from the page's start, the copy \
+                         from its own start)"
+                    };
+                    tracing::info!(
+                        "LANDER=verify: a page {what}: copy {start:#x}+{len:#x} (views marked {}), bytes \
+                         [{a:#x}, {b:#x}) of page {:#x}{}; {}; {} bytes differ, the first at +{:#x}: copy {} title {}; \
+                         untracked bytes {untracked}; guards: read-only {protected}, a write under way {busy}, left \
+                         open {open}, {holders} trackers, {aliases} other addresses; {}; at the landing's end {at_end}; \
+                         the landing: frame {} (now {frame}), {} lists, programs using title memory {}, {} declared \
+                         ranges, {} marked pages of this copy",
+                        copy.marked(),
+                        here / page * page,
+                        if here < a { " (the copy starts inside it)" } else { "" },
+                        if marked {
+                            "a marked page (the landing wrote it back)"
+                        } else {
+                            "in a declared range only (the landing's marked copy-back did not write it)"
+                        },
+                        host.iter().zip(title.iter()).filter(|(h, t)| h != t).count(),
+                        off.unwrap_or(0),
+                        bytes(host, off.unwrap_or(0)),
+                        bytes(&title[..], off.unwrap_or(0)),
+                        match before.flatten() {
+                            None => "not seen differing before".to_owned(),
+                            Some(s) => format!(
+                                "seen differing {} times before since frame {}, {}",
+                                s.2,
+                                s.3,
+                                if same { "both sides as then" } else { "not as then" }
+                            ),
+                        },
+                        check.frame,
+                        check.lists,
+                        check.memory,
+                        check.declared,
+                        check.marked.get(&(Arc::as_ptr(copy) as usize)).map_or(0, Vec::len),
+                    );
+                }
             }
         }
     }
-    STATS[COMPARED].fetch_add(compared, Relaxed);
-    STATS[DIFFERING].fetch_add(differing, Relaxed);
-    if differing > 0 && DIFFERING_ALL.fetch_add(differing, Relaxed) == 0 {
-        tracing::warn!(differing, compared, "LANDER=verify: pages a landing wrote differ from their copy");
+    found
+}
+
+/// Tests: verify's compare of `copy`'s marked page at `page` (a whole
+/// 64 KiB page) with title memory: (pages differing, differing as the first
+/// runs counted).
+#[cfg(test)]
+pub(crate) fn compare_marked_page(copy: &Arc<Shadow>, page: usize) -> (u64, u64) {
+    let check = Checked {
+        ranges: vec![(copy.clone(), vec![(page, page + crate::watch::PAGE)])],
+        marked: HashMap::from([(Arc::as_ptr(copy) as usize, vec![page])]),
+        lists: 1,
+        memory: false,
+        declared: 0,
+        frame: 0,
+        end: Mutex::default(),
+    };
+    let found = compare(&check, false);
+    (found.differing, found.as_first)
+}
+
+/// Verify's detail lines: at most 6 a frame and 600 a run.
+fn detail_allowed(frame: u64) -> bool {
+    static AT: Mutex<(u64, u32, u32)> = Mutex::new((u64::MAX, 0, 0));
+    let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+    if at.0 != frame {
+        *at = (frame, 0, at.2);
     }
+    if at.1 >= 6 || at.2 >= 600 {
+        return false;
+    }
+    at.1 += 1;
+    at.2 += 1;
+    true
 }
 
 /// Waits for `why` so far, not taken by the line (tests).
@@ -575,10 +883,23 @@ fn line(frames: f64) -> String {
         waits.push_str(&format!("{}{name} {:.1} in {:.1} ms", if i == 0 { "" } else { ", " }, n as f64 / f, ms(ns)));
     }
     let verify = if mode() == Mode::Verify {
+        let n = |i: usize| stats[i] as f64 / f;
         format!(
-            "; verify: {:.0} pages compared, {:.0} differing (must be 0)",
-            stats[COMPARED] as f64 / f,
-            stats[DIFFERING] as f64 / f
+            "; verify: {:.0} pages compared, {:.0} differing (must be 0; {:.1} of them marked pages the landing \
+             wrote back, {:.1} seen differing before with both sides as then), {:.1} differing as the first runs \
+             counted (title memory read from the page's start where the copy starts inside it), {:.1} pages on \
+             memory the tracker does not track compared apart and {:.1} of them differing (not counted), in \
+             {:.1} ms on the submitting thread; at the landings' ends {:.0} marked pages compared, {:.1} differing",
+            n(COMPARED),
+            n(DIFFERING),
+            n(DIFF_WRITTEN),
+            n(DIFF_SEEN),
+            AS_FIRST.swap(0, Relaxed) as f64 / f,
+            n(UNTRACKED_COMPARED),
+            n(DIFF_UNTRACKED),
+            ms(stats[VERIFY_NS]),
+            n(END_COMPARED),
+            n(END_DIFFERING),
         )
     } else {
         String::new()
@@ -612,6 +933,18 @@ mod tests {
         assert!(!touches(&r, 25, 30));
         assert!(covers(&r, 31, 45));
         assert!(!covers(&r, 20, 31));
+    }
+
+    /// Verify compares a copy's bytes with title memory from the same title
+    /// address: a whole marked page cut to a copy that starts (or ends)
+    /// inside it.
+    #[test]
+    fn verify_compares_from_where_the_copy_starts() {
+        let page = crate::watch::PAGE;
+        let (start, end) = (10 * page + 32, 12 * page - 64);
+        assert_eq!(cut(start, end, 10 * page, 11 * page), Some((start, 11 * page)), "first page: from the copy's start");
+        assert_eq!(cut(start, end, 11 * page, 12 * page), Some((11 * page, end)), "last page: to its end");
+        assert_eq!(cut(start, end, 12 * page, 13 * page), None, "after it");
     }
 
     #[test]

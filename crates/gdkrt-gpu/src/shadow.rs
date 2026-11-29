@@ -4566,6 +4566,40 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::watch::tests::free(base);
     }
 
+    /// mac (`LANDER=verify`, `crate::host::lander`): the marked page
+    /// a copy starts inside is compared from the copy's start on both sides.
+    /// Read from the page's start, title memory was set 32 bytes off the
+    /// copy's bytes, and a page both paths leave equal counted as differing
+    /// (the first verify runs, 29 November: 11 pages a frame). A byte the
+    /// copy holds and title memory does not is still found.
+    #[test]
+    fn lander_verify_compares_a_copy_that_starts_inside_its_page() {
+        let Some(host) = host() else {
+            return;
+        };
+        let base = crate::watch::tests::pool(2);
+        let start = base + 32;
+        let len = 2 * PAGE - 64;
+        let (buffer, data) = host.shared_buffer(len as u64).unwrap();
+        // SAFETY: a live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let copy = Shadow::new(buffer, data, gpu, start as u64, len as u64);
+        assert!(copy.tracker().is_some(), "the title allocation is tracked");
+        // Bytes that differ from those 32 bytes on.
+        for i in 0..2 * PAGE {
+            // SAFETY: a private allocation of two pages, untouched by the GPU.
+            unsafe { ((base + i) as *mut u8).write((i % 251) as u8) };
+        }
+        copy.update(start, len);
+        let compare = crate::host::lander::compare_marked_page;
+        assert_eq!(compare(&copy, base), (0, 1), "equal from the copy's start; as the first runs read it, differing");
+        assert_eq!(compare(&copy, base + PAGE), (0, 0), "the page it ends inside");
+        copy.write_host((start + 100) as u64, &[0xee]);
+        assert_eq!(compare(&copy, base).0, 1, "a byte only the copy holds");
+        drop(copy);
+        crate::watch::tests::free(base);
+    }
+
     /// mac: `COPY_BACK_RACE_COUNT` (`crate::copy_back_race`,
     /// `notes/copy-back-race.md`): title writes put into a marked copy-back's
     /// window are counted by outcome, and none without them. A write after a

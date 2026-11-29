@@ -2791,11 +2791,13 @@ impl Host {
         }
         for (copy, pages) in &look.marked {
             for &page in pages {
-                set.copy(copy, page, crate::watch::PAGE, true);
+                set.marked_page(copy, page);
             }
         }
+        let mut memory = false;
         for list in runs {
             let deferred = list.deferred();
+            memory |= !deferred.missed.is_empty();
             for &(at, n) in &deferred.lands {
                 set.lands(at, at + n);
             }
@@ -2804,6 +2806,7 @@ impl Host {
                 set.lands(from, to);
             }
         }
+        set.kind(runs.len(), memory, look.back.len());
         set
     }
 }
