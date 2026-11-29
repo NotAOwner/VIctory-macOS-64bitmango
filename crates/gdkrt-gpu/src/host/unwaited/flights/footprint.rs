@@ -540,6 +540,7 @@ mod tests {
             values: Vec::new(),
             uploads: false,
             ran: Ran { gpu: Duration::ZERO, removed_in: None, batch: Default::default(), heaps, traced: false },
+            marked: false,
         }
     }
 

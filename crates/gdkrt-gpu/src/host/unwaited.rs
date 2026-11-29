@@ -214,10 +214,17 @@ struct Left {
     values: Vec<(usize, Option<u64>, usize)>,
     uploads: bool,
     ran: Ran,
+    /// mac (`super::relay`): it was given with the submission mark.
+    marked: bool,
 }
 
 /// The submission left, under the submission lock.
 static LEFT: Mutex<Option<Left>> = Mutex::new(None);
+
+/// mac (`super::relay`, `LANDER=2`): the flights in the air not
+/// looked at yet, in send order, with their numbers (`LEFT` and `VALUE`
+/// stay empty).
+static RELAY_LEFT: Mutex<std::collections::VecDeque<(u64, Left)>> = Mutex::new(std::collections::VecDeque::new());
 
 /// Its fence value while it is not finished, else 0: read without a lock.
 static VALUE: AtomicU64 = AtomicU64::new(0);
@@ -274,6 +281,10 @@ pub(crate) fn settle(by: By) -> bool {
 
 /// [`settle`], when the lists that run next are known (`next`, else none).
 fn settle_before(by: By, next: &[&HostList]) -> bool {
+    // mac (`super::relay`): everything in the air lands first.
+    if super::relay::on() {
+        return lander_why(by).is_some_and(relay_settle);
+    }
     if VALUE.load(Acquire) == 0 || HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
         // mac: with the lander, what tells the title or reads what the
         // submission wrote waits for its landing too.
@@ -294,6 +305,10 @@ fn settle_before(by: By, next: &[&HostList]) -> bool {
 /// before the Signal has run, and all of it but the submission left has
 /// been finished; another queue's is not what the fence is about.
 pub(crate) fn settle_signal(queue: usize) -> bool {
+    // mac (`super::relay`): a Signal goes behind the flights.
+    if super::relay::on() {
+        return false;
+    }
     if VALUE.load(Acquire) == 0 && !super::lander::landing() {
         return false;
     }
@@ -380,6 +395,16 @@ pub(crate) fn settle_waits(
     next: &[&std::sync::Arc<HostList>],
     seen: &mut u64,
 ) -> bool {
+    // mac (`super::relay`): a wait a flight's bottom-of-pipe write meets is
+    // held until that flight lands (the queues look again then); one no
+    // flight's write meets settles (what the flights' shaders write may).
+    if super::relay::on() && super::relay::in_air() {
+        if waits.iter().any(|w| super::relay::writes_at(w.address as usize, usize::from(w.bytes))) {
+            super::relay::met();
+        } else {
+            relay_settle(super::lander::Why::Value);
+        }
+    }
     if VALUE.load(Acquire) != 0 {
         let flights = flights::on();
         let owed = match LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -662,6 +687,8 @@ impl Host {
         // and our idle thread wait for the landing. The lander never takes
         // the submission lock.
         if let Some(why) = lander_why(by) {
+            // mac (`super::relay`): as the lock's holder, which looks.
+            let _holding = super::relay::on().then(Holding::enter);
             super::lander::wait(why);
         }
         submitted
@@ -741,7 +768,11 @@ impl Host {
         (title_queue, title): (usize, &[std::sync::Arc<HostList>]),
         ran: Ran,
         uploads: bool,
+        relay: Option<super::relay::Plan>,
     ) {
+        // mac (`super::relay`): the mark only with nothing else in the air
+        // (it is one word, which the next would overwrite).
+        let mark = mark.filter(|_| relay.is_none() || !super::relay::in_air());
         *submitted += 1;
         let started = Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -825,7 +856,7 @@ impl Host {
                 }));
             }
         }
-        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Left {
+        let left = Left {
             value: *submitted,
             signalled: signalled.is_ok(),
             stood: false,
@@ -837,7 +868,16 @@ impl Host {
             values,
             uploads,
             ran,
-        });
+            marked: mark.is_some(),
+        };
+        // mac (`super::relay`): it joins the line of flights.
+        if let Some(plan) = relay {
+            let mut waiting = RELAY_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = super::relay::fly(*submitted, plan);
+            waiting.push_back((seq, left));
+            return;
+        }
+        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(left);
         QUEUE.store(title_queue, Release);
         VALUE.store(*submitted, Release);
         if let Some(idler) = idler() {
@@ -933,6 +973,15 @@ impl Host {
     /// [`Host::quiet`]'s part: the host GPU has run the submission left to
     /// it, which stays to be finished. Under the submission lock.
     pub(super) fn stand(&self) {
+        // mac (`super::relay`): the GPU has run every flight in the air.
+        if super::relay::on()
+            && let Some(value) = super::relay::last_value()
+        {
+            let waited = self.wait_left(value, false).as_micros() as u64;
+            WAITED_US[By::Quiet as usize].fetch_add(waited, Relaxed);
+            FINISHES[By::Quiet as usize].fetch_add(1, Relaxed);
+            return;
+        }
         if VALUE.load(Acquire) == 0 {
             return;
         }
@@ -1139,7 +1188,19 @@ impl Host {
         }
         {
             let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-            self.finish(None, &runs, ran);
+            if super::relay::verifying() {
+                // mac (`LANDER=verify2`): `Host::finish`, with the
+                // look's write set handed to the relay's bookkeeping.
+                let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
+                let look = self.finish_look(&runs, ran);
+                let set = Host::write_set(&runs, &look);
+                let landing = Instant::now();
+                self.finish_land(&runs, look, true);
+                drop(holder);
+                super::relay::verify_landed(value, set, landing.elapsed());
+            } else {
+                self.finish(None, &runs, ran);
+            }
         }
         // The Signals behind it: the work before them has run, and what it
         // owes title memory is there.
@@ -1206,6 +1267,218 @@ impl Host {
                 FINISHED.fetch_add(1, AcqRel);
             }),
         );
+    }
+}
+
+/// mac (`super::relay`): a settle for `why` by any thread: as the
+/// submission lock's holder (which looks at the flights the GPU has run),
+/// taking the lock if this thread does not hold it. Whether it waited.
+fn relay_settle(why: super::lander::Why) -> bool {
+    if !super::relay::in_air() {
+        return false;
+    }
+    if HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
+        return super::relay::settle(why);
+    }
+    let Some(host) = host() else { return false };
+    #[cfg(test)]
+    let shared = shared();
+    let waited = {
+        let mut submitted = lines::lock_submitted(&host.submitted, false);
+        let _holding = Holding::enter();
+        let waited = super::relay::settle(why);
+        host.relay_lost(&mut submitted);
+        waited
+    };
+    #[cfg(test)]
+    drop(shared);
+    take_done().into_iter().for_each(crate::list::recycle);
+    waited
+}
+
+impl Host {
+    /// mac (`super::relay`): what is known of a submission about to be
+    /// given (`runs`, its title lists `title`; `uploads`: it runs an upload
+    /// list of ours; `reads`: what its shaders read through copies).
+    pub(super) fn relay_plan(
+        title: &[std::sync::Arc<HostList>],
+        uploads: bool,
+        reads: Vec<(usize, usize)>,
+    ) -> super::relay::Plan {
+        let mut plan = super::relay::Plan {
+            lists: title.iter().map(|l| std::sync::Arc::as_ptr(l) as usize).collect(),
+            host_lists: title.len(),
+            uploads,
+            reads,
+            ..Default::default()
+        };
+        for l in title {
+            let deferred = l.deferred();
+            for step in &deferred.copies {
+                match step {
+                    Step::GpuWrite(copy, at, n, marked, _) => {
+                        plan.marks |= *marked;
+                        // Marked writes may be anywhere in the copy until the
+                        // look reads the marks.
+                        let range = if *marked {
+                            let (start, len) = copy.range();
+                            (start as usize, (start + len) as usize)
+                        } else {
+                            (*at, at + n)
+                        };
+                        match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                            Some((_, list)) => list.push(range),
+                            None => plan.copies.push((copy.clone(), vec![range])),
+                        }
+                    }
+                    Step::Memory(_) => {
+                        plan.memory = true;
+                        plan.marks = true;
+                    }
+                    _ => {}
+                }
+            }
+            plan.lands.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
+            plan.lands.extend(deferred.texture_backs.iter().map(|b| b.lands()));
+            plan.values.extend(deferred.writes.iter().map(|&(at, what, n)| {
+                let value = match what {
+                    crate::queue::Written::Value(v) => Some(v),
+                    _ => None,
+                };
+                (at, value, n)
+            }));
+        }
+        plan
+    }
+
+    /// mac (`super::relay`): under the submission lock, the looks of the
+    /// flights in send order the GPU has run, and of those up to `upto`
+    /// (waiting for the GPU): as [`Host::hand_landing`], each one's landing
+    /// handed to the relay's thread.
+    pub(super) fn relay_looks(&self, upto: u64) {
+        debug_assert!(HOLDS_SUBMISSIONS.with(std::cell::Cell::get), "looks under the submission lock");
+        while let Some((seq, value)) = super::relay::next_unlooked() {
+            // SAFETY: a plain query of our fence.
+            let ran = unsafe { self.fence.GetCompletedValue() } >= value;
+            if !ran && seq > upto {
+                return;
+            }
+            let Some((at, left)) = RELAY_LEFT.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+                return;
+            };
+            debug_assert_eq!(at, seq, "flights are looked at in send order");
+            let Some(host) = host() else { return };
+            let Left { value, signalled, lists, mut ran, marked, .. } = left;
+            if signalled {
+                let waited = self.wait_left(value, false);
+                ran.gpu = waited;
+                WAITED_US[By::Next as usize].fetch_add(waited.as_micros() as u64, Relaxed);
+                SUBMISSION_US[1].fetch_add(waited.as_micros() as u64, Relaxed);
+            }
+            FINISHES[By::Next as usize].fetch_add(1, Relaxed);
+            let lost = signalled
+                && marked
+                && self.mark().is_some_and(|m| !m.saw(value))
+                // SAFETY: a plain query.
+                && unsafe { self.device.GetDeviceRemovedReason() }.is_ok();
+            self.relay_look(host, seq, lists, ran, lost);
+        }
+    }
+
+    /// mac (`super::relay`): flight `seq`'s look, as [`Host::hand_landing`]'s;
+    /// the retired objects are released only if no flight after it is in the
+    /// air (they may be what a later one reads).
+    fn relay_look(&self, host: &'static Host, seq: u64, lists: Vec<std::sync::Arc<HostList>>, ran: Ran, lost: bool) {
+        let looking = Instant::now();
+        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
+        let (look, set) = {
+            let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
+            let look = self.finish_look(&runs, ran);
+            self.finish_reads();
+            if !super::relay::any_after(seq) {
+                release_retired();
+            }
+            let set = Host::write_set(&runs, &look);
+            (look, set)
+        };
+        drop(holder);
+        COPY_BACK[0].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
+        super::relay::looked(
+            seq,
+            set,
+            Box::new(move || {
+                {
+                    let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
+                    host.finish_land(&runs, look, false);
+                }
+                // Title memory holds what it wrote: now the title is told.
+                super::relay::tell(seq, |fence, value, since| {
+                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::let_go(fence as crate::object::This);
+                    SIGNALS[1].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                });
+                crate::shadow::forget_early();
+                DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(lists);
+                FINISHED.fetch_add(1, AcqRel);
+            }),
+            lost,
+            looking,
+        );
+    }
+
+    /// mac (`super::relay`): the relay thread's looks, if nothing holds the
+    /// submission lock. Whether it was had.
+    pub(super) fn relay_looks_if_free(&self) -> bool {
+        let mut submitted = match self.submitted.try_lock() {
+            Ok(submitted) => submitted,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        {
+            let _holding = Holding::enter();
+            self.relay_looks(0);
+            self.relay_lost(&mut submitted);
+            if !super::relay::in_air() {
+                release_retired();
+            }
+        }
+        drop(submitted);
+        take_done().into_iter().for_each(crate::list::recycle);
+        true
+    }
+
+    /// mac (`super::relay`): on the relay's thread, whether the host GPU
+    /// has run up to fence value `value`, waiting for it 2 ms at most.
+    pub(super) fn relay_wait_gpu(&self, value: u64) -> bool {
+        // SAFETY: plain queries of our fence.
+        if unsafe { self.fence.GetCompletedValue() } >= value {
+            return true;
+        }
+        static EVENT: OnceLock<usize> = OnceLock::new();
+        let event = *EVENT.get_or_init(|| {
+            // SAFETY: a plain auto-reset event, kept for the run.
+            unsafe { CreateEventW(None, false, false, None) }.map_or(0, |e| e.0 as usize)
+        });
+        let event = HANDLE(event as *mut core::ffi::c_void);
+        // SAFETY: our fence and event; the event only wakes, the fence decides.
+        if event.0.is_null() || unsafe { self.fence.SetEventOnCompletion(value, event) }.is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        } else {
+            // SAFETY: as above.
+            unsafe { WaitForSingleObject(event, 2) };
+        }
+        // SAFETY: as above.
+        unsafe { self.fence.GetCompletedValue() >= value }
+    }
+
+    /// mac (`super::relay`): a flight that did not run to its mark, found
+    /// by a look, is told as a finish tells one (`Host::lost`).
+    pub(super) fn relay_lost(&self, submitted: &mut u64) {
+        if super::relay::take_lost()
+            && let Some(mark) = self.mark()
+        {
+            self.lost(submitted, mark);
+        }
     }
 }
 
@@ -1322,6 +1595,7 @@ mod tests {
             FORCED.store(false, Relaxed);
             // mac: after the settle, which waited for a landing.
             crate::host::lander::FORCED.store(0, Relaxed);
+            crate::host::relay::FORCED_CAP.store(0, Relaxed);
             OWNS_EXCLUSIVE.with(|f| f.set(false));
             let _ = &self.0;
             if let Err(panic) = settled
@@ -2405,5 +2679,506 @@ mod tests {
         assert_eq!(plain, run(2), "with the lander");
         assert_eq!(plain, run(3), "with the lander and verify");
         assert_eq!(crate::host::lander::differing(), 0, "verify found no page differing");
+    }
+
+    /// mac (`LANDER=2`): a list whose landing (its work for after,
+    /// after `ms`) writes `bytes` at `at` and notes `n` in `order`; with
+    /// `word`, a bottom-of-pipe write of 7 there.
+    fn relay_list(
+        host: &Host,
+        at: usize,
+        bytes: Vec<u8>,
+        word: Option<&AtomicU64>,
+        ms: u64,
+        order: &std::sync::Arc<Mutex<Vec<u8>>>,
+        n: u8,
+    ) -> std::sync::Arc<HostList> {
+        let list = landing_list(host, at, bytes, word, ms);
+        let order = order.clone();
+        list.defer_after(move || order.lock().unwrap_or_else(|e| e.into_inner()).push(n));
+        list
+    }
+
+    /// mac (`LANDER=2`): three submissions given one after the
+    /// other without waiting are in the air together and land in send
+    /// order, though the first's landing is the slowest; the bottom-of-pipe
+    /// word behind the second is not set before the first's results are in
+    /// title memory.
+    #[test]
+    fn relay_three_in_the_air_land_in_send_order_and_tell_after_the_ones_before() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let (a, b, c) = (vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4096]);
+        let (word2, word3) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let ahead = crate::host::relay::ahead();
+        let mut backs = Vec::new();
+        for (n, (mem, word, ms)) in [(&a, None, 120u64), (&b, Some(&*word2), 40), (&c, Some(&*word3), 0)].into_iter().enumerate() {
+            let list = relay_list(host, mem.as_ptr() as usize, vec![n as u8 + 1; 4096], word, ms, &order, n as u8 + 1);
+            list.close();
+            backs.push(host.execute_title(1, vec![list]));
+        }
+        assert!(crate::host::relay::ahead() >= ahead + 2, "the second and third were given with others in the air");
+        // The second's word, once set, finds the first's bytes landed.
+        let started = Instant::now();
+        while word2.load(Acquire) != 7 && started.elapsed() < Duration::from_secs(5) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: plain reads of the test's memory.
+        let first = (0..a.len()).all(|i| unsafe { std::ptr::read_volatile(a.as_ptr().add(i)) } == 1);
+        assert_eq!(word2.load(Acquire), 7, "the second's bottom-of-pipe write was made");
+        assert!(first, "the first's results were in title memory when the second's word was set");
+        settle(By::Signal);
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3], "landed in send order");
+        assert!(b.iter().all(|&v| v == 2) && c.iter().all(|&v| v == 3) && word3.load(Acquire) == 7);
+        assert!(!crate::host::relay::in_air(), "a settle lands everything");
+        drop(backs);
+        drop(take_done());
+    }
+
+    /// mac (`LANDER=2`): each settle point of a title copy waits for
+    /// the flight concerned (counted), so the bytes are those of the plain
+    /// order: a copy INTO what a flight writes, a copy that only READS it,
+    /// and, with the cap at one list, the next hand-over.
+    #[test]
+    fn relay_title_copies_and_the_cap_wait_for_the_flights_concerned() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        use crate::host::lander::{Why, waits};
+        let mut x = vec![0u8; 4096];
+        let mut y = vec![0u8; 1024];
+        let z = vec![9u8; 1024];
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let before = (waits(Why::Copy), waits(Why::ReadOnly), waits(Why::Cap));
+        // Into: the copy's bytes stay over the landing's.
+        let first = relay_list(host, x.as_ptr() as usize, vec![42; 4096], None, 150, &order, 1);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = std::sync::Arc::new(host.new_list().unwrap());
+        second.defer_copy(x.as_mut_ptr(), z.as_ptr(), 1024);
+        second.close();
+        let back2 = host.execute_title(1, vec![second]);
+        settle(By::Signal);
+        assert!(x[..1024].iter().all(|&v| v == 9) && x[1024..].iter().all(|&v| v == 42));
+        assert!(waits(Why::Copy) > before.0, "the copy into it waited, counted");
+        // Only reads: it reads what the landing wrote.
+        let third = relay_list(host, x.as_ptr() as usize, vec![43; 4096], None, 150, &order, 3);
+        third.close();
+        let back3 = host.execute_title(1, vec![third]);
+        let fourth = std::sync::Arc::new(host.new_list().unwrap());
+        fourth.defer_copy(y.as_mut_ptr(), x.as_ptr(), 1024);
+        fourth.close();
+        let back4 = host.execute_title(1, vec![fourth]);
+        settle(By::Signal);
+        assert!(y.iter().all(|&v| v == 43), "the copy read the landed bytes");
+        assert!(waits(Why::ReadOnly) > before.1, "the copy that only reads waited, counted");
+        // The cap: one list in the air, so the next hand-over waits.
+        crate::host::relay::FORCED_CAP.store(1, Relaxed);
+        let fifth = relay_list(host, x.as_ptr() as usize, vec![44; 4096], None, 100, &order, 5);
+        fifth.close();
+        let back5 = host.execute_title(1, vec![fifth]);
+        let sixth = relay_list(host, y.as_ptr() as usize, vec![45; 1024], None, 0, &order, 6);
+        sixth.close();
+        let back6 = host.execute_title(1, vec![sixth]);
+        assert!(waits(Why::Cap) > before.2, "the hand-over over the cap waited, counted");
+        settle(By::Signal);
+        drop((back, back2, back3, back4, back5, back6));
+        drop(take_done());
+    }
+
+    /// mac (`LANDER`): a sequence of landings and title copies that
+    /// read them leaves the same title memory with the lander off, on (one
+    /// in the air) and with the relay (several).
+    #[test]
+    fn relay_leaves_the_same_title_memory_as_the_lander_and_the_plain_finish() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let run = |mode: u8| {
+            let a = vec![0u8; 4096];
+            let mut b = vec![0u8; 4096 * 6];
+            let c = vec![0u8; 4096];
+            let _exclusive = Exclusive::enter(true, false, false);
+            crate::host::lander::FORCED.store(mode, Relaxed);
+            let mut backs = Vec::new();
+            for k in 0..6u8 {
+                // Odd ones land in memory nothing reads: they fly ahead.
+                let at = if k % 2 == 0 { a.as_ptr() } else { c.as_ptr() } as usize;
+                let list = landing_list(host, at, vec![k + 1; 4096], None, 15);
+                list.defer_copy(b[usize::from(k) * 4096..].as_mut_ptr(), a.as_ptr(), 4096);
+                list.close();
+                backs.push(host.execute_title(1, vec![list]));
+            }
+            settle(By::Signal);
+            drop(backs);
+            drop(take_done());
+            (a, b, c)
+        };
+        let plain = run(1);
+        assert_eq!(plain, run(2), "with the lander");
+        assert_eq!(plain, run(4), "with the relay");
+        // The plain finish with the relay's bookkeeping: the same bytes,
+        // nothing written outside a plan (the landings' memory is planned).
+        let found = crate::host::relay::verify_found();
+        assert_eq!(plain, run(5), "with verify2");
+        assert_eq!(crate::host::relay::verify_found(), found, "verify2 found nothing");
+    }
+
+    /// mac (`LANDER=2` and `=1`; `notes/lander.md`, "Verify
+    /// differences"): a refresh asked for while a flight (R2) or a landing
+    /// (R1) writes the copy, then a title write to that page, then the
+    /// flush: the decision is made at the flush, so the refresh waits for
+    /// the flight or landing (counted) and the copy ends with both the
+    /// title's byte and the one the GPU wrote. With the decision at the ask
+    /// the page is left alone and the title's byte is missing.
+    #[test]
+    fn relay_decides_a_refresh_at_the_flush_after_a_title_write_since_the_ask() {
+        // The relay (4), then the lander (2).
+        for forced in [4, 2] {
+            refresh_decided_at_the_flush(forced);
+        }
+    }
+
+    fn refresh_decided_at_the_flush(forced: u8) {
+        use crate::host::lander::{Why, waits};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        let len = 4 * PAGE;
+        crate::shadow::register(p, p as u64, len as u64);
+        let Some(copy) = crate::shadow::find(p as u64, len as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(forced, Relaxed);
+        let mut batch = Batch::default();
+        batch.add(&copy, p, len);
+        batch.flush();
+        // A flight (R2) or a landing (R1) that writes page 1 of the copy
+        // (made by hand: the GPU never reaches the flight's value), and what
+        // its shaders wrote there; its landing puts that in title memory.
+        let lands_at = move || {
+            std::thread::sleep(Duration::from_millis(150));
+            // SAFETY: our pool, guarded since the copy took it.
+            unsafe { ((p + PAGE + 16) as *mut u8).write_volatile(5) };
+        };
+        copy.write_host((p + PAGE + 16) as u64, &[5]);
+        let lands = if forced == 4 {
+            let plan = crate::host::relay::Plan {
+                copies: vec![(copy.clone(), vec![(p + PAGE, p + 2 * PAGE)])],
+                ..Default::default()
+            };
+            let seq = crate::host::relay::fly(u64::MAX, plan);
+            Some(std::thread::spawn(move || {
+                lands_at();
+                crate::host::relay::land_by_hand(seq);
+            }))
+        } else {
+            let mut set = crate::host::lander::WriteSet::default();
+            set.copy(&copy, p + PAGE, PAGE, true);
+            crate::host::lander::hand(set, Box::new(lands_at));
+            None
+        };
+        let before = waits(Why::Refresh);
+        // Asked for (the copy is not clean: the title wrote page 3), then
+        // The title writes page 1, then the flush.
+        // SAFETY: our pool, guarded since the copy took it.
+        unsafe { ((p + 3 * PAGE + 4) as *mut u8).write_volatile(3) };
+        let mut batch = Batch::default();
+        batch.add(&copy, p, len);
+        // SAFETY: our pool, guarded since the copy took it.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(7) };
+        batch.flush();
+        if let Some(lands) = lands {
+            lands.join().unwrap();
+        }
+        let mode = if forced == 4 { "=2" } else { "=1" };
+        assert!(waits(Why::Refresh) > before, "{mode}: the refresh waited for the flight or landing, counted");
+        assert_eq!(copy.read_host((p + PAGE + 8) as u64, 1)[0], 7, "{mode}: the title's write is in the copy");
+        assert_eq!(copy.read_host((p + PAGE + 16) as u64, 1)[0], 5, "{mode}: and what the GPU wrote");
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (`LANDER=2`): the settle points a flight made by hand can
+    /// show (the GPU never reaches its value; a thread lands it by hand
+    /// after 120 ms). Each gate, with only a flight it does not concern in
+    /// the air, does not wait; with one it concerns, it waits for that one
+    /// (counted under its reason) and not for the other, which stays in the
+    /// air. Settles of everything (a synchronous submission, a value wait
+    /// no flight's write meets) wait for all; a value wait a flight's
+    /// bottom-of-pipe write meets does not settle. A title copy into what a
+    /// flight reads waits here for its landing: off the submission lock
+    /// (as here) there is no look to wait for.
+    #[test]
+    fn relay_settle_points_wait_for_the_flight_they_concern() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::{self, Plan};
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let mem = vec![0u8; 3 * 4096];
+        let at = mem.as_ptr() as usize;
+        let word = Box::new(AtomicU64::new(0));
+        let w = word.as_ptr() as usize;
+        let lands = |seq: u64| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                relay::land_by_hand(seq);
+            })
+        };
+        type Gate = Box<dyn Fn()>;
+        let concerned: Vec<(Why, Plan, Gate)> = vec![
+            (
+                Why::CopyRead,
+                Plan { reads: vec![(at, at + 4096)], ..Default::default() },
+                Box::new(move || relay::title_copy(at + 64, at + 8192, 64, false)) as Gate,
+            ),
+            (
+                Why::Texture,
+                Plan { lands: vec![(at, at + 4096)], ..Default::default() },
+                Box::new(move || crate::host::lander::textures([(at + 100, 64)].into_iter())) as Gate,
+            ),
+            (Why::List, Plan { lists: vec![0x5150], ..Default::default() }, Box::new(|| relay::before_prepare(&[0x5150])) as Gate),
+            (Why::Uploads, Plan { uploads: true, ..Default::default() }, Box::new(relay::uploads) as Gate),
+            (Why::Memory, Plan { memory: true, ..Default::default() }, Box::new(relay::memory_tables) as Gate),
+        ];
+        for (why, plan, gate) in concerned {
+            let other = relay::fly(u64::MAX, Plan::default());
+            let before = waits(why);
+            let started = Instant::now();
+            gate();
+            let (quick, unchanged) = (started.elapsed() < Duration::from_millis(60), waits(why) == before);
+            let seq = relay::fly(u64::MAX, plan);
+            let landing = lands(seq);
+            let started = Instant::now();
+            gate();
+            let waited = started.elapsed();
+            landing.join().unwrap();
+            let stays = relay::in_air();
+            relay::land_by_hand(other);
+            assert!(quick && unchanged, "{why:?}: no wait for a flight it does not concern");
+            assert!(waited >= Duration::from_millis(100), "{why:?}: waited for the flight it concerns");
+            assert!(waits(why) > before, "{why:?}: counted");
+            assert!(stays, "{why:?}: not for the later flight it does not concern");
+        }
+        // Settles of everything.
+        let wait = |address: usize| crate::hold::ValueWait {
+            address: address as u64,
+            bytes: 8,
+            comparison: 3,
+            reference: 1,
+            mask: u64::MAX,
+        };
+        let settles: Vec<(Why, Gate)> = vec![
+            (
+                Why::Sync,
+                Box::new(|| {
+                    let _ = settle(By::Ours);
+                }) as Gate,
+            ),
+            (
+                Why::Value,
+                Box::new(move || {
+                    let _ = settle_waits(&[wait(at)], &[], &mut 0);
+                }) as Gate,
+            ),
+        ];
+        for (why, gate) in settles {
+            let before = waits(why);
+            let first = relay::fly(u64::MAX, Plan::default());
+            let seq = relay::fly(u64::MAX, Plan::default());
+            let landing = (lands(first), lands(seq));
+            let started = Instant::now();
+            gate();
+            let waited = started.elapsed();
+            landing.0.join().unwrap();
+            landing.1.join().unwrap();
+            assert!(waited >= Duration::from_millis(100), "{why:?}: waited");
+            assert!(waits(why) > before, "{why:?}: counted");
+            assert!(!relay::in_air(), "{why:?}: everything landed");
+        }
+        // A value wait a flight's bottom-of-pipe write meets: held, no settle.
+        let before = waits(Why::Value);
+        let seq = relay::fly(u64::MAX, Plan { values: vec![(w, Some(1), 8)], ..Default::default() });
+        let started = Instant::now();
+        let _ = settle_waits(&[wait(w)], &[], &mut 0);
+        let (quick, stays) = (started.elapsed() < Duration::from_millis(60), relay::in_air());
+        relay::land_by_hand(seq);
+        assert!(quick && stays && waits(Why::Value) == before, "a wait a flight's write meets does not settle");
+        drop((mem, word));
+    }
+
+    /// mac (`LANDER=2`), with real submissions: a write declared on
+    /// a copy a flight in the air writes waits for that flight's landing
+    /// (counted); a submission that may mark, given while an earlier one
+    /// that may mark has not been looked at (the GPU held), waits for that
+    /// one's GPU run and look (counted), not for its landing.
+    #[test]
+    fn relay_a_declaration_waits_for_the_landing_and_marks_for_the_look() {
+        use crate::host::lander::{Why, waits};
+        use crate::watch::PAGE;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let (p, q) = (crate::watch::tests::pool(2), crate::watch::tests::pool(2));
+        crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
+        crate::shadow::register(q, q as u64, (2 * PAGE) as u64);
+        let copies = (crate::shadow::find(p as u64, (2 * PAGE) as u64), crate::shadow::find(q as u64, (2 * PAGE) as u64));
+        let (Some(cp), Some(cq)) = copies else {
+            crate::shadow::unregister(p, p as u64);
+            crate::shadow::unregister(q, q as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let slow = |list: &HostList, n: u8, ms: u64| {
+            let order = order.clone();
+            list.defer_after(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                order.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+            });
+        };
+        let before = (waits(Why::Declare), waits(Why::Marks));
+        // Declared on the same copy.
+        let first = std::sync::Arc::new(host.new_list().unwrap());
+        first.defer_gpu_write(&cp, p, PAGE, false);
+        slow(&first, 1, 150);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = std::sync::Arc::new(host.new_list().unwrap());
+        second.defer_gpu_write(&cp, p + PAGE, PAGE, false);
+        second.close();
+        let back2 = host.execute_title(1, vec![second]);
+        let landed_first = order.lock().unwrap().contains(&1);
+        settle(By::Signal);
+        assert!(waits(Why::Declare) > before.0, "the declaration waited, counted");
+        assert!(landed_first, "for the first's landing");
+        // Marked writes on two copies, the GPU held 200 ms.
+        let held = hold_queue(host, 200);
+        let third = std::sync::Arc::new(host.new_list().unwrap());
+        third.defer_gpu_write(&cp, p, PAGE, true);
+        slow(&third, 3, 600);
+        third.close();
+        let back3 = host.execute_title(1, vec![third]);
+        let fourth = std::sync::Arc::new(host.new_list().unwrap());
+        fourth.defer_gpu_write(&cq, q, PAGE, true);
+        fourth.close();
+        let back4 = host.execute_title(1, vec![fourth]);
+        let landed_third = order.lock().unwrap().contains(&3);
+        held.join().unwrap();
+        settle(By::Signal);
+        assert!(waits(Why::Marks) > before.1, "the second that may mark waited for the first's look, counted");
+        assert!(!landed_third, "not for its landing");
+        assert_eq!(*order.lock().unwrap(), vec![1, 3]);
+        drop((back, back2, back3, back4));
+        drop(take_done());
+        crate::shadow::unregister(p, p as u64);
+        crate::shadow::unregister(q, q as u64);
+        drop((cp, cq));
+        crate::watch::tests::free(p);
+        crate::watch::tests::free(q);
+    }
+
+    /// mac (`LANDER=2`): a later part of a copy-order split is
+    /// prepared only once the part before it has landed (counted); without
+    /// the split, the second list's step of its own (on memory no flight
+    /// writes: no wait) runs before the first's landing.
+    #[test]
+    fn relay_a_split_piece_waits_for_the_part_before_it() {
+        use crate::host::lander::{Why, waits};
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let z = [0u8; 64];
+        for split in [true, false] {
+            let before = waits(Why::Split);
+            let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
+            let log = order.clone();
+            lists[0].defer_after(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                log.lock().unwrap().push("the first has landed");
+            });
+            if split {
+                lists[1].starts_after_copy();
+            }
+            let log = order.clone();
+            lists[1].defer_own(z.as_ptr() as usize, z.len(), move || log.lock().unwrap().push("the second's steps"));
+            lists.iter().for_each(|l| l.close());
+            let parts = copy_order_parts(lists.to_vec());
+            assert_eq!(parts.len(), if split { 2 } else { 1 });
+            let mut back = Vec::new();
+            for part in parts {
+                back.extend(host.execute_title(1, part));
+            }
+            settle(By::Signal);
+            let want = if split {
+                ["the first has landed", "the second's steps"]
+            } else {
+                ["the second's steps", "the first has landed"]
+            };
+            assert_eq!(*order.lock().unwrap(), want, "split: {split}");
+            assert_eq!(waits(Why::Split) > before, split, "the later part waited, counted (split: {split})");
+            drop(back);
+            drop(take_done());
+        }
+    }
+
+    /// mac (`LANDER=verify2`): a submission that writes a page
+    /// outside what the relay planned for it is counted (b); a page it
+    /// wrote back that the title writes before the next hand-over is
+    /// counted (a); one within the plan and not written since is not.
+    #[test]
+    fn relay_verify2_counts_writes_outside_the_plan_and_title_writes_before_the_next_hand_over() {
+        use crate::host::relay::{self, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let Some(copy) = crate::shadow::find(p as u64, (4 * PAGE) as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let mut batch = Batch::default();
+        batch.add(&copy, p, 4 * PAGE);
+        batch.flush();
+        let found = relay::verify_found();
+        // Planned: page 0; written: pages 0 (back to title memory) and 1.
+        relay::verify_give(u64::MAX - 2, &Plan { copies: vec![(copy.clone(), vec![(p, p + PAGE)])], ..Default::default() });
+        let mut set = crate::host::lander::WriteSet::default();
+        set.copy(&copy, p, PAGE, true);
+        set.copy(&copy, p + PAGE, PAGE, false);
+        relay::verify_landed(u64::MAX - 2, set, Duration::ZERO);
+        // The title writes page 0 before the next hand-over.
+        // SAFETY: our pool, guarded since the copy took it.
+        unsafe { ((p + 8) as *mut u8).write_volatile(1) };
+        let after = relay::verify_found();
+        assert_eq!(after.1, found.1 + 1, "the submission that wrote outside its plan, counted");
+        assert_eq!(after.0, found.0 + 1, "the title's write to a page that went back, counted");
+        // Within the plan, nothing written since: nothing counted.
+        let plan = Plan { copies: vec![(copy.clone(), vec![(p + 2 * PAGE, p + 4 * PAGE)])], ..Default::default() };
+        relay::verify_give(u64::MAX - 1, &plan);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.copy(&copy, p + 2 * PAGE, PAGE, true);
+        relay::verify_landed(u64::MAX - 1, set, Duration::ZERO);
+        assert_eq!(relay::verify_found(), after, "nothing outside the plan, nothing written since");
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
     }
 }

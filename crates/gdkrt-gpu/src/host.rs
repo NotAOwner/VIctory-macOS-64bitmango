@@ -69,6 +69,8 @@ pub(crate) fn as_holder<R>(holds: bool, f: impl FnOnce() -> R) -> R {
 pub(crate) mod unwaited;
 /// mac: the copy-back on a thread of its own (`LANDER`).
 pub(crate) mod lander;
+/// mac: several submissions in the air (`LANDER=2`).
+pub(crate) mod relay;
 // mac: `COALESCE_PIECES` (gdkrt-macOS #419).
 pub(crate) mod joined;
 // mac: `WIDENED_IN_PLACE` (gdkrt-macOS #520).
@@ -1960,6 +1962,24 @@ impl Host {
             (self.submissions(by, if title.is_some() { runs } else { &[] }), None)
         };
         let _holding = Holding::enter();
+        // mac (`relay`, `LANDER=2`): flights stay in the air while
+        // this one is prepared. A title list of this one still in the air
+        // lands first (its preludes, scratch and arguments are rewritten);
+        // the flights the GPU has run are looked at.
+        if relay::on() {
+            let lists: Vec<usize> = runs.iter().map(|l| std::ptr::from_ref::<HostList>(l) as usize).collect();
+            relay::before_prepare(&lists);
+            // A later part of a copy-order split starts once the part
+            // before it has run (`crate::alias::title_copy`).
+            if runs.iter().any(|l| l.deferred().after_copy) {
+                relay::settle(lander::Why::Split);
+            }
+            self.relay_looks(0);
+            self.relay_lost(&mut submitted);
+            if !relay::in_air() {
+                release_retired();
+            }
+        }
         let started = std::time::Instant::now();
         // mac: the parts of this preparing (`crate::serial_clocks`), log only.
         use crate::serial_clocks::{Part, lap};
@@ -1976,12 +1996,17 @@ impl Host {
         if beside.is_some() && crate::resource::evict_due() {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Evict);
         }
+        // mac (`relay`): the eviction pass gives up what flights may use.
+        if relay::on() && crate::resource::evict_due() {
+            relay::settle(lander::Why::Evict);
+        }
         crate::resource::evict_unused();
         lap(&mut part, Part::Evict);
         // The first shader writing through a heap may run in this
         // submission: unordered views left null are made again first.
         if crate::bindless::take_remake() {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Remake);
+            relay::settle(lander::Why::Evict);
             crate::descriptor::remake_unordered();
         }
         lap(&mut part, Part::Remake);
@@ -2030,6 +2055,10 @@ impl Host {
         // mac: one upload list and one staging pool, reset per submission.
         if (!heaps.is_empty() || !textures.is_empty()) && self.beside_uploads(&beside) {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Uploads);
+        }
+        // mac (`relay`): the flights that ran the upload list land first.
+        if relay::on() && (!heaps.is_empty() || !textures.is_empty()) {
+            relay::uploads();
         }
         #[cfg(feature = "diagnostics")]
         let uploading = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
@@ -2154,6 +2183,9 @@ impl Host {
         }
         batch.flush();
         lap(&mut part, Part::Flush);
+        // mac (`relay`): what its shaders read through copies (before the
+        // in-place ranges are counted and cleared).
+        let relay_reads = (relay::on() || relay::verifying()).then(|| batch.relay_reads());
         batch.count_zero_copy();
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(*submitted + 1, runs.len());
@@ -2172,8 +2204,11 @@ impl Host {
         holder.set(crate::serial_clocks::Holder::Giving);
         // mac (`lander`, R1): one submission in the air: not to the GPU
         // before the one before has landed.
-        lander::wait(lander::Why::Give);
-        lander::verify_at_give();
+        // mac (`relay`): not with the relay (`relay::before_give` below).
+        if !relay::on() {
+            lander::wait(lander::Why::Give);
+            lander::verify_at_give();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
         // Diagnostics: each list on its own, timed (`GPU_TIMING`).
@@ -2255,11 +2290,24 @@ impl Host {
             && unwaited::may(groups.len(), traced)
         {
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
+            // mac (`relay`): the cap on lists in the air, the shared marks.
+            let plan = relay_reads.and_then(|reads| {
+                let plan = Host::relay_plan(title.1, uploads.is_some(), reads);
+                // (`LANDER=verify2`: left plainly, the plan counted.)
+                if relay::verifying() {
+                    relay::verify_give(*submitted + 1, &plan);
+                    return None;
+                }
+                relay::before_give(&plan);
+                Some(plan)
+            });
             let ran = Ran { gpu: Duration::ZERO, removed_in, batch, heaps, traced };
             crate::serial_clocks::before_giving(prepared);
-            self.leave(&mut submitted, groups[0], mark, title, ran, uploads.is_some());
+            self.leave(&mut submitted, groups[0], mark, title, ran, uploads.is_some(), plan);
             return true;
         }
+        // mac (`relay`): a submission waited for lands after the flights.
+        relay::settle(lander::Why::Sync);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -4443,8 +4491,12 @@ impl HostList {
             let copied = match step {
                 &Step::Copy(dst, src, len) | &Step::Move(dst, src, len) => {
                     // mac (`lander`): not into or out of what the landing writes.
-                    lander::range(lander::Why::Copy, dst, len);
-                    lander::range(lander::Why::Copy, src, len);
+                    if relay::on() {
+                        relay::title_copy(dst, src, len, false);
+                    } else {
+                        lander::range(lander::Why::Copy, dst, len);
+                        lander::range(lander::Why::Copy, src, len);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -4469,8 +4521,12 @@ impl HostList {
                     len
                 }
                 &Step::Fill(dst, src, len) => {
-                    lander::range(lander::Why::Copy, src, len);
-                    lander::range(lander::Why::Copy, dst, len);
+                    if relay::on() {
+                        relay::title_copy(dst, src, len, true);
+                    } else {
+                        lander::range(lander::Why::Copy, src, len);
+                        lander::range(lander::Why::Copy, dst, len);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -4540,6 +4596,8 @@ impl HostList {
                     continue;
                 }
                 &Step::Memory(heap) => {
+                    // mac (`relay`): its tables are rewritten in place.
+                    relay::memory_tables();
                     crate::memory::prepare(heap, |s, a, l| batch.add(s, a, l));
                     continue;
                 }
@@ -4685,9 +4743,6 @@ type AddressMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherD
 struct Batch {
     /// The ranges still to bring up to date, by copy.
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
-    /// mac (`lander`): a refresh asked for waits for the landing before
-    /// the next flush.
-    after_landing: bool,
     /// mac: the refreshes are made while the submission before still runs
     /// (`unwaited::flights`; `Shadow::update_early`).
     early: bool,
@@ -4859,22 +4914,24 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        // mac (`lander`): while the submission before lands, what it wrote
-        // of this copy is left alone, or the refresh waits for the landing
-        // (at the next flush: asked here inside walks that hold locks).
-        if lander::landing() && !shadow.is_aliased() && !shadow.clean() {
-            match lander::refresh(shadow, address, len) {
-                lander::Refresh::All => {}
-                lander::Refresh::Parts(parts) => {
-                    for (at, n) in parts {
-                        self.add_now(shadow, at, n);
-                    }
-                    return;
-                }
-                lander::Refresh::Later => self.after_landing = true,
-            }
-        }
+        // mac (`lander`, `relay`): what a landing or a flight in the air
+        // wrote of this copy is left alone, or the refresh waits for it:
+        // decided at the flush, where the refresh runs (`lander::at_flush`),
+        // not here at the ask.
         self.add_now(shadow, address, len);
+    }
+
+    /// mac (`relay`): the title memory this submission's copies were made
+    /// current at (what its shaders read through them), in place or not.
+    fn relay_reads(&self) -> Vec<(usize, usize)> {
+        let mut reads: Vec<(usize, usize)> = self
+            .current
+            .values()
+            .flat_map(|(_, have)| have.iter())
+            .chain(self.zero_copy.values().flat_map(|r| r.iter()))
+            .collect();
+        lander::join(&mut reads, std::iter::empty());
+        reads
     }
 
     /// [`Batch::add`], as it was before `lander`.
@@ -5045,10 +5102,9 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
-        // mac (`lander`): a refresh of what the landing writes.
-        if std::mem::take(&mut self.after_landing) {
-            lander::wait(lander::Why::Refresh);
-        }
+        // mac (`lander`, `relay`): what a landing or flights in the air may
+        // write, decided here.
+        let work = if lander::on() { lander::at_flush(work) } else { work };
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(started, crate::copystat::C::FlushUs);
