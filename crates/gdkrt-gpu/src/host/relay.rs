@@ -42,6 +42,10 @@ use std::time::Instant;
 use super::lander::{self, Why, join, touches};
 use crate::shadow::Shadow;
 
+mod ahead;
+#[cfg(test)]
+pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
+
 /// Whether the relay is on (`LANDER=2`, [`lander::mode`]).
 pub(crate) fn on() -> bool {
     lander::mode() == lander::Mode::Relay
@@ -259,6 +263,10 @@ const G_COPY: usize = 2;
 static SAMPLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const SAMPLES_MOST: u64 = 8;
 
+/// The names of [`kind_of`]'s answers.
+const KIND_NAMES: [&str; 5] =
+    ["looked (exact)", "title-memory programs", "declared or land", "whole copy (marked)", "heaps' unordered views"];
+
 /// Which part of flight `f`'s plan `[from, to)` meets (a [`HITS`] place).
 fn kind_of(f: &Flight, from: usize, to: usize) -> usize {
     if f.looked {
@@ -298,7 +306,7 @@ fn count_hit(gate: usize, ranges: &[(usize, usize)], hit: impl Fn(&Flight, usize
             gate = ["value wait", "texture", "title copy"][gate],
             from = %format!("{from:#x}"),
             bytes = to - from,
-            kind = ["looked (exact)", "title-memory programs", "declared or land", "whole copy (marked)", "heaps' unordered views"][kind],
+            kind = KIND_NAMES[kind],
             seq,
             looked,
             everywhere,
@@ -597,6 +605,8 @@ fn thread() {
 fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
     let started = Instant::now();
     work();
+    // (A landing that told nothing: read-ahead checked here.)
+    ahead::landed(seq);
     STATS[LANDINGS].fetch_add(1, Relaxed);
     STATS[LANDING_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     let mut l = line();
@@ -618,6 +628,9 @@ fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
 /// read back before and after ([`check_ahead`]).
 pub(crate) fn tell(seq: u64, mut set: impl FnMut(usize, u64, Instant)) {
     check_ahead(seq, false);
+    // mac (`RELAY_READ_AHEAD`): what was read ahead of it, before
+    // The title is told.
+    ahead::landed(seq);
     loop {
         let more = {
             let mut l = line();
@@ -749,14 +762,73 @@ pub(crate) fn title_copy(dst: usize, src: usize, len: usize, fill: bool) {
     if !fill {
         if last(|f| writes(f, d)).is_some() {
             count_hit(G_COPY, &[d], |f, a, b| writes(f, (a, b)));
+            COPIES[INTO].fetch_add(1, Relaxed);
+            COPIES[INTO_ALIASED].fetch_add(u64::from(gpu_copy_candidate(dst, src, len)), Relaxed);
         }
         wait_for(Why::Copy, |f| writes(f, d));
         // Only the GPU run: a look clears the flight's reads.
         wait_ran(Why::CopyRead, |f| touches(&f.plan.reads, d.0, d.1));
     }
-    if last(|f| writes(f, s)).is_some() {
+    if let Some(upto) = last(|f| writes(f, s)) {
         STATS[READ_ONLY].fetch_add(1, Relaxed);
+        // mac (`RELAY_READ_AHEAD`, after notmytempo `fill_ahead`):
+        // read ahead of the flight, checked at its landing.
+        let (kind, n) = {
+            let l = line();
+            let kind = l.flights.iter().find(|f| f.seq == upto).map_or(0, |f| kind_of(f, s.0, s.1));
+            (KIND_NAMES[kind], l.flights.len())
+        };
+        if ahead::take(src, len, upto, fill, kind, n) {
+            return;
+        }
         wait_for(Why::ReadOnly, |f| writes(f, s));
+    }
+}
+
+/// mac (log only): title copies into what a flight may write, and of them
+/// those a GPU copy could make (both sides in aliased memory, apart); the
+/// first copies of a copy-order split's later part, and of them those.
+static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const INTO: usize = 0;
+const INTO_ALIASED: usize = 1;
+const SPLIT: usize = 2;
+const SPLIT_ALIASED: usize = 3;
+static SPLIT_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a title copy could be a GPU copy between aliased buffers
+/// (`notes/overlap-stages-design.md` §2 row 3): its destination and its
+/// source each in aliased memory, and apart.
+fn gpu_copy_candidate(dst: usize, src: usize, len: usize) -> bool {
+    let (d, s) = ((dst, dst.saturating_add(len)), (src, src.saturating_add(len)));
+    let aliased = |(a, b): (usize, usize)| crate::shadow::find_aliased(a as u64, b as u64).is_some();
+    (d.1 <= s.0 || s.1 <= d.0) && aliased(d) && aliased(s)
+}
+
+/// The first title copy of a copy-order split's later part (`crate::alias::
+/// title_copy`'s cut), made after the part before it has run: counted, and
+/// the first few logged (log only).
+pub(crate) fn split_copy(dst: usize, src: usize, len: usize) {
+    let candidate = gpu_copy_candidate(dst, src, len);
+    COPIES[SPLIT].fetch_add(1, Relaxed);
+    COPIES[SPLIT_ALIASED].fetch_add(u64::from(candidate), Relaxed);
+    if SPLIT_SAMPLES.fetch_add(1, Relaxed) < 8 {
+        let (writes, reads, n) = {
+            let l = line();
+            let (a, b) = (dst, dst.saturating_add(len));
+            let writes = l.flights.iter().any(|f| f.everywhere || touches(&f.written, a, b));
+            let reads = l.flights.iter().any(|f| touches(&f.plan.reads, a, b));
+            (writes, reads, l.flights.len())
+        };
+        tracing::info!(
+            dst = %format!("{dst:#x}"),
+            src = %format!("{src:#x}"),
+            bytes = len,
+            gpu_copy_candidate = candidate,
+            into_what_a_flight_writes = writes,
+            into_what_a_flight_reads = reads,
+            in_air = n,
+            "LANDER=2: the first title copy of a copy-order split's later part (sample)"
+        );
     }
 }
 
@@ -1044,7 +1116,14 @@ pub(crate) fn line_part(frames: f64) -> String {
         d[D_WAIT_ARMED] as f64 / f,
         d[D_WAIT_HEAPS] as f64 / f,
         d[D_WAIT_EVERYWHERE] as f64 / f,
-    )
+    ) + &format!(
+        "; title copies into what a flight may write {:.1} ({:.1} with both sides aliased, GPU-copy candidates), first \
+         copies of a split's later part {:.1} ({:.1} candidates)",
+        COPIES[INTO].swap(0, Relaxed) as f64 / f,
+        COPIES[INTO_ALIASED].swap(0, Relaxed) as f64 / f,
+        COPIES[SPLIT].swap(0, Relaxed) as f64 / f,
+        COPIES[SPLIT_ALIASED].swap(0, Relaxed) as f64 / f,
+    ) + &ahead::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".

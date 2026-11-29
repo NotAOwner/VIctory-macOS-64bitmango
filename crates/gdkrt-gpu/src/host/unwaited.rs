@@ -2910,6 +2910,71 @@ mod tests {
         drop(take_done());
     }
 
+    /// mac (`LANDER=2`, `RELAY_READ_AHEAD=1`; after
+    /// notmytempo `fill_ahead`): a fill and a title copy that only read what
+    /// a flight may write do not wait for it. Where its landing leaves those
+    /// bytes as they were, the result is the plain order's and nothing is
+    /// counted; where it changes them (the case forced wrong), the check at
+    /// its landing counts it, and the next such read waits again.
+    #[test]
+    fn relay_read_ahead_does_not_settle_and_counts_bytes_a_landing_changed() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::{AHEAD_FORCED, ahead_counts, ahead_reset};
+        let x = vec![42u8; 4096];
+        let (mut y, mut z) = (vec![0u8; 1024], vec![0u8; 1024]);
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        AHEAD_FORCED.store(1, Relaxed);
+        ahead_reset();
+        let (waited, (changed, _)) = (waits(Why::ReadOnly), ahead_counts());
+        // Right: the landing writes x's bytes again; the fill reads ahead.
+        let first = relay_list(host, x.as_ptr() as usize, vec![42; 4096], None, 150, &order, 1);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = std::sync::Arc::new(host.new_list().unwrap());
+        second.defer_fill(y.as_mut_ptr(), x.as_ptr(), 1024);
+        second.close();
+        let ahead = ahead_counts().1;
+        let back2 = host.execute_title(1, vec![second]);
+        assert!(ahead_counts().1 > ahead, "the fill read ahead");
+        settle(By::Signal);
+        assert!(y.iter().all(|&v| v == 42), "the plain order's bytes");
+        assert_eq!(waits(Why::ReadOnly), waited, "no settle for it");
+        assert_eq!(ahead_counts().0, changed, "nothing counted where the landing left the bytes");
+        // Forced wrong: the landing changes x; the copy read ahead took the
+        // old bytes, and the check counts it.
+        let third = relay_list(host, x.as_ptr() as usize, vec![43; 4096], None, 150, &order, 3);
+        third.close();
+        let back3 = host.execute_title(1, vec![third]);
+        let fourth = std::sync::Arc::new(host.new_list().unwrap());
+        fourth.defer_copy(z.as_mut_ptr(), x.as_ptr(), 1024);
+        fourth.close();
+        let back4 = host.execute_title(1, vec![fourth]);
+        settle(By::Signal);
+        assert!(z.iter().all(|&v| v == 42), "read ahead of the landing");
+        assert_eq!(ahead_counts().0, changed + 1, "the check counted the bytes the landing changed");
+        assert_eq!(waits(Why::ReadOnly), waited, "no settle for it either");
+        // From then on such reads wait (counted) and read the landed bytes.
+        let fifth = relay_list(host, x.as_ptr() as usize, vec![44; 4096], None, 150, &order, 5);
+        fifth.close();
+        let back5 = host.execute_title(1, vec![fifth]);
+        let sixth = std::sync::Arc::new(host.new_list().unwrap());
+        sixth.defer_copy(z.as_mut_ptr(), x.as_ptr(), 1024);
+        sixth.close();
+        let back6 = host.execute_title(1, vec![sixth]);
+        settle(By::Signal);
+        assert!(z.iter().all(|&v| v == 44), "waited for the landing");
+        assert!(waits(Why::ReadOnly) > waited, "the read waited, counted");
+        AHEAD_FORCED.store(0, Relaxed);
+        ahead_reset();
+        drop((back, back2, back3, back4, back5, back6));
+        drop(take_done());
+    }
+
     /// mac (`LANDER`): a sequence of landings and title copies that
     /// read them leaves the same title memory with the lander off, on (one
     /// in the air) and with the relay (several).

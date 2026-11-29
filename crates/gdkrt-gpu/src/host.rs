@@ -4506,6 +4506,10 @@ impl HostList {
                 &Step::Copy(dst, src, len) | &Step::Move(dst, src, len) => {
                     // mac (`lander`): not into or out of what the landing writes.
                     if relay::on() {
+                        // (Log only: the copy a split's later part opens with.)
+                        if batch.cut {
+                            relay::split_copy(dst, src, len);
+                        }
                         relay::title_copy(dst, src, len, false);
                     } else {
                         lander::range(lander::Why::Copy, dst, len);
