@@ -343,12 +343,34 @@ pub(crate) struct WriteSet {
     /// Verify: marked pages by copy, and the submission ([`WriteSet::kind`]).
     marked: HashMap<usize, Vec<usize>>,
     kind: (usize, bool, usize),
+    /// `verify2`: the declared ranges by copy (where a landing has kept
+    /// bytes: a snapshot, or armed pages).
+    declared: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+/// mac (`verify2`, [`WriteSet::into_verify`]): a write set's parts.
+pub(crate) struct ForVerify {
+    /// The copies' ranges (declared, marked pages), and the rest.
+    pub(crate) copies: ByCopy,
+    pub(crate) extra: Vec<(usize, usize)>,
+    /// The ranges whose bytes go back (not aliased).
+    pub(crate) check: ByCopy,
+    /// Marked pages and declared ranges, by copy (`Arc::as_ptr`).
+    pub(crate) marked: HashMap<usize, Vec<usize>>,
+    pub(crate) declared: HashMap<usize, Vec<(usize, usize)>>,
 }
 
 impl WriteSet {
     /// `[at, at + len)` of `copy` (a declared range, or a marked page);
     /// `back`: its bytes go back to title memory (checked by verify).
     pub(crate) fn copy(&mut self, copy: &Arc<Shadow>, at: usize, len: usize, back: bool) {
+        self.push(copy, at, len, back);
+        if mode() == Mode::VerifyRelay {
+            self.declared.entry(Arc::as_ptr(copy) as usize).or_default().push((at, at + len));
+        }
+    }
+
+    fn push(&mut self, copy: &Arc<Shadow>, at: usize, len: usize, back: bool) {
         let list = match self.copies.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
             Some((_, list)) => list,
             None => {
@@ -372,7 +394,7 @@ impl WriteSet {
 
     /// The page at `page` of `copy`, which its shaders marked as written.
     pub(crate) fn marked_page(&mut self, copy: &Arc<Shadow>, page: usize) {
-        self.copy(copy, page, crate::watch::PAGE, true);
+        self.push(copy, page, crate::watch::PAGE, true);
         if !copy.is_aliased() && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
             self.marked.entry(Arc::as_ptr(copy) as usize).or_default().push(page);
         }
@@ -389,12 +411,15 @@ impl WriteSet {
         (self.copies, self.extra)
     }
 
-    /// mac (`verify2`, `super::relay::verify_landed`): the copies' ranges,
-    /// the rest, the ranges whose bytes go back (not aliased), and whether
-    /// marked pages were found.
-    pub(crate) fn into_verify(self) -> (ByCopy, Vec<(usize, usize)>, ByCopy, bool) {
-        let marked = !self.marked.is_empty();
-        (self.copies, self.extra, self.check, marked)
+    /// mac (`verify2`, `super::relay::verify_landed`): its parts.
+    pub(crate) fn into_verify(self) -> ForVerify {
+        ForVerify {
+            copies: self.copies,
+            extra: self.extra,
+            check: self.check,
+            marked: self.marked,
+            declared: self.declared,
+        }
     }
 }
 
@@ -402,7 +427,7 @@ impl WriteSet {
 /// run on the lander's thread. R1: the landing before was waited for when
 /// N was given to the GPU.
 pub(crate) fn hand(set: WriteSet, work: Box<dyn FnOnce() + Send>) {
-    let WriteSet { mut copies, extra, mut check, mut marked, kind } = set;
+    let WriteSet { mut copies, extra, mut check, mut marked, kind, declared: _ } = set;
     let mut written = extra;
     for (_, list) in copies.iter_mut().chain(check.iter_mut()) {
         join(list, std::iter::empty());

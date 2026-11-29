@@ -1312,6 +1312,7 @@ impl Host {
             reads,
             ..Default::default()
         };
+        let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
@@ -1335,6 +1336,11 @@ impl Host {
                         plan.memory = true;
                         plan.marks = true;
                     }
+                    Step::Heap(viewed) => {
+                        if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
+                            heaps.push(viewed.clone());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1347,6 +1353,27 @@ impl Host {
                 };
                 (at, value, n)
             }));
+        }
+        if super::relay::verifying() {
+            super::lander::join(&mut plan.declared, plan.lands.iter().copied());
+            super::lander::join(&mut plan.declared, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
+        }
+        // mac (verify2 runs 29 November): shaders that take views from the
+        // heap itself write through its unordered views with no list
+        // declaring it (`crate::bindless::written`), and marked views mark
+        // wherever they land in their copy: until the look, each such copy
+        // whole, as a marked declaration.
+        for heap in &heaps {
+            crate::bindless::written(heap, |copy| {
+                plan.marks |= copy.marked();
+                let (start, len) = copy.range();
+                let whole = (start as usize, (start + len) as usize);
+                match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                    Some((_, list)) if list.contains(&whole) => {}
+                    Some((_, list)) => list.push(whole),
+                    None => plan.copies.push((copy.clone(), vec![whole])),
+                }
+            });
         }
         plan
     }
@@ -3177,6 +3204,109 @@ mod tests {
         set.copy(&copy, p + 2 * PAGE, PAGE, true);
         relay::verify_landed(u64::MAX - 1, set, Duration::ZERO);
         assert_eq!(relay::verify_found(), after, "nothing outside the plan, nothing written since");
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (verify2 runs 29 November): shaders that take views from the heap
+    /// itself write through its unordered views with no list declaring it;
+    /// the relay's plan has each such copy whole (and its marks), and a
+    /// marked page there is inside the plan, counted as covered only so.
+    #[test]
+    fn relay_plans_the_copies_the_heaps_unordered_views_reach() {
+        use crate::host::relay::{self, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let (start, len) = copy.range();
+        let whole = (start as usize, (start + len) as usize);
+        let viewed = std::sync::Arc::new(crate::bindless::Viewed::new(false));
+        viewed.set_seen(0, Some(crate::bindless::Seen::Buffer(copy.clone(), (p + PAGE) as u64, 0x100, true)));
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        list.defer_heap(&viewed);
+        list.close();
+        let plan = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        assert!(
+            plan.copies.iter().any(|(c, l)| std::sync::Arc::ptr_eq(c, &copy) && l.contains(&whole)),
+            "the copy the heap views for unordered access, whole"
+        );
+        assert_eq!(plan.marks, copy.marked(), "its marks");
+        assert!(plan.declared.is_empty(), "no list declares it");
+        // A marked page of it: inside the plan, through the heap only.
+        let found = relay::verify_found();
+        relay::verify_heaps();
+        relay::verify_give(u64::MAX - 4, &plan);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 4, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1, "nothing outside the plan");
+        assert_eq!(relay::verify_heaps(), 1, "covered through the heap's copies only");
+        // The same page with a plan of the declarations only: outside.
+        relay::verify_give(u64::MAX - 3, &Plan { marks: true, ..Default::default() });
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 3, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1 + 1, "outside a plan without the heap's copies");
+        viewed.set_seen(0, None);
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (verify2, the brief's item 2): the landing merges the GPU's
+    /// changed bytes into title memory as it reads it, so a title write
+    /// before a relay landing matters where it overlaps those bytes, or
+    /// where nothing was kept for the landing (a marked page no list
+    /// declared). verify2 counts both on the pages the title wrote.
+    #[test]
+    fn relay_verify2_counts_title_writes_over_the_bytes_a_landing_took_from_the_gpu() {
+        use crate::host::relay::{self, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let Some(copy) = crate::shadow::find(p as u64, (4 * PAGE) as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let mut batch = Batch::default();
+        batch.add(&copy, p, 4 * PAGE);
+        batch.flush();
+        let found = relay::verify_found();
+        // Pages 0 and 1 declared, page 2 a marked page no list declared; the
+        // landing took word 2 (bytes 8 to 11) of each from the GPU.
+        let plan = Plan { copies: vec![(copy.clone(), vec![(p, p + 3 * PAGE)])], declared: vec![(p, p + 2 * PAGE)], ..Default::default() };
+        relay::verify_give(u64::MAX - 2, &plan);
+        let byte = |at: usize| copy.host_bytes(at, at + 1)[0];
+        for k in 0..3 {
+            let at = p + k * PAGE;
+            let now = copy.host_bytes(at, at + 16).to_vec();
+            let mut old = now.clone();
+            old[9] ^= 0x5a;
+            relay::verify_changed(at, &now, &old);
+        }
+        let mut set = crate::host::lander::WriteSet::default();
+        set.copy(&copy, p, 2 * PAGE, true);
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 2, set, Duration::ZERO);
+        // The title writes over the GPU's word on page 0, beside it on page 1
+        // (byte 100), and page 2 beside it too.
+        for (at, by) in [(p + 8, byte(p + 8)), (p + PAGE + 100, byte(p + PAGE + 100)), (p + 2 * PAGE + 200, byte(p + 2 * PAGE + 200))] {
+            // SAFETY: our pool, guarded since the copy took it.
+            unsafe { (at as *mut u8).write_volatile(!by) };
+        }
+        let after = relay::verify_found();
+        assert_eq!(after.0, found.0 + 3, "three pages the title wrote");
+        assert_eq!(after.2, found.2 + 1, "one where it wrote over the GPU's bytes");
+        assert_eq!(after.3, found.3 + 1, "one with GPU bytes no declared range keeps");
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
