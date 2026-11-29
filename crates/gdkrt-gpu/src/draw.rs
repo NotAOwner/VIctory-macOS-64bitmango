@@ -1417,6 +1417,54 @@ impl State {
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.ambient(list);
+        self.alpha_light(list);
+    }
+
+    /// mac: after a dispatch of the program that writes the ray-traced
+    /// alpha light volume last (`crate::alpha_light`,
+    /// `ALPHA_LIGHT`): that volume cleared or scaled. The volume is
+    /// the texture viewed at the place of the program's table its code
+    /// writes as an image (`crate::alpha_light::VOLUME`). Its pass sets a
+    /// view heap, a compute root signature and a pipeline of its own: the
+    /// title's are set again by the next draw or dispatch.
+    fn alpha_light(&mut self, list: &HostList) {
+        if !crate::pipeline::alpha_light(self.pipeline as This) {
+            return;
+        }
+        let Some(stage) =
+            crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.stages.first())
+        else {
+            return;
+        };
+        let (slot, offset) = crate::alpha_light::VOLUME;
+        let used = stage.translated().used.iter().any(|u| {
+            u.kind == ResourceType::Uav
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        });
+        if !used {
+            once!("ALPHA_LIGHT: CS_SpatialFilterAlpha does not write an image at the volume's place; left alone");
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return;
+        };
+        // The view stays pinned while the pass is recorded.
+        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            return;
+        };
+        // A texture the title placed in memory itself: the resource made
+        // for that memory.
+        let placed = crate::descriptor::host::placed_texture(&pin);
+        let &View::Unordered(volume, ..) = placed.as_ref().unwrap_or(&pin) else {
+            once!("ALPHA_LIGHT: the volume's place holds no unordered view; left alone");
+            return;
+        };
+        if volume != 0 && crate::alpha_light::record(list, volume as This) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "the alpha light volume's pass (ALPHA_LIGHT)".into());
+            self.host_state_lost();
+        }
     }
 
     /// After a dispatch: the stand-in for ray-traced indirect light
@@ -2396,6 +2444,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             self.ambient(list);
+            self.alpha_light(list);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
