@@ -2890,4 +2890,235 @@ mod tests {
         crate::watch::tests::free(p);
     }
 
+    /// mac (`LANDER=2`): the settle points a flight made by hand can
+    /// show (the GPU never reaches its value; a thread lands it by hand
+    /// after 120 ms). Each gate, with only a flight it does not concern in
+    /// the air, does not wait; with one it concerns, it waits for that one
+    /// (counted under its reason) and not for the other, which stays in the
+    /// air. Settles of everything (a synchronous submission, a value wait
+    /// no flight's write meets) wait for all; a value wait a flight's
+    /// bottom-of-pipe write meets does not settle. A title copy into what a
+    /// flight reads waits here for its landing: off the submission lock
+    /// (as here) there is no look to wait for.
+    #[test]
+    fn relay_settle_points_wait_for_the_flight_they_concern() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::{self, Plan};
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let mem = vec![0u8; 3 * 4096];
+        let at = mem.as_ptr() as usize;
+        let word = Box::new(AtomicU64::new(0));
+        let w = word.as_ptr() as usize;
+        let lands = |seq: u64| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                relay::land_by_hand(seq);
+            })
+        };
+        type Gate = Box<dyn Fn()>;
+        let concerned: Vec<(Why, Plan, Gate)> = vec![
+            (
+                Why::CopyRead,
+                Plan { reads: vec![(at, at + 4096)], ..Default::default() },
+                Box::new(move || relay::title_copy(at + 64, at + 8192, 64, false)) as Gate,
+            ),
+            (
+                Why::Texture,
+                Plan { lands: vec![(at, at + 4096)], ..Default::default() },
+                Box::new(move || crate::host::lander::textures([(at + 100, 64)].into_iter())) as Gate,
+            ),
+            (Why::List, Plan { lists: vec![0x5150], ..Default::default() }, Box::new(|| relay::before_prepare(&[0x5150])) as Gate),
+            (Why::Uploads, Plan { uploads: true, ..Default::default() }, Box::new(relay::uploads) as Gate),
+            (Why::Memory, Plan { memory: true, ..Default::default() }, Box::new(relay::memory_tables) as Gate),
+        ];
+        for (why, plan, gate) in concerned {
+            let other = relay::fly(u64::MAX, Plan::default());
+            let before = waits(why);
+            let started = Instant::now();
+            gate();
+            let (quick, unchanged) = (started.elapsed() < Duration::from_millis(60), waits(why) == before);
+            let seq = relay::fly(u64::MAX, plan);
+            let landing = lands(seq);
+            let started = Instant::now();
+            gate();
+            let waited = started.elapsed();
+            landing.join().unwrap();
+            let stays = relay::in_air();
+            relay::land_by_hand(other);
+            assert!(quick && unchanged, "{why:?}: no wait for a flight it does not concern");
+            assert!(waited >= Duration::from_millis(100), "{why:?}: waited for the flight it concerns");
+            assert!(waits(why) > before, "{why:?}: counted");
+            assert!(stays, "{why:?}: not for the later flight it does not concern");
+        }
+        // Settles of everything.
+        let wait = |address: usize| crate::hold::ValueWait {
+            address: address as u64,
+            bytes: 8,
+            comparison: 3,
+            reference: 1,
+            mask: u64::MAX,
+        };
+        let settles: Vec<(Why, Gate)> = vec![
+            (
+                Why::Sync,
+                Box::new(|| {
+                    let _ = settle(By::Ours);
+                }) as Gate,
+            ),
+            (
+                Why::Value,
+                Box::new(move || {
+                    let _ = settle_waits(&[wait(at)], &[], &mut 0);
+                }) as Gate,
+            ),
+        ];
+        for (why, gate) in settles {
+            let before = waits(why);
+            let first = relay::fly(u64::MAX, Plan::default());
+            let seq = relay::fly(u64::MAX, Plan::default());
+            let landing = (lands(first), lands(seq));
+            let started = Instant::now();
+            gate();
+            let waited = started.elapsed();
+            landing.0.join().unwrap();
+            landing.1.join().unwrap();
+            assert!(waited >= Duration::from_millis(100), "{why:?}: waited");
+            assert!(waits(why) > before, "{why:?}: counted");
+            assert!(!relay::in_air(), "{why:?}: everything landed");
+        }
+        // A value wait a flight's bottom-of-pipe write meets: held, no settle.
+        let before = waits(Why::Value);
+        let seq = relay::fly(u64::MAX, Plan { values: vec![(w, Some(1), 8)], ..Default::default() });
+        let started = Instant::now();
+        let _ = settle_waits(&[wait(w)], &[], &mut 0);
+        let (quick, stays) = (started.elapsed() < Duration::from_millis(60), relay::in_air());
+        relay::land_by_hand(seq);
+        assert!(quick && stays && waits(Why::Value) == before, "a wait a flight's write meets does not settle");
+        drop((mem, word));
+    }
+
+    /// mac (`LANDER=2`), with real submissions: a write declared on
+    /// a copy a flight in the air writes waits for that flight's landing
+    /// (counted); a submission that may mark, given while an earlier one
+    /// that may mark has not been looked at (the GPU held), waits for that
+    /// one's GPU run and look (counted), not for its landing.
+    #[test]
+    fn relay_a_declaration_waits_for_the_landing_and_marks_for_the_look() {
+        use crate::host::lander::{Why, waits};
+        use crate::watch::PAGE;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let (p, q) = (crate::watch::tests::pool(2), crate::watch::tests::pool(2));
+        crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
+        crate::shadow::register(q, q as u64, (2 * PAGE) as u64);
+        let copies = (crate::shadow::find(p as u64, (2 * PAGE) as u64), crate::shadow::find(q as u64, (2 * PAGE) as u64));
+        let (Some(cp), Some(cq)) = copies else {
+            crate::shadow::unregister(p, p as u64);
+            crate::shadow::unregister(q, q as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let slow = |list: &HostList, n: u8, ms: u64| {
+            let order = order.clone();
+            list.defer_after(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                order.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+            });
+        };
+        let before = (waits(Why::Declare), waits(Why::Marks));
+        // Declared on the same copy.
+        let first = std::sync::Arc::new(host.new_list().unwrap());
+        first.defer_gpu_write(&cp, p, PAGE, false);
+        slow(&first, 1, 150);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = std::sync::Arc::new(host.new_list().unwrap());
+        second.defer_gpu_write(&cp, p + PAGE, PAGE, false);
+        second.close();
+        let back2 = host.execute_title(1, vec![second]);
+        let landed_first = order.lock().unwrap().contains(&1);
+        settle(By::Signal);
+        assert!(waits(Why::Declare) > before.0, "the declaration waited, counted");
+        assert!(landed_first, "for the first's landing");
+        // Marked writes on two copies, the GPU held 200 ms.
+        let held = hold_queue(host, 200);
+        let third = std::sync::Arc::new(host.new_list().unwrap());
+        third.defer_gpu_write(&cp, p, PAGE, true);
+        slow(&third, 3, 600);
+        third.close();
+        let back3 = host.execute_title(1, vec![third]);
+        let fourth = std::sync::Arc::new(host.new_list().unwrap());
+        fourth.defer_gpu_write(&cq, q, PAGE, true);
+        fourth.close();
+        let back4 = host.execute_title(1, vec![fourth]);
+        let landed_third = order.lock().unwrap().contains(&3);
+        held.join().unwrap();
+        settle(By::Signal);
+        assert!(waits(Why::Marks) > before.1, "the second that may mark waited for the first's look, counted");
+        assert!(!landed_third, "not for its landing");
+        assert_eq!(*order.lock().unwrap(), vec![1, 3]);
+        drop((back, back2, back3, back4));
+        drop(take_done());
+        crate::shadow::unregister(p, p as u64);
+        crate::shadow::unregister(q, q as u64);
+        drop((cp, cq));
+        crate::watch::tests::free(p);
+        crate::watch::tests::free(q);
+    }
+
+    /// mac (`LANDER=2`): a later part of a copy-order split is
+    /// prepared only once the part before it has landed (counted); without
+    /// the split, the second list's step of its own (on memory no flight
+    /// writes: no wait) runs before the first's landing.
+    #[test]
+    fn relay_a_split_piece_waits_for_the_part_before_it() {
+        use crate::host::lander::{Why, waits};
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let z = [0u8; 64];
+        for split in [true, false] {
+            let before = waits(Why::Split);
+            let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
+            let log = order.clone();
+            lists[0].defer_after(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                log.lock().unwrap().push("the first has landed");
+            });
+            if split {
+                lists[1].starts_after_copy();
+            }
+            let log = order.clone();
+            lists[1].defer_own(z.as_ptr() as usize, z.len(), move || log.lock().unwrap().push("the second's steps"));
+            lists.iter().for_each(|l| l.close());
+            let parts = copy_order_parts(lists.to_vec());
+            assert_eq!(parts.len(), if split { 2 } else { 1 });
+            let mut back = Vec::new();
+            for part in parts {
+                back.extend(host.execute_title(1, part));
+            }
+            settle(By::Signal);
+            let want = if split {
+                ["the first has landed", "the second's steps"]
+            } else {
+                ["the second's steps", "the first has landed"]
+            };
+            assert_eq!(*order.lock().unwrap(), want, "split: {split}");
+            assert_eq!(waits(Why::Split) > before, split, "the later part waited, counted (split: {split})");
+            drop(back);
+            drop(take_done());
+        }
+    }
+
 }
