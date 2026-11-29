@@ -766,6 +766,19 @@ impl Shadow {
         self.aliased
     }
 
+    /// mac: its page tracker, if its memory is tracked (`crate::host::lander`).
+    pub(crate) fn tracker(&self) -> Option<&crate::watch::Tracked> {
+        self.tracked.as_ref()
+    }
+
+    /// mac: its bytes at title addresses `[from, to)` (cut to the copy), for
+    /// `LANDER=verify`'s compare with title memory.
+    pub(crate) fn host_bytes(&self, from: usize, to: usize) -> &[u8] {
+        let (a, b) = self.inside(from, to.saturating_sub(from));
+        // SAFETY: inside the mapping, which lives as long as the copy.
+        unsafe { std::slice::from_raw_parts(self.data.add(a), b.saturating_sub(a)) }
+    }
+
     /// Where title address `address` is in the copy's mapping.
     ///
     /// mac: from `data`, which is where the copy starts (a run's start in a
@@ -2181,8 +2194,24 @@ pub(crate) fn marked_back_line(frames: f64) -> String {
     )
 }
 
+/// mac: the whole marked copy-back in one call, for the tests (the finish
+/// calls [`take_marks`] and [`copy_back_taken`] itself, `crate::host`).
+#[cfg(test)]
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
-    let _clocked = MarkedClock(std::time::Instant::now());
+    let started = std::time::Instant::now();
+    copy_back_taken_from(started, take_marks(withheld, memory_withheld));
+}
+
+/// Marked pages taken from the bitmaps, per copy in page order
+/// ([`take_marks`]), to go back with [`copy_back_taken`].
+pub(crate) type Marked = Vec<(Arc<Shadow>, Vec<usize>)>;
+
+/// mac: the half of [`copy_back_marks`] that reads and clears the bitmaps
+/// and finds each marked page's copy (`crate::host::lander`: done before the
+/// next submission is prepared, so the next one's marks and copies cannot
+/// mix with these). Pages of `withheld` ranges are left out; held-back
+/// memory marks are dropped from their copies here, as before.
+pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) -> Marked {
     let (mut marked, mut held) = (Vec::new(), Vec::new());
     for memory in [false, true] {
         let Some(b) = bitmap(memory) else {
@@ -2225,7 +2254,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         }
     }
     if marked.is_empty() {
-        return;
+        return Vec::new();
     }
     let pages: Vec<(Arc<Shadow>, usize)> = {
         let m = marks();
@@ -2248,6 +2277,22 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
     for (_, list) in &mut by_copy {
         list.sort_unstable();
         list.dedup();
+    }
+    by_copy
+}
+
+/// mac: the half of [`copy_back_marks`] that writes the pages
+/// [`take_marks`] took back into title memory (on the lander's thread with
+/// `crate::host::lander`, there clocked as part of the marked copy-back).
+pub(crate) fn copy_back_taken(by_copy: Marked) {
+    copy_back_taken_from(std::time::Instant::now(), by_copy);
+}
+
+/// [`copy_back_taken`], clocked from `started`.
+fn copy_back_taken_from(started: std::time::Instant, by_copy: Marked) {
+    let _clocked = MarkedClock(started);
+    if by_copy.is_empty() {
+        return;
     }
     let total_bytes: usize = by_copy.iter().map(|(_, list)| list.len() * PAGE).sum();
     for (copy, list) in &by_copy {
