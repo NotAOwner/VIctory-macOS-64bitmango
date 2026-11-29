@@ -541,8 +541,8 @@ pub(crate) fn count_cut() {
 }
 
 /// The wait a batch's refresh asked for ([`Refresh::Later`]), at its
-/// flush: the landing (R1), or the flights it concerned (R2).
-pub(crate) fn wait_refresh() {
+/// flush ([`at_flush`]): the landing (R1), or the flights it concerned (R2).
+fn wait_refresh() {
     if mode() == Mode::Relay {
         super::relay::wait_upto(Why::Refresh, super::relay::take_refresh_upto());
         return;
@@ -674,6 +674,52 @@ pub(crate) fn refresh(copy: &Arc<Shadow>, address: usize, len: usize) -> Refresh
     }
     STATS[CUT].fetch_add(1, Relaxed);
     Refresh::Parts(parts)
+}
+
+/// mac: a batch's refreshes as its flush is about to run them (`work`):
+/// what the landing (R1) or a flight in the air (R2) may write is decided
+/// here, where the refresh runs, not when it was asked for (`Batch::add`):
+/// a title write to a page the GPU wrote between the two would else be
+/// missed (`notes/lander.md`, "Verify differences", the risk found). Left
+/// alone: what [`refresh`] leaves alone now; if any of it must wait, the
+/// landing (the flights concerned) ends first and it is decided again.
+/// Aliased copies as asked (shaders write title memory itself). What a
+/// title thread writes after this decision is for the next submission (its
+/// page stays changed), as in the plain finish.
+pub(crate) fn at_flush(work: Vec<(Arc<Shadow>, crate::ranges::Ranges)>) -> Vec<(Arc<Shadow>, crate::ranges::Ranges)> {
+    loop {
+        if !landing() {
+            return work;
+        }
+        let mut cut: Vec<Option<crate::ranges::Ranges>> = Vec::with_capacity(work.len());
+        let mut later = false;
+        for (copy, ranges) in &work {
+            if copy.is_aliased() {
+                cut.push(None);
+                continue;
+            }
+            let mut kept = crate::ranges::Ranges::default();
+            for (a, b) in ranges.iter() {
+                match refresh(copy, a, b - a) {
+                    Refresh::All => kept.insert(a, b, 0),
+                    Refresh::Parts(parts) => {
+                        for (at, n) in parts {
+                            kept.insert(at, at + n, 0);
+                        }
+                    }
+                    Refresh::Later => later = true,
+                }
+            }
+            cut.push(Some(kept));
+        }
+        if !later {
+            if mode() == Mode::Relay {
+                super::relay::take_refresh_upto();
+            }
+            return work.into_iter().zip(cut).map(|((copy, asked), kept)| (copy, kept.unwrap_or(asked))).collect();
+        }
+        wait_refresh();
+    }
 }
 
 /// The copy's bytes of `[at, end)` (title addresses): cut to the copy

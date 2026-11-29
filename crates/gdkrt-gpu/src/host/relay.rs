@@ -584,47 +584,6 @@ pub(crate) fn refresh(copy: &Arc<Shadow>, address: usize, len: usize) -> lander:
     lander::Refresh::Parts(parts)
 }
 
-/// A batch's refreshes as its flush is about to run them (`work`): what
-/// a flight in the air may write is decided here, where the refresh runs,
-/// not when it was asked for (a title write between the two would else be
-/// missed: `notes/lander.md`, "Verify differences", the risk found). Left
-/// alone: what [`refresh`] leaves alone now; if any of it must wait, the
-/// flights concerned land first and it is decided again. Aliased copies
-/// as asked (shaders write title memory itself).
-pub(crate) fn at_flush(work: Vec<(Arc<Shadow>, crate::ranges::Ranges)>) -> Vec<(Arc<Shadow>, crate::ranges::Ranges)> {
-    loop {
-        if !in_air() {
-            return work;
-        }
-        let mut cut: Vec<Option<crate::ranges::Ranges>> = Vec::with_capacity(work.len());
-        let mut later = false;
-        for (copy, ranges) in &work {
-            if copy.is_aliased() {
-                cut.push(None);
-                continue;
-            }
-            let mut kept = crate::ranges::Ranges::default();
-            for (a, b) in ranges.iter() {
-                match refresh(copy, a, b - a) {
-                    lander::Refresh::All => kept.insert(a, b, 0),
-                    lander::Refresh::Parts(parts) => {
-                        for (at, n) in parts {
-                            kept.insert(at, at + n, 0);
-                        }
-                    }
-                    lander::Refresh::Later => later = true,
-                }
-            }
-            cut.push(Some(kept));
-        }
-        let upto = take_refresh_upto();
-        if !later {
-            return work.into_iter().zip(cut).map(|((copy, asked), kept)| (copy, kept.unwrap_or(asked))).collect();
-        }
-        wait_upto(Why::Refresh, upto);
-    }
-}
-
 /// The flight the batch's refreshes wait for, taken (0: none).
 pub(crate) fn take_refresh_upto() -> u64 {
     REFRESH_UPTO.swap(0, Relaxed)

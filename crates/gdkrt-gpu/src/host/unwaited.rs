@@ -2813,13 +2813,22 @@ mod tests {
         assert_eq!(plain, run(4), "with the relay");
     }
 
-    /// mac (`LANDER=2`; `notes/lander.md`, "Verify differences"):
-    /// a refresh asked for while a flight writes the copy, then a title
-    /// write to that page, then the flush: the decision is made at the
-    /// flush, so the refresh waits for the flight (counted) and the copy
-    /// ends with both the title's byte and the one the flight wrote.
+    /// mac (`LANDER=2` and `=1`; `notes/lander.md`, "Verify
+    /// differences"): a refresh asked for while a flight (R2) or a landing
+    /// (R1) writes the copy, then a title write to that page, then the
+    /// flush: the decision is made at the flush, so the refresh waits for
+    /// the flight or landing (counted) and the copy ends with both the
+    /// title's byte and the one the GPU wrote. With the decision at the ask
+    /// the page is left alone and the title's byte is missing.
     #[test]
     fn relay_decides_a_refresh_at_the_flush_after_a_title_write_since_the_ask() {
+        // The relay (4), then the lander (2).
+        for forced in [4, 2] {
+            refresh_decided_at_the_flush(forced);
+        }
+    }
+
+    fn refresh_decided_at_the_flush(forced: u8) {
         use crate::host::lander::{Why, waits};
         use crate::watch::PAGE;
         let _exclusive = Exclusive::enter(true, false, false);
@@ -2830,18 +2839,35 @@ mod tests {
             crate::shadow::unregister(p, p as u64);
             return; // no host GPU here
         };
-        crate::host::lander::FORCED.store(4, Relaxed);
+        crate::host::lander::FORCED.store(forced, Relaxed);
         let mut batch = Batch::default();
         batch.add(&copy, p, len);
         batch.flush();
-        // A flight that writes page 1 of the copy (made by hand: the GPU
-        // never reaches its value), and what its shaders wrote there.
-        let plan = crate::host::relay::Plan {
-            copies: vec![(copy.clone(), vec![(p + PAGE, p + 2 * PAGE)])],
-            ..Default::default()
+        // A flight (R2) or a landing (R1) that writes page 1 of the copy
+        // (made by hand: the GPU never reaches the flight's value), and what
+        // its shaders wrote there; its landing puts that in title memory.
+        let lands_at = move || {
+            std::thread::sleep(Duration::from_millis(150));
+            // SAFETY: our pool, guarded since the copy took it.
+            unsafe { ((p + PAGE + 16) as *mut u8).write_volatile(5) };
         };
-        let seq = crate::host::relay::fly(u64::MAX, plan);
         copy.write_host((p + PAGE + 16) as u64, &[5]);
+        let lands = if forced == 4 {
+            let plan = crate::host::relay::Plan {
+                copies: vec![(copy.clone(), vec![(p + PAGE, p + 2 * PAGE)])],
+                ..Default::default()
+            };
+            let seq = crate::host::relay::fly(u64::MAX, plan);
+            Some(std::thread::spawn(move || {
+                lands_at();
+                crate::host::relay::land_by_hand(seq);
+            }))
+        } else {
+            let mut set = crate::host::lander::WriteSet::default();
+            set.copy(&copy, p + PAGE, PAGE, true);
+            crate::host::lander::hand(set, Box::new(lands_at));
+            None
+        };
         let before = waits(Why::Refresh);
         // Asked for (the copy is not clean: the title wrote page 3), then
         // The title writes page 1, then the flush.
@@ -2851,20 +2877,17 @@ mod tests {
         batch.add(&copy, p, len);
         // SAFETY: our pool, guarded since the copy took it.
         unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(7) };
-        let lands = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            // Its landing: what the shaders wrote goes to title memory.
-            // SAFETY: as above.
-            unsafe { ((p + PAGE + 16) as *mut u8).write_volatile(5) };
-            crate::host::relay::land_by_hand(seq);
-        });
         batch.flush();
-        lands.join().unwrap();
-        assert!(waits(Why::Refresh) > before, "the refresh waited for the flight, counted");
-        assert_eq!(copy.read_host((p + PAGE + 8) as u64, 1)[0], 7, "the title's write is in the copy");
-        assert_eq!(copy.read_host((p + PAGE + 16) as u64, 1)[0], 5, "and what the flight wrote");
+        if let Some(lands) = lands {
+            lands.join().unwrap();
+        }
+        let mode = if forced == 4 { "=2" } else { "=1" };
+        assert!(waits(Why::Refresh) > before, "{mode}: the refresh waited for the flight or landing, counted");
+        assert_eq!(copy.read_host((p + PAGE + 8) as u64, 1)[0], 7, "{mode}: the title's write is in the copy");
+        assert_eq!(copy.read_host((p + PAGE + 16) as u64, 1)[0], 5, "{mode}: and what the GPU wrote");
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
     }
+
 }

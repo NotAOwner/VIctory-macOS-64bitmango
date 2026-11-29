@@ -4738,9 +4738,6 @@ type AddressMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherD
 struct Batch {
     /// The ranges still to bring up to date, by copy.
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
-    /// mac (`lander`): a refresh asked for waits for the landing before
-    /// the next flush.
-    after_landing: bool,
     /// mac: the refreshes are made while the submission before still runs
     /// (`unwaited::flights`; `Shadow::update_early`).
     early: bool,
@@ -4912,22 +4909,10 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        // mac (`lander`): while the submission before lands, what it wrote
-        // of this copy is left alone, or the refresh waits for the landing
-        // (at the next flush: asked here inside walks that hold locks).
-        // (mac, `relay`: decided at the flush instead, `relay::at_flush`.)
-        if !relay::on() && lander::landing() && !shadow.is_aliased() && !shadow.clean() {
-            match lander::refresh(shadow, address, len) {
-                lander::Refresh::All => {}
-                lander::Refresh::Parts(parts) => {
-                    for (at, n) in parts {
-                        self.add_now(shadow, at, n);
-                    }
-                    return;
-                }
-                lander::Refresh::Later => self.after_landing = true,
-            }
-        }
+        // mac (`lander`, `relay`): what a landing or a flight in the air
+        // wrote of this copy is left alone, or the refresh waits for it:
+        // decided at the flush, where the refresh runs (`lander::at_flush`),
+        // not here at the ask.
         self.add_now(shadow, address, len);
     }
 
@@ -5112,12 +5097,9 @@ impl Batch {
         if work.is_empty() {
             return 0;
         }
-        // mac (`relay`): what flights in the air may write, decided here.
-        let work = if relay::on() { relay::at_flush(work) } else { work };
-        // mac (`lander`): a refresh of what the landing writes.
-        if std::mem::take(&mut self.after_landing) {
-            lander::wait_refresh();
-        }
+        // mac (`lander`, `relay`): what a landing or flights in the air may
+        // write, decided here.
+        let work = if lander::on() { lander::at_flush(work) } else { work };
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed(started, crate::copystat::C::FlushUs);
