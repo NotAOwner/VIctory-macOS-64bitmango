@@ -2141,10 +2141,13 @@ impl Host {
         batch.count_zero_copy();
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(*submitted + 1, runs.len());
-        // mac: one submission on the host GPU at a time.
-        self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Give);
+        // mac: one submission on the host GPU at a time. (E5's counter,
+        // log only: what this one had on it, if it still runs.)
+        let two = unwaited::flights::two::before_give(&beside);
+        let waited = self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Give);
         // (E2b: the upload list is closed here at the latest.)
         land(&beside);
+        unwaited::flights::two::after_give(two, waited);
         // Time finishing it is not this one's preparing.
         let aside = beside.as_ref().map_or(Duration::ZERO, |b| b.finishing);
         let prepared = std::time::Instant::now();

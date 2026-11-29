@@ -83,6 +83,11 @@ use super::*;
 /// its parts.
 pub(crate) mod footprint;
 
+/// mac: E5's sizing counter (`notes/two-in-air.md`): at each give that
+/// finishes the submission left while it still runs, what the next one had
+/// on it. Log only.
+pub(crate) mod two;
+
 /// Turns the switch on for the tests, with [`super::tests::FORCED`].
 #[cfg(test)]
 pub(in crate::host) static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -423,6 +428,7 @@ pub(crate) fn landed2(l: &Landed2, took: Duration) {
     U2[U2_KEPT_UPLOADED].fetch_add(l.kept_uploaded as u64, Relaxed);
     U2[U2_LATE_US].fetch_add(took.as_micros() as u64, Relaxed);
     LATE_BY[LAST_WHY.load(Relaxed).min(WHYS - 1)].fetch_add(1, Relaxed);
+    two::brought_up(l.uploaded + l.kept_uploaded);
 }
 
 /// mac (E2c): an ask for a clean copy set aside (`crate::host::Batch`).
@@ -1008,6 +1014,7 @@ pub(crate) fn landed_late(textures: usize, uploaded: usize, took: Duration) {
     LATE[2].fetch_add(uploaded as u64, Relaxed);
     LATE[3].fetch_add(took.as_micros() as u64, Relaxed);
     LATE_BY[LAST_WHY.load(Relaxed).min(WHYS - 1)].fetch_add(1, Relaxed);
+    two::brought_up(uploaded);
 }
 
 /// An early refresh refused (the copy stopped being idle): made the
@@ -1048,6 +1055,7 @@ pub(super) fn log(frames: f64) {
         uploads_line(frames),
         footprints_line(frames)
     );
+    two::log(frames);
 }
 
 /// mac: the footprints' clocks for the arms whose line has no clocks part
