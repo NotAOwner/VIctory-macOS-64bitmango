@@ -769,6 +769,9 @@ pub(crate) fn in_parallel(by: crate::serial_clocks::Parallel, n: usize, f: impl 
 /// changed on several threads at once (reading title memory and detiling
 /// cost ~6 ms of frame a MB on one thread in a new shot, run evict5).
 pub(crate) fn refresh_all(work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)]) -> Vec<Option<Upload>> {
+    // mac (`crate::host::lander`): not from memory a landing still writes
+    // (all of them: one whose memory it writes looks unchanged until then).
+    crate::host::lander::textures(work.iter().map(|(staging, _)| staging.title_range()));
     // mac: its wall time on the thread that prepares (`crate::serial_clocks`).
     let started = (!work.is_empty()).then(crate::serial_clocks::now).flatten();
     // Most find nothing changed (their trackers' clean bits say so): those

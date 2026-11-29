@@ -131,6 +131,11 @@ fn signals() -> bool {
     if flights::FORCED.load(Relaxed) && tests::ours() {
         return on() && idler().is_some();
     }
+    // mac: with the lander a Signal goes behind the submission and its
+    // landing, which tells it (`super::lander::tell`), whatever else is set.
+    if super::lander::on() {
+        return on() && idler().is_some();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     on() && *ON.get_or_init(|| {
         // mac: with flights, also with `ASYNC_SETTLE_ALL=1`.
@@ -270,7 +275,9 @@ pub(crate) fn settle(by: By) -> bool {
 /// [`settle`], when the lists that run next are known (`next`, else none).
 fn settle_before(by: By, next: &[&HostList]) -> bool {
     if VALUE.load(Acquire) == 0 || HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
-        return false;
+        // mac: with the lander, what tells the title or reads what the
+        // submission wrote waits for its landing too.
+        return lander_why(by).is_some_and(super::lander::wait);
     }
     let Some(host) = host() else { return false };
     #[cfg(test)]
@@ -287,7 +294,7 @@ fn settle_before(by: By, next: &[&HostList]) -> bool {
 /// before the Signal has run, and all of it but the submission left has
 /// been finished; another queue's is not what the fence is about.
 pub(crate) fn settle_signal(queue: usize) -> bool {
-    if VALUE.load(Acquire) == 0 {
+    if VALUE.load(Acquire) == 0 && !super::lander::landing() {
         return false;
     }
     // Read after the value: a submission of `queue` cannot be left
@@ -311,7 +318,12 @@ pub(crate) fn settle_signal(queue: usize) -> bool {
 pub(crate) fn signal_behind(queue: usize, fence: usize, value: u64) -> bool {
     // mac: with flights, any queue's (hyphennn 578d459: a fence signalled
     // while flights are in the air is set behind them).
-    if !signals() || VALUE.load(Acquire) == 0 || (!of_queue(queue) && !flights::on()) {
+    // mac: with the lander also while one lands, and any queue's.
+    let lander = super::lander::on();
+    if !signals()
+        || (VALUE.load(Acquire) == 0 && !(lander && super::lander::landing()))
+        || (!of_queue(queue) && !flights::on() && !lander)
+    {
         return false;
     }
     crate::fence::keep(fence as crate::object::This);
@@ -326,12 +338,18 @@ pub(crate) fn signal_behind(queue: usize, fence: usize, value: u64) -> bool {
 /// given to the host GPU by now), its fence held already: put behind the
 /// submission left, whichever queue's, as [`signal_behind`] puts one.
 pub(crate) fn signal_after(fence: usize, value: u64) -> bool {
-    if !signals() || VALUE.load(Acquire) == 0 {
+    if !signals() {
         return false;
+    }
+    // mac: with the lander, behind the landing if one is under way (its
+    // Signals not told yet), else set at once.
+    if VALUE.load(Acquire) == 0 {
+        return super::lander::on() && super::lander::signal_behind(fence, value);
     }
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(left) = left.as_mut() else {
-        // Being finished right now.
+        // Being finished right now (with the lander: its look; its caller
+        // then settles, which waits for the landing).
         return false;
     };
     left.signals.push((fence, value, Instant::now()));
@@ -639,6 +657,13 @@ impl Host {
     pub(super) fn submissions(&self, by: By, next: &[&HostList]) -> std::sync::MutexGuard<'_, u64> {
         let mut submitted = lines::lock_submitted(&self.submitted, matches!(by, By::Next | By::Ours));
         self.settle_held(&mut submitted, by, next);
+        // mac: with the lander, all but the title's next submission (which
+        // waits where it would see what the landing owes, `super::lander`)
+        // and our idle thread wait for the landing. The lander never takes
+        // the submission lock.
+        if let Some(why) = lander_why(by) {
+            super::lander::wait(why);
+        }
         submitted
     }
 
@@ -1104,6 +1129,14 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::resource::life::note(0, crate::resource::life::RAN, value, 0);
+        // mac: the look here, the landing on the lander's thread.
+        if super::lander::on()
+            && let Some(host) = host()
+        {
+            self.hand_landing(host, lists, signals, ran);
+            VALUE.store(0, Release);
+            return waited;
+        }
         {
             let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
             self.finish(None, &runs, ran);
@@ -1123,6 +1156,69 @@ impl Host {
         // Last: until now a thread that asks ([`settle`]) waits for our lock.
         VALUE.store(0, Release);
         waited
+    }
+
+    /// mac (`super::lander`): [`Host::finish_left`]'s finish when the lander
+    /// is on. Here, under the submission lock: the look (and the reads and
+    /// retired objects that came between the copy-backs), N's write set
+    /// published. On the lander's thread: the copy-backs, the work for
+    /// after, the bottom-of-pipe writes, then the Signals behind N, then
+    /// what the plain finish did after them.
+    fn hand_landing(
+        &self,
+        host: &'static Host,
+        lists: Vec<std::sync::Arc<HostList>>,
+        signals: Vec<(usize, u64, Instant)>,
+        ran: Ran,
+    ) {
+        let looking = Instant::now();
+        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
+        let (look, set) = {
+            let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
+            let look = self.finish_look(&runs, ran);
+            self.finish_reads();
+            release_retired();
+            let set = Host::write_set(&runs, &look);
+            (look, set)
+        };
+        drop(holder);
+        // The frame line's copying back: what of it is still on this path.
+        COPY_BACK[0].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
+        super::lander::looked(looking);
+        super::lander::hand(
+            set,
+            Box::new(move || {
+                {
+                    let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
+                    host.finish_land(&runs, look, false);
+                }
+                // Title memory holds what N wrote: now the title is told.
+                super::lander::tell(signals, |fence, value, since| {
+                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::let_go(fence as crate::object::This);
+                    SIGNALS[1].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                });
+                crate::shadow::forget_early();
+                EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(lists);
+                FINISHED.fetch_add(1, AcqRel);
+            }),
+        );
+    }
+}
+
+/// mac: with the lander on, what a settle by `by` waits for the landing as.
+fn lander_why(by: By) -> Option<super::lander::Why> {
+    use super::lander::Why;
+    if !super::lander::on() {
+        return None;
+    }
+    match by {
+        By::Ours => Some(Why::Sync),
+        By::Signal | By::Wait => Some(Why::Signal),
+        By::Present => Some(Why::Present),
+        By::Mapping => Some(Why::Other),
+        By::Next | By::Quiet | By::Idle => None,
     }
 }
 
@@ -1222,6 +1318,8 @@ mod tests {
             flights::FORCED_UPLOADS2.store(false, Relaxed);
             flights::FORCED.store(false, Relaxed);
             FORCED.store(false, Relaxed);
+            // mac: after the settle, which waited for a landing.
+            crate::host::lander::FORCED.store(0, Relaxed);
             OWNS_EXCLUSIVE.with(|f| f.set(false));
             let _ = &self.0;
             if let Err(panic) = settled
@@ -2188,5 +2286,122 @@ mod tests {
             drop(back);
             drop(take_done());
         }
+    }
+
+    /// mac (`LANDER`): a title list whose work for after (a
+    /// stand-in for a copy-back: it runs in the landing, before the
+    /// bottom-of-pipe writes and the Signals) writes `bytes` at `at`, after
+    /// a pause; and, with `word`, a bottom-of-pipe write of 7 there.
+    fn landing_list(host: &Host, at: usize, bytes: Vec<u8>, word: Option<&AtomicU64>, ms: u64) -> std::sync::Arc<HostList> {
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        let n = bytes.len();
+        list.defer_after(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            // SAFETY: the test's own memory, alive until the test settles.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, n) };
+        });
+        list.note_landing(at, n);
+        if let Some(word) = word {
+            list.defer_write(word.as_ptr().cast(), crate::queue::Written::Value(7), 8);
+        }
+        list
+    }
+
+    /// mac (`LANDER=1`): the title learns that a submission ran
+    /// (its bottom-of-pipe word, a Signal's settle) only once what the
+    /// submission owes title memory is there.
+    #[test]
+    fn lander_tells_the_title_after_its_results_are_in_title_memory() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let title = vec![0u8; 8192];
+        let (word, word2) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(2, Relaxed);
+        let at = title.as_ptr() as usize;
+        let list = landing_list(host, at, vec![42; 8192], Some(&word), 60);
+        list.close();
+        let back = host.execute_title(1, vec![list]);
+        // Landed by our threads (idle, then lander) with nothing waiting.
+        let started = Instant::now();
+        while word.load(Acquire) != 7 && started.elapsed() < Duration::from_secs(5) {
+            std::hint::spin_loop();
+        }
+        // SAFETY: plain reads of the test's memory.
+        let landed = (0..title.len()).all(|i| unsafe { std::ptr::read_volatile(title.as_ptr().add(i)) } == 42);
+        assert_eq!(word.load(Acquire), 7, "the bottom-of-pipe write was made");
+        assert!(landed, "what the submission owed was in title memory when its word was");
+        // A Signal's settle returns after the landing.
+        let list = landing_list(host, at, vec![43; 8192], Some(&word2), 60);
+        list.close();
+        let back2 = host.execute_title(1, vec![list]);
+        settle(By::Signal);
+        // SAFETY: as above.
+        let landed = (0..title.len()).all(|i| unsafe { std::ptr::read_volatile(title.as_ptr().add(i)) } == 43);
+        assert!(landed && word2.load(Acquire) == 7, "a Signal's settle came back before the landing");
+        drop((back, back2));
+        drop(take_done());
+    }
+
+    /// mac (`LANDER=1`): the next submission's title copy into
+    /// memory the landing of the one before writes waits for that landing
+    /// (counted), so the copy's bytes are the ones that stay.
+    #[test]
+    fn lander_a_title_copy_into_what_a_landing_writes_waits_for_it() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let mut x = vec![0u8; 4096];
+        let y = vec![9u8; 1024];
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(2, Relaxed);
+        let before = crate::host::lander::waits(crate::host::lander::Why::Copy);
+        let first = landing_list(host, x.as_ptr() as usize, vec![42; 4096], None, 150);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = std::sync::Arc::new(host.new_list().unwrap());
+        second.defer_copy(x.as_mut_ptr(), y.as_ptr(), 1024);
+        second.close();
+        let back2 = host.execute_title(1, vec![second]);
+        settle(By::Signal);
+        assert!(x[..1024].iter().all(|&b| b == 9), "the copy was made after the landing");
+        assert!(x[1024..].iter().all(|&b| b == 42), "the landing was made");
+        assert!(crate::host::lander::waits(crate::host::lander::Why::Copy) > before, "the copy waited, counted");
+        drop((back, back2));
+        drop(take_done());
+    }
+
+    /// mac (`LANDER`): a sequence of submissions whose landings
+    /// write title memory that the next one's title copy reads leaves the
+    /// same bytes with the lander off, on, and on with verify (which finds
+    /// no page differing).
+    #[test]
+    fn lander_leaves_the_same_title_memory_as_the_plain_finish() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let run = |mode: u8| {
+            let a = vec![0u8; 4096];
+            let mut b = vec![0u8; 4096 * 5];
+            let _exclusive = Exclusive::enter(true, false, false);
+            crate::host::lander::FORCED.store(mode, Relaxed);
+            let mut backs = Vec::new();
+            for k in 0..5u8 {
+                let list = landing_list(host, a.as_ptr() as usize, vec![k + 1; 4096], None, 20);
+                list.defer_copy(b[usize::from(k) * 4096..].as_mut_ptr(), a.as_ptr(), 4096);
+                list.close();
+                backs.push(host.execute_title(1, vec![list]));
+            }
+            settle(By::Signal);
+            drop(backs);
+            drop(take_done());
+            (a, b)
+        };
+        let plain = run(1);
+        assert!(plain.1.chunks(4096).enumerate().all(|(k, c)| c.iter().all(|&v| usize::from(v) == k)));
+        assert_eq!(plain, run(2), "with the lander");
+        assert_eq!(plain, run(3), "with the lander and verify");
+        assert_eq!(crate::host::lander::differing(), 0, "verify found no page differing");
     }
 }

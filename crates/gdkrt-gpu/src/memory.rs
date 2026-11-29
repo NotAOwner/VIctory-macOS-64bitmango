@@ -750,6 +750,9 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
             );
             written += 1;
         }
+        // mac (`LANDER`): these pages are not in the landing's write
+        // set (counted on the `lander:` line, must be 0).
+        crate::host::lander::landed_outside(written);
         // The copies come after this list's copy-backs: a page that has one
         // from now on is in the next submission's table.
         if learning {

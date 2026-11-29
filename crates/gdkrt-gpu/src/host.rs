@@ -67,6 +67,8 @@ pub(crate) fn as_holder<R>(holds: bool, f: impl FnOnce() -> R) -> R {
 }
 
 pub(crate) mod unwaited;
+/// mac: the copy-back on a thread of its own (`LANDER`).
+pub(crate) mod lander;
 // mac: `COALESCE_PIECES` (gdkrt-macOS #419).
 pub(crate) mod joined;
 // mac: `WIDENED_IN_PLACE` (gdkrt-macOS #520).
@@ -2168,6 +2170,10 @@ impl Host {
         let prepared = std::time::Instant::now();
         crate::serial_clocks::commit(part, prepared, prepared - started, aside);
         holder.set(crate::serial_clocks::Holder::Giving);
+        // mac (`lander`, R1): one submission in the air: not to the GPU
+        // before the one before has landed.
+        lander::wait(lander::Why::Give);
+        lander::verify_at_give();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
         // Diagnostics: each list on its own, timed (`GPU_TIMING`).
@@ -2407,10 +2413,41 @@ impl Host {
     /// given up before a listed frame's dumps (diagnostics); none for a
     /// submission finished later ([`unwaited`]), whose finisher keeps it.
     fn finish(&self, submitted: Option<std::sync::MutexGuard<'_, u64>>, runs: &[&HostList], ran: Ran) {
+        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
+        let traced = ran.traced;
+        // mac: in two halves, which `lander` (`LANDER`) runs on two
+        // threads; here one after the other, as before.
+        let look = self.finish_look(runs, ran);
+        self.finish_land(runs, look, true);
+        // (The mark back before a listed frame's dumps give the lock up.)
+        drop(holder);
+        // A listed frame: what this submission's lists drew, as it is now
+        // (the dumps submit lists of their own).
+        #[cfg(feature = "diagnostics")]
+        if traced && let Some(submitted) = submitted {
+            let sub = *submitted;
+            drop(submitted);
+            let mut targets: Vec<(usize, String)> = Vec::new();
+            for r in runs {
+                for t in r.targets.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    if !targets.iter().any(|x| x.0 == t.0) {
+                        targets.push(t.clone());
+                    }
+                }
+            }
+            crate::capture::dump_submission(sub, &targets);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (submitted, traced);
+    }
+
+    /// [`Host::finish`]'s first half (mac, split for `lander`): the device
+    /// checked, what goes back and what is withheld found, the marked pages
+    /// taken from the bitmaps. Nothing is written to title memory yet.
+    fn finish_look(&self, runs: &[&HostList], ran: Ran) -> Look {
         // mac: before and after the copying back, timed (`crate::serial_clocks`).
         let entered = crate::serial_clocks::now();
-        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
-        let Ran { gpu, removed_in, batch, heaps, traced } = ran;
+        let Ran { gpu, removed_in, batch, heaps, traced: _ } = ran;
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -2584,7 +2621,23 @@ impl Host {
             .filter(|b| !b.3)
             .map(|(s, a, n, _)| (s.clone(), *a, *n))
             .collect();
-        crate::shadow::copy_back_marks(&withheld, withholding);
+        let marked = crate::shadow::take_marks(&withheld, withholding);
+        Look {
+            back,
+            withheld,
+            marked,
+            batch,
+            heaps,
+            copying,
+            #[cfg(feature = "diagnostics")]
+            faults,
+        }
+    }
+
+    /// [`Host::finish`]'s part between the marked pages' copy-back and the
+    /// declared ranges' (mac, split for `lander`, which does it in the look,
+    /// before the next submission is prepared).
+    pub(super) fn finish_reads(&self) {
         // Texture views left null that shaders read: made for what follows.
         let read = crate::shadow::take_reads();
         if !read.is_empty() {
@@ -2607,6 +2660,29 @@ impl Host {
             }
         }
         free_locks::after_submission(gave_up);
+    }
+
+    /// [`Host::finish`]'s second half (mac, split for `lander`): what
+    /// shaders wrote goes back into title memory (marked pages, then the
+    /// declared ranges), then the lists' work for after, their bottom-of-pipe
+    /// writes. `plain`: as part of [`Host::finish`] (else on the lander's
+    /// thread, which clocks it apart and whose look did the reads and the
+    /// retired objects).
+    pub(super) fn finish_land(&self, runs: &[&HostList], look: Look, plain: bool) {
+        let Look {
+            back,
+            withheld,
+            marked,
+            batch,
+            heaps,
+            copying,
+            #[cfg(feature = "diagnostics")]
+            faults,
+        } = look;
+        crate::shadow::copy_back_taken(marked);
+        if plain {
+            self.finish_reads();
+        }
         let total_back_bytes: usize = back
             .iter()
             .filter(|b| b.3)
@@ -2682,7 +2758,9 @@ impl Host {
             }
         }
         let copied = std::time::Instant::now();
-        COPY_BACK[0].fetch_add((copied - copying).as_micros() as u64, Ordering::Relaxed);
+        if plain {
+            COPY_BACK[0].fetch_add((copied - copying).as_micros() as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsBack, crate::copystat::page_faults().saturating_sub(faults));
         for list in runs {
@@ -2693,31 +2771,56 @@ impl Host {
         }
         // The submission has run and the next waits for our lock. Host
         // copies the title gave up meanwhile may have their last holder here.
-        release_retired();
+        if plain {
+            release_retired();
+        }
         release_later(Box::new((batch, back, withheld, heaps)));
         self.log_messages();
-        crate::serial_clocks::finish_tail(copied);
-        // (The mark back before a listed frame's dumps give the lock up.)
-        drop(holder);
-        // A listed frame: what this submission's lists drew, as it is now
-        // (the dumps submit lists of their own).
-        #[cfg(feature = "diagnostics")]
-        if traced && let Some(submitted) = submitted {
-            let sub = *submitted;
-            drop(submitted);
-            let mut targets: Vec<(usize, String)> = Vec::new();
-            for r in runs {
-                for t in r.targets.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    if !targets.iter().any(|x| x.0 == t.0) {
-                        targets.push(t.clone());
-                    }
-                }
-            }
-            crate::capture::dump_submission(sub, &targets);
+        if plain {
+            crate::serial_clocks::finish_tail(copied);
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (submitted, traced);
     }
+
+    /// mac (`lander`): a submission's write set, from its look: its declared
+    /// ranges, its marked pages, what its work for after and its texture
+    /// copy-backs land in.
+    pub(super) fn write_set(runs: &[&HostList], look: &Look) -> lander::WriteSet {
+        let mut set = lander::WriteSet::default();
+        for (copy, address, len, back) in &look.back {
+            set.copy(copy, *address, *len, *back);
+        }
+        for (copy, pages) in &look.marked {
+            for &page in pages {
+                set.copy(copy, page, crate::watch::PAGE, true);
+            }
+        }
+        for list in runs {
+            let deferred = list.deferred();
+            for &(at, n) in &deferred.lands {
+                set.lands(at, at + n);
+            }
+            for b in &deferred.texture_backs {
+                let (from, to) = b.lands();
+                set.lands(from, to);
+            }
+        }
+        set
+    }
+}
+
+/// mac: [`Host::finish_look`]'s result, for [`Host::finish_land`].
+pub(super) struct Look {
+    back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
+    withheld: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    marked: crate::shadow::Marked,
+    batch: Batch,
+    heaps: Vec<std::sync::Arc<crate::bindless::Viewed>>,
+    copying: std::time::Instant,
+    #[cfg(feature = "diagnostics")]
+    faults: u64,
+}
+
+impl Host {
 
     /// With `D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
@@ -4336,6 +4439,9 @@ impl HostList {
             );
             let copied = match step {
                 &Step::Copy(dst, src, len) | &Step::Move(dst, src, len) => {
+                    // mac (`lander`): not into or out of what the landing writes.
+                    lander::range(lander::Why::Copy, dst, len);
+                    lander::range(lander::Why::Copy, src, len);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -4360,6 +4466,8 @@ impl HostList {
                     len
                 }
                 &Step::Fill(dst, src, len) => {
+                    lander::range(lander::Why::Copy, src, len);
+                    lander::range(lander::Why::Copy, dst, len);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -4388,6 +4496,14 @@ impl HostList {
                     continue;
                 }
                 Step::Host(work) | Step::Own(work, ..) => {
+                    // mac (`lander`): code of ours on title memory (anywhere,
+                    // or the range a step on the list's own memory reads).
+                    match step {
+                        &Step::Own(_, at, n) => lander::range(lander::Why::Other, at, n),
+                        _ => {
+                            lander::wait(lander::Why::Other);
+                        }
+                    }
                     work();
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4408,6 +4524,9 @@ impl HostList {
                     if !marked {
                         batch.flush();
                     }
+                    // mac (`lander`): a copy's snapshot and pending ranges
+                    // are its own, not a submission's.
+                    lander::declare(shadow);
                     shadow.writing(*address, *len, *marked);
                     continue;
                 }
@@ -4563,6 +4682,9 @@ type AddressMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherD
 struct Batch {
     /// The ranges still to bring up to date, by copy.
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
+    /// mac (`lander`): a refresh asked for waits for the landing before
+    /// the next flush.
+    after_landing: bool,
     /// mac: the refreshes are made while the submission before still runs
     /// (`unwaited::flights`; `Shadow::update_early`).
     early: bool,
@@ -4732,6 +4854,26 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        // mac (`lander`): while the submission before lands, what it wrote
+        // of this copy is left alone, or the refresh waits for the landing
+        // (at the next flush: asked here inside walks that hold locks).
+        if lander::landing() && !shadow.is_aliased() && !shadow.clean() {
+            match lander::refresh(shadow, address, len) {
+                lander::Refresh::All => {}
+                lander::Refresh::Parts(parts) => {
+                    for (at, n) in parts {
+                        self.add_now(shadow, at, n);
+                    }
+                    return;
+                }
+                lander::Refresh::Later => self.after_landing = true,
+            }
+        }
+        self.add_now(shadow, address, len);
+    }
+
+    /// [`Batch::add`], as it was before `lander`.
+    fn add_now(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         if !self.stash.0.is_empty() {
             self.replay();
         }
@@ -4897,6 +5039,10 @@ impl Batch {
     ) -> usize {
         if work.is_empty() {
             return 0;
+        }
+        // mac (`lander`): a refresh of what the landing writes.
+        if std::mem::take(&mut self.after_landing) {
+            lander::wait(lander::Why::Refresh);
         }
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -5800,6 +5946,8 @@ impl Meter {
             unwaited::log(report_frames);
             // mac: the serial path's parts and waits, always.
             crate::serial_clocks::log(report_frames);
+            // mac: `LANDER` (nothing without it).
+            lander::log(report_frames);
             // mac: `WAIT_PROBE` and `MEMORY_KINDS` (nothing without them).
             crate::wait_probe::log(report_frames);
             crate::memory_kinds::log(report_frames);
