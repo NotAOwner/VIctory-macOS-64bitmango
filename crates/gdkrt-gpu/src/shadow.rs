@@ -4124,13 +4124,14 @@ pub(crate) mod tests {
         crate::watch::tests::free(p);
     }
 
-    /// A write through a distinct exact shadow patches the touched bytes of
-    /// a widened element even when that shadow does not hold all 12 bytes.
     /// The widened-view tests make shadows of the same title addresses
     /// (from 0x1000), which the crate's widened views find by address: run
-    /// in parallel, one test's shadows were patched into another's.
+    /// in parallel, one test's shadows were patched into another's. Each
+    /// test with a widened view at 0x1000 takes this first.
     static WIDENED_AT_0X1000: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// A write through a distinct exact shadow patches the touched bytes of
+    /// a widened element even when that shadow does not hold all 12 bytes.
     #[test]
     fn widened_views_patch_partial_elements_from_another_shadow() {
         let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
@@ -4247,6 +4248,7 @@ pub(crate) mod tests {
     /// use to the next, so a list used again the same way grows none of them.
     #[test]
     fn widened_writes_in_place_keep_their_buffers_across_barriers_and_uses() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         if host().is_none() {
             return; // no host GPU here
         }
