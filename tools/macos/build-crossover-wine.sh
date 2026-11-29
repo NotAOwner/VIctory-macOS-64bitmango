@@ -3,20 +3,21 @@
 # for x86_64 under Rosetta and installs it into target/wine-cx. D3DMetal is
 # made for this Wine, and its memory APIs are new enough for gdkrt.
 #
-# DEPS names an x86_64 prefix with FreeType and GnuTLS, such as the
-# build/deps folder of the Minecraft Bedrock macOS setup.
+# DEPS names an x86_64 prefix with FreeType, GnuTLS and SDL2, as
+# tools/macos/build-deps.sh builds it.
 #
 # The patches in tools/macos/patches are applied to the source. A Wine that
-# is already installed gets only its server and ntdll rebuilt (see below), and
+# is already installed gets its server, ntdll and HID bus rebuilt, and
 #   tools/macos/build-crossover-wine.sh --stamp
-# prints the stamp of the patches that setup.sh compares with the install's.
+# prints the patch/SDL2 stamp that setup.sh compares with the install's.
 set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
 PATCHES=("${0:A:h}"/patches/*.patch(N))
-stamp() { (( ${#PATCHES} )) && cat "${PATCHES[@]}" | shasum -a 256 | cut -c1-64 || true; }
+# Include SDL2 so setup.sh upgrades Wine installs built without it.
+stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
-DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType and GnuTLS}"
+DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType, GnuTLS and SDL2}"
 # Wine's build splits flags at spaces, and both the project and the deps
 # can live under folders with spaces in their names. Space-free links to
 # them keep every path in the build free of spaces.
@@ -26,7 +27,8 @@ ln -sfn "$ROOT/target" "$ALIAS/target"
 # The deps are copied, and each library's recorded path is pointed at the
 # copy, because a prefix built elsewhere may record a folder that is gone.
 DEPS="$ALIAS/target/deps"
-if [[ ! -f $DEPS/.relinked ]]; then
+# Refresh a dependency copy made before SDL2 was added.
+if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
   rm -rf "$DEPS"
   ditto "$DEPS_REAL" "$DEPS"
   for lib in "$DEPS"/lib/*.dylib(.N); do
@@ -40,6 +42,7 @@ if [[ ! -f $DEPS/.relinked ]]; then
   done
   touch "$DEPS/.relinked"
 fi
+[[ -f $DEPS/lib/libSDL2-2.0.0.dylib ]] || { echo "$DEPS_REAL has no SDL2: build it with tools/macos/build-deps.sh" >&2; exit 1; }
 WORK="$ALIAS/target/crossover"
 OBJ="$WORK/build"
 PREFIX="$ALIAS/target/wine-cx"
@@ -77,9 +80,9 @@ if ! grep -q 'gdkrt-macos fallback' "$VK"; then
 fi
 
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
-# install would put Wine's back. So it gets only its server and ntdll's Unix
-# library rebuilt, which D3DMetal does not replace. That is enough while the
-# patches change nothing but those.
+# install would put Wine's back. Rebuild the server, ntdll and HID bus Unix
+# libraries, which D3DMetal does not replace. Patches must still touch only
+# the server and ntdll; the HID bus rebuild adds SDL2 support.
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
@@ -98,7 +101,8 @@ for p in $PATCHES; do
 done
 
 cd "$OBJ"
-if [[ ! -f Makefile ]]; then
+# Reconfigure a cached build that was made without SDL2.
+if [[ ! -f Makefile ]] || ! grep -q '^#define SONAME_LIBSDL2 ' include/config.h 2> /dev/null; then
   echo "configuring CrossOver Wine"
   # The prefix has spaces in it, so autoconf's default site file path would
   # be split at the first one. No site file is needed.
@@ -113,22 +117,29 @@ if [[ ! -f Makefile ]]; then
     PKG_CONFIG_PATH="$DEPS/lib/pkgconfig" \
     FREETYPE_CFLAGS="-I$DEPS/include/freetype2" FREETYPE_LIBS="-L$DEPS/lib -lfreetype" \
     GNUTLS_CFLAGS="-I$DEPS/include" GNUTLS_LIBS="-L$DEPS/lib -lgnutls" \
-    --without-gstreamer --without-sdl --without-cups --without-sane --without-krb5 \
+    SDL2_CFLAGS="-I$DEPS/include/SDL2 -D_THREAD_SAFE" SDL2_LIBS="-L$DEPS/lib -lSDL2" \
+    --without-gstreamer --without-cups --without-sane --without-krb5 \
     --without-netapi --without-pcap --without-usb --without-v4l2 --without-capi \
     --without-gphoto --without-x --without-wayland --without-pulse --without-alsa \
     --without-oss --without-udev --without-inotify --without-vulkan --without-opencl \
     --without-ffmpeg > configure.log 2>&1 || { tail -20 configure.log; exit 1; }
+  grep -q '^#define SONAME_LIBSDL2 ' include/config.h || { echo "configure did not find SDL2 in $DEPS, see $OBJ/configure.log" >&2; exit 1; }
 fi
 if (( installed )); then
-  echo "rebuilding the server and ntdll of the installed CrossOver Wine"
-  x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
+  echo "rebuilding the server, ntdll and HID bus of the installed CrossOver Wine"
+  x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so dlls/winebus.sys/winebus.so > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
   install -m 755 server/wineserver "$PREFIX/bin/wineserver"
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
+  install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
+  # Replace the inode so Rosetta cannot retain an old cached code signature.
+  install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$PREFIX/lib/"
 else
   echo "building CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
   x86 make install > install.log 2>&1
-  cp -f "$DEPS"/lib/lib{gmp.10,nettle.8,hogweed.6,gnutls.30,freetype.6}.dylib "$PREFIX/lib/"
+  for lib in gmp.10 nettle.8 hogweed.6 gnutls.30 freetype.6 SDL2-2.0.0; do
+    install -m 755 "$DEPS/lib/lib$lib.dylib" "$PREFIX/lib/"
+  done
 fi
 stamp > "$PREFIX/.gdkrt-patches"
 echo "installed in $PREFIX"

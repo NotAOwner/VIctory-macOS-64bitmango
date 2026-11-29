@@ -35,7 +35,7 @@ WINE="/Applications/Game Porting Toolkit.app/Contents/Resources/wine/bin/wine64"
 
 ## CrossOver Wine with D3DMetal, 24 November 2026
 
-`tools/macos/build-crossover-wine.sh` builds CodeWeavers' CrossOver 26.3 Wine (Wine 11.0) from its published source into `target/wine-cx`, using x86_64 FreeType and GnuTLS from `DEPS`. Copy the `redist/lib` folder of Apple's "Evaluation environment for Windows games" over `target/wine-cx/lib`, and run the tests with this command.
+`tools/macos/build-crossover-wine.sh` builds CodeWeavers' CrossOver 26.3 Wine (Wine 11.0) from its published source into `target/wine-cx`, using x86_64 FreeType, GnuTLS and SDL2 from `DEPS`. Copy the `redist/lib` folder of Apple's "Evaluation environment for Windows games" over `target/wine-cx/lib`, and run the tests with this command.
 
 ```sh
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast
@@ -116,7 +116,7 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 ## Running gdkrt on a Mac
 
-Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS and FreeType, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds gdkrt. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
+Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds gdkrt. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
 ## Controls
 
@@ -142,7 +142,26 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 | Esc | Menu |
 | Tab | View |
 
-In the public build only Xbox pads reach XInput, because Wine is built `--without-sdl` (`tools/macos/build-crossover-wine.sh`).
+### Game controllers
+
+Run `./setup.sh` again to add controller support to an older install, then reconnect the controller and restart the game. Setup builds checksum-verified x86_64 SDL2 2.32.10 (controller, joystick and haptic support, without audio, video or rendering) and rebuilds Wine's HID bus. No game files or saves need to change.
+
+Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
+
+This ports [gdkrt-macOS #466](https://github.com/pragyaangaur/gdkrt-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. PlayStation pads need one more step, below. The launcher's existing `PAD_RUMBLE=0` setting still disables rumble in play.
+
+PlayStation pads (Sony, vendor 054C) need one registry value in the game's Wine prefix as well. For a DualShock 4 or DualSense, Wine's HID bus prefers the raw HID device over SDL's (`is_dualshock4_gamepad` and `is_dualsense_gamepad` in `dlls/winebus.sys`), and the raw device is not a gamepad to XInput, so the pad stays invisible even with SDL. Tell the bus to leave the pad to SDL, with no game running:
+
+```sh
+WINEPREFIX=<the game's prefix> target/wine-cx/bin/wine reg add \
+  "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /t REG_DWORD /d 1 /f
+```
+
+`tools/macos/gdkrt.sh` uses `target/wineprefix-play` unless `WINEPREFIX` is set. `DisableHidraw` turns the raw HID bus off for every device. The narrower choice, not tested here, is the DWORD value `Hidraw` = 0 in the key `HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/09CC` (one pad model; `Devices\054C` covers every Sony device). Undo with `wine reg delete "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /f`. With `DisableHidraw` = 1 and SDL2 2.32.10 in Wine's HID bus, a DualShock 4 (054C:09CC) on an M4 Pro on 26 November 2026 showed `creating non-hidraw device 054c:09cc` in a `WINEDEBUG=+hid` trace and was connected in XInput slot 0, on the USB cable; in the game it moved the character and the camera, over Bluetooth. Rumble and the DualSense were not tested.
+
+The build stamp includes SDL2 so setup upgrades existing installs once. Wine configure must find SDL2 or the build stops. The shared library is installed with `install` rather than overwritten in place, so Rosetta does not retain an old cached code signature.
+
+Build-script regression checks (no controller or Wine compilation needed): `zsh tools/macos/tests/controller-build.sh`.
 
 ## CrossOver's Wine is patched
 
@@ -152,7 +171,7 @@ On an M5 Pro with 20,000 live views, the `wine_views` benchmark from #159 took 1
 
 The other, `ntdll-skip-host-mappings.patch`, is for thread creation. To find room for a new thread's stack, Wine's `try_map_free_area` tries an address and, if something is mapped there already, moves on by one 64 KiB granule. Memory that the host maps outside Wine, such as Metal's, looks free to Wine, so the search stepped through gigabytes of it one granule at a time, with `virtual_mutex` held. Every page fault, `VirtualQuery`, `VirtualProtect` and `GetWriteWatch` of the other threads waits for that lock. On an M3 Max with the Series S profile (`--console series-s`), each thread the title made took about 2.5 s, and the intro ran at 0.1 fps with frames of 7.6 s (#50, runs 65 to 68). Stack dumps showed one thread in `NtCreateThreadEx` → `virtual_alloc_thread_stack` → `map_view` → `try_map_free_area` → `mach_vm_map` in all twelve dumps, and the others waiting for `virtual_mutex`. With the patch, a failed address asks `mach_vm_region` for the mapping in the way and moves past it. Every address it skips overlaps that mapping, so no free area is missed. The same intro then ran at 20 to 30 fps, and the longest wait for the lock fell from 2.5 to 7 s to 27 ms (run 69). World frames with the Series X profile were unchanged (run 70): the title does not make threads there at that rate.
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.gdkrt-patches`. A Wine built before a patch was added or changed gets only its server and `ntdll.so` (ntdll's Unix library) rebuilt and installed, which takes a few minutes. That is because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces neither of those two. A patch that changes anything outside `server/` and `dlls/ntdll/unix/` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.gdkrt-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library) and `winebus.so` (the HID bus) rebuilt and installed, which takes a few minutes. That is because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those three. A patch that changes anything outside `server/` and `dlls/ntdll/unix/` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 ## Use D3DMetal 4.0 beta 3
 
