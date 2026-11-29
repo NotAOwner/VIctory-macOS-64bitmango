@@ -763,6 +763,8 @@ extern "system" fn present(
     // mac: the frame's draws, for `KEYS=menu:` (`last_presented`).
     #[cfg(windows)]
     note_last_frame(frame, crate::draw::drawn());
+    // mac: the auto-exposure's step (`EXPOSURE_REALTIME`).
+    crate::exposure_rate::presented();
     // mac: `AB` (`crate::ab`): the frame's lines name the side its
     // work ran on, and the side may flip here for the frames after.
     #[cfg(windows)]

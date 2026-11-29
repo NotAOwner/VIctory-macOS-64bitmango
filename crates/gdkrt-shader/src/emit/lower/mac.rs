@@ -211,6 +211,10 @@ pub(crate) struct Mac {
     /// through that page's copy (`lower::pages`,
     /// `emit::Options::cross_page_reads`; gdkrt-macOS #595).
     pub cross_page_reads: bool,
+    /// The dword at this byte of a table's constant buffer, loaded at a
+    /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
+    /// `emit::Options::frame_seconds_at`).
+    pub frame_seconds_at: Option<u32>,
 }
 
 thread_local! {
@@ -410,5 +414,79 @@ impl Lower<'_> {
         let (lo, hi) = self.locked_atomic64(h, cs, coords, op, value, compare, not_rep);
         let r = self.end_guarded(at, &[(lo, seen.0), (hi, seen.1)]);
         (r[0], r[1])
+    }
+}
+
+impl Lower<'_> {
+    /// Mac (`emit::Options::frame_seconds_at`, `EXPOSURE_REALTIME`):
+    /// after a scalar buffer load from a constant buffer in a descriptor
+    /// table at a constant offset, the dword it read at that byte is the
+    /// host's frame time instead (user data `USER_FRAME_SECONDS`, past
+    /// every dword the console's program has and the dispatch's thread
+    /// counts). Other loads, and every load without the setting, are as
+    /// they were. The title's auto-exposure blends by
+    /// `min(dt * speed, 1)` with `dt` its timer step clamped to 1/15 s; with
+    /// our frame time there it adapts at the console's rate in real time.
+    pub(super) fn frame_seconds(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        let Some(byte) = self.x.mac.frame_seconds_at else {
+            return Ok(());
+        };
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code, .. }),
+            offset,
+            soffset,
+            ..
+        } = inst.fields
+        else {
+            return Ok(());
+        };
+        let count = match inst.name().strip_prefix("s_buffer_load_dword") {
+            Some("") => 1,
+            Some("x2") => 2,
+            Some("x4") => 4,
+            Some("x8") => 8,
+            Some("x16") => 16,
+            _ => return Ok(()),
+        };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return Ok(());
+        }
+        let Some(src) = self.descriptors.get(&(site, false)).copied() else {
+            return Ok(());
+        };
+        let constants = matches!(self.used_kind(src),
+            Some(u) if u.kind == ResourceType::Cbv && u.root == RootType::Table);
+        let base = match src {
+            Source::Built { address, .. } if address.dynamic.is_none() => address.offset,
+            Source::Built { .. } => return Ok(()),
+            _ => 0,
+        };
+        if !constants {
+            return Ok(());
+        }
+        let start = (offset as u32).wrapping_add(base);
+        let Some(k) = byte
+            .checked_sub(start)
+            .filter(|d| d % 4 == 0 && d / 4 < count)
+            .map(|d| d / 4)
+        else {
+            return Ok(());
+        };
+        let free = self
+            .x
+            .native
+            .layout
+            .iter()
+            .map(|rp| u32::from(rp.user_data) + rp.sgprs)
+            .max()
+            .unwrap_or(0);
+        let seconds = self.user_at(UserData {
+            index: free + 3,
+            slot: 0,
+            root: RootType::Other(super::super::USER_FRAME_SECONDS),
+            dword: 0,
+        });
+        self.write(inst, Reg::S(code + k as u8), seconds, None);
+        Ok(())
     }
 }

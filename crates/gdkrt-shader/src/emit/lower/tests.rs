@@ -2117,3 +2117,78 @@ fn a_title_memory_read_looks_up_the_next_page_only_with_the_setting() {
     assert_eq!(entries(&on), entries(&off) + 1, "the next page's entry: {:?}", on.raw_load_args);
     assert_eq!(on.raw_load_args.len(), off.raw_load_args.len() + 2 + 4, "{:?}", on.raw_load_args);
 }
+
+/// Mac (`Mac::frame_seconds_at`, `EXPOSURE_REALTIME`): an
+/// `s_buffer_load_dwordx4` at byte `offset` of the view at table dword 0
+/// (of kind `kind`), each dword stored so all are read, lowered with
+/// `frame_seconds_at` = `at`: the user-data dwords the program reads that
+/// the host fills with its frame time, and the raw loads made.
+fn frame_seconds_reads(
+    kind: ResourceType,
+    offset: u32,
+    at: Option<u32>,
+) -> (Vec<super::UserData>, usize) {
+    let mut words = vec![
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF408_0302,
+        0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF400_0404 | (10 << 18),
+        0xFA00_0000 | offset, // s_buffer_load_dwordx4 s[16:19], s[8:11], <offset>
+        0xBF8C_C07F,          // s_waitcnt lgkmcnt(0)
+    ];
+    for k in 0..4 {
+        words.extend([
+            0x7E02_0210 + k,       // v_mov_b32 v1, s<16 + k>
+            0xE070_0000 | (4 * k), // buffer_store_dword v1, off, s[12:15], 0 offset:<4k>
+            0x8003_0100,
+        ]);
+    }
+    words.push(S_ENDPGM);
+    let view = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    };
+    let mac = super::Mac {
+        frame_seconds_at: at,
+        ..Default::default()
+    };
+    let l = lower_mac(
+        &words,
+        vec![root(RootType::Table, 0, 0)],
+        vec![view(kind, 0), view(ResourceType::Uav, 4)],
+        false,
+        mac,
+    )
+    .expect("lower");
+    let code = RootType::Other(crate::emit::USER_FRAME_SECONDS);
+    let reads = l.user_data.into_iter().filter(|u| u.root == code).collect();
+    (reads, l.raw_load_args.len())
+}
+
+/// The exposure's step (byte 0x3a4, dword 233 of the title's b6) read by a
+/// four-dword load at 0x3a0: its second dword comes from the host, past the
+/// table's user-data dword and the three thread counts; the other three
+/// dwords and every other load stay the title's.
+#[test]
+fn only_the_named_constant_dword_is_the_host_frame_time() {
+    let (reads, _) = frame_seconds_reads(ResourceType::Cbv, 0x3a0, Some(0x3a4));
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert_eq!((reads[0].index, reads[0].slot, reads[0].dword), (1 + 3, 0, 0));
+    // Off, another offset, a load not covering the byte, an SRV: nothing.
+    assert!(frame_seconds_reads(ResourceType::Cbv, 0x3a0, None).0.is_empty());
+    assert!(frame_seconds_reads(ResourceType::Cbv, 0x3b0, Some(0x3a4)).0.is_empty());
+    assert!(frame_seconds_reads(ResourceType::Cbv, 0x3a0, Some(0x3a2)).0.is_empty());
+    assert!(frame_seconds_reads(ResourceType::Srv, 0x3a0, Some(0x3a4)).0.is_empty());
+    // At the load's first dword too.
+    assert_eq!(frame_seconds_reads(ResourceType::Cbv, 0x3a4, Some(0x3a4)).0.len(), 1);
+}
