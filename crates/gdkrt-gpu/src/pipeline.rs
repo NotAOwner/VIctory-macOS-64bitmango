@@ -722,7 +722,8 @@ pub(crate) fn held_back(this: This) -> bool {
 
 /// Whether a dispatch with the title pipeline is left out: it is one of
 /// the ray passes `RAY_SKIP` leaves out (`crate::ray_skip`: by
-/// default the activation and the shadow rays), and the
+/// default the activation and the shadow rays upstream, none here unless
+/// set), and the
 /// acceleration-structure builder does not run this frame
 /// ([`builder::runs`]), so there is nothing to trace against. Counted
 /// there when it is.

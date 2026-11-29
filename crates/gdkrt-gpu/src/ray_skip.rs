@@ -1,6 +1,6 @@
 //! Ray passes left out while nothing builds the ray-tracing structures
-//! (`RAY_SKIP`, by default the activation and the shadow rays). The
-//! idea is cool_fox's
+//! (`RAY_SKIP`, by default the activation and the shadow rays
+//! upstream; mac: off by default here, see below). The idea is cool_fox's
 //! (codec-d/cool_fox 8cc31ab3, `pipeline/make.rs` `left_out`); the code is
 //! this line's own. Plain std, so its tests run everywhere.
 //!
@@ -86,6 +86,12 @@
 //! alone leaves the activation in. Nothing here runs but one check of a
 //! stored value per container, per pipeline and per report while the
 //! switch is off.
+//!
+//! mac: on this line unset or empty leaves nothing out, as before upstream
+//! #763 ([`on_here`]; Developer_1, 29 November: off until a game run across
+//! a cut shows it). `RAY_SKIP=activate,shadow` is upstream's default
+//! ([`DEFAULT`]); `0`, `off` and every named value mean what they mean
+//! upstream.
 
 // Used by `crate::pipeline` and `crate::draw`, which are only built for
 // Windows.
@@ -150,7 +156,7 @@ pub(crate) fn on() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         let value = std::env::var("RAY_SKIP").ok();
-        let (on, understood) = effective(value.as_deref());
+        let (on, understood) = on_here(value.as_deref());
         if !understood {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
@@ -188,6 +194,16 @@ fn effective(value: Option<&str>) -> (u8, bool) {
         return (DEFAULT, true);
     }
     parts(value)
+}
+
+/// mac: [`effective`] on this line: unset or empty leaves nothing out (the
+/// behaviour before upstream #763), any other value is upstream's rule, so
+/// `activate,shadow` is upstream's [`DEFAULT`].
+fn on_here(value: Option<&str>) -> (u8, bool) {
+    if value.map(str::trim).unwrap_or_default().is_empty() {
+        return (0, true);
+    }
+    effective(value)
 }
 
 /// The programs the parts leave out, named, joined; `None` for none.
@@ -407,6 +423,24 @@ mod tests {
         assert_eq!(effective(Some("activate,shadow")), (DEFAULT, true));
         assert_eq!(effective(Some("resolve")), (RESOLVE, true));
         assert_eq!(effective(Some("yes")), (0, false));
+    }
+
+    /// mac: unset or empty leaves nothing out here; the named values are
+    /// upstream's, and `activate,shadow` turns its default on.
+    #[test]
+    fn unset_leaves_nothing_out_on_this_line() {
+        assert_eq!(on_here(None), (0, true));
+        assert_eq!(on_here(Some("")), (0, true));
+        assert_eq!(on_here(Some("  ")), (0, true));
+        assert_eq!(on_here(Some("0")), (0, true));
+        assert_eq!(on_here(Some("off")), (0, true));
+        assert_eq!(on_here(Some("activate,shadow")), (DEFAULT, true));
+        assert_eq!(on_here(Some(" shadow , activate ")), (DEFAULT, true));
+        assert_eq!(on_here(Some("1")), (RESOLVE | ACTIVATE, true));
+        assert_eq!(on_here(Some("shadow")), (SHADOW, true));
+        assert_eq!(on_here(Some("yes")), (0, false));
+        // Unset: no start line (`announce` says nothing, as before).
+        assert_eq!(default_line(on_here(None).0), None);
     }
 
     /// The default line names its parts and the value that runs them.
