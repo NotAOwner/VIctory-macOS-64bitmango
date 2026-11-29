@@ -706,6 +706,12 @@ pub(crate) type Upload = (ID3D12Resource, u64, Vec<Sub>);
 /// slice) if only those were.
 pub(crate) type Sub = (u32, Option<std::ops::Range<u32>>);
 
+/// From notmytempo (`NMT_COPIES=wide`, `crate::nmt_copies::cut`):
+/// the texture workers, for the pieces of a big copy.
+pub(crate) fn worker_pool() -> Option<&'static rayon::ThreadPool> {
+    workers()
+}
+
 /// The texture workers: a quarter of the CPUs, four at most, unless
 /// `TEXTURE_WORKERS` asks for another count (from ScarlettMac
 /// 4921b7e6, `crate::mac_switches::texture_workers`); none where that is

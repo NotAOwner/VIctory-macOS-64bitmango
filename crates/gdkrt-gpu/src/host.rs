@@ -4662,6 +4662,8 @@ static REFRESH_CLOCK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::at
 fn refresh_clock_line(frames: f64, copies_ms: f64) -> String {
     let [outside, inside, thread] =
         REFRESH_CLOCK.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames.max(1.0));
+    // mac: for the `NMT_COPIES` line (`crate::nmt_copies`).
+    crate::nmt_copies::clocked((copies_ms - thread + outside).max(0.0), thread);
     format!(
         "; copies by the clock: {:.1} ms on the submitting thread, {:.1} ms of it in refresh batches ({inside:.1} ms \
          of those inside title copies), whose refreshes took {thread:.1} ms of thread time",
@@ -5182,6 +5184,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         _ => {}
     }
     if len == 0 {
+        return;
+    }
+    // From notmytempo gdkrt-wide-copy.patch (`NMT_COPIES=wide`):
+    // a big copy into a host copy in pieces, on several threads; each piece
+    // is copied (and its unmapped pages found) as the whole would be. Big
+    // copies counted either way.
+    if !title_dst && crate::nmt_copies::wide(len) {
+        let (to, from) = (dst as usize, src as usize);
+        crate::nmt_copies::cut(len, move |at, n| copy_mapped((to + at) as *mut u8, (from + at) as *const u8, n, false));
         return;
     }
     // The kernel writes the destination: it must not be guarded meanwhile.
@@ -5808,6 +5819,8 @@ impl Meter {
             crate::hot_pages::log(report_frames);
             // mac: the slot steps, counted (`SLOT_STEPS`), always.
             crate::slot_steps::log(report_frames);
+            // mac: the copies, thread and wall time (`NMT_COPIES`), always.
+            crate::nmt_copies::log(report_frames, copy_ms, copy_mb);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);
