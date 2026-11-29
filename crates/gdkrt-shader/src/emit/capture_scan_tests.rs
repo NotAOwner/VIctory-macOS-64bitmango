@@ -573,3 +573,64 @@ fn fast_scan() {
         }
     }
 }
+
+/// mac #805 (GDemay): a lane mask in the high word of a scalar pair read as a
+/// number. One line per recorded wave64 compute program to
+/// `CAPTURE_SCAN_OUT`: its hash, group size, and a hash of its translation
+/// under [`run_options`] (or the refusal), so that two builds' outputs diff
+/// into the programs a translator change touches. Usage as [`capture_scan`],
+/// with `capture_scan::translation_hashes`.
+#[test]
+#[ignore]
+fn translation_hashes() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::env::var("CAPTURE_SCAN_OUT").unwrap();
+    let mut per = std::fs::File::create(&out).unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    files.sort();
+    let (mut programs, mut refused) = (0usize, 0usize);
+    for path in &files {
+        let hash = path.file_stem().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(path).unwrap();
+        let wave64_cs = || {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let native = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| {
+                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+            })?;
+            match native.io {
+                crate::native::StageIo::Cs(cs) if native.wave64 => {
+                    Some(cs.threads.iter().product::<u32>())
+                }
+                _ => None,
+            }
+        };
+        let Some(threads) = wave64_cs() else {
+            continue;
+        };
+        programs += 1;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            match crate::emit::translate_with(&bytes, run_options(&hash)) {
+                Ok(s) => {
+                    let mut h = DefaultHasher::new();
+                    s.dxil.hash(&mut h);
+                    format!("{:016x}", h.finish())
+                }
+                Err(e) => format!("refused: {e}"),
+            }
+        }));
+        let what = r.unwrap_or_else(|_| "panicked".into());
+        if what.starts_with("refused") {
+            refused += 1;
+        }
+        writeln!(per, "{hash} threads={threads} {what}").unwrap();
+    }
+    println!("containers {} wave64 compute {programs} refused {refused}", files.len());
+}
