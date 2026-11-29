@@ -2488,6 +2488,17 @@ pub(crate) fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
         .map(|(_, s)| s.clone())
 }
 
+/// mac: whether an aliased region holds any of `[address, end)` (E5's
+/// counter, `crate::host::unwaited::flights::two`).
+pub(crate) fn touches_aliased(address: u64, end: u64) -> bool {
+    if ALIASED_COUNT.load(Ordering::Acquire) == 0 || end <= address {
+        return false;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    let span = ALIASED_SPAN.load(Ordering::Relaxed);
+    map.range(address.saturating_sub(span)..end).any(|(_, s)| s.start + s.len > address)
+}
+
 /// Number of sets in the per-thread 2-way lookup cache (power of two).
 const LOOKUP_SETS: usize = 2048;
 

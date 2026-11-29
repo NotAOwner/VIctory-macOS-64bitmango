@@ -1359,6 +1359,62 @@ mod tests {
         drop(take_done());
     }
 
+    /// mac: E5's counter (`flights::two`, `notes/two-in-air.md`): a give
+    /// that finishes the one left while it still runs (held on the GPU) is
+    /// counted once, by what the next had on it: nothing, when its
+    /// bottom-of-pipe word goes to memory of ours; with `alias`, its landing
+    /// writing aliased memory, when the word goes to an aliased page. Needs
+    /// Rosetta (the aliasing) and the heap sync ahead
+    /// (`ASYNC_HEAP_SYNC=1`, else every flight is finished at the
+    /// heap sync, before the give).
+    #[test]
+    fn with_flights_a_give_beside_a_running_one_is_counted_by_its_class() {
+        use super::flights::two::{Class, total};
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        // (Before the guard: written by what the guard's drop finishes.)
+        let word = Box::new(AtomicU64::new(0));
+        let flights = Flights::on();
+        flights::FORCED_ALIAS.store(true, Relaxed);
+        if !crate::watch::rosetta() || !crate::descriptor::ahead::on() {
+            flights::FORCED_ALIAS.store(false, Relaxed);
+            eprintln!("skipped: needs Rosetta and ASYNC_HEAP_SYNC=1");
+            return;
+        }
+        settle(By::Signal);
+        let page = crate::watch::PAGE;
+        let aliased = crate::watch::tests::pool(1);
+        assert!(crate::alias::alias_region(aliased, page, false));
+        for (at, class) in [(word.as_ptr() as usize, Class::Free), (aliased, Class::InPlace)] {
+            let lists = [0, 1].map(|_| std::sync::Arc::new(host.new_list().unwrap()));
+            lists[0].defer_write((at as *mut u64).cast(), crate::queue::Written::Value(7), 8);
+            lists.iter().for_each(|l| l.close());
+            let counted: Vec<u64> =
+                [Class::Every, Class::Uploads, Class::TwoAddress, Class::InPlace, Class::Free].map(total).to_vec();
+            let gate = hold_queue(host, 300);
+            let mut back = host.execute_title(1, vec![lists[0].clone()]);
+            let left = VALUE.load(Acquire) != 0;
+            back.extend(host.execute_title(1, vec![lists[1].clone()]));
+            gate.join().unwrap();
+            settle(By::Signal);
+            let now: Vec<u64> =
+                [Class::Every, Class::Uploads, Class::TwoAddress, Class::InPlace, Class::Free].map(total).to_vec();
+            // (A diagnostics build that captures waits for every submission.)
+            if cfg!(not(feature = "diagnostics")) && left {
+                let added: Vec<u64> = now.iter().zip(&counted).map(|(n, c)| n - c).collect();
+                let mut wanted = vec![0; 5];
+                wanted[class as usize] = 1;
+                assert_eq!(added, wanted, "{class:?}: the give counted once, there");
+            }
+            // SAFETY: the word written, as the test's memory.
+            assert_eq!(unsafe { (at as *const u64).read_volatile() }, 7, "{class:?}: the word landed");
+            drop(back);
+            drop(take_done());
+        }
+        drop(flights);
+    }
+
     /// mac: with flights and `FLIGHTS_WITH=alias` (E2 of
     /// `notes/overlap-stages-design.md`): the next submission's texture
     /// upload from memory the one left writes (here on the GPU, through an
