@@ -1,5 +1,6 @@
 //! Ray passes left out while nothing builds the ray-tracing structures
-//! (`RAY_SKIP`, off by default). The idea is cool_fox's
+//! (`RAY_SKIP`, by default the activation and the shadow rays
+//! upstream; mac: off by default here, see below). The idea is cool_fox's
 //! (codec-d/cool_fox 8cc31ab3, `pipeline/make.rs` `left_out`); the code is
 //! this line's own. Plain std, so its tests run everywhere.
 //!
@@ -21,12 +22,16 @@
 //!   dispatch and its barriers.
 //! - `CS_ScreenProbes_ActivateRays_*` (one program, `39f0e9aeb156a61c`,
 //!   a 71,816-byte container): it chooses the rays the screen probes trace.
+//!   On a host without hardware ray tracing (M1 Max, upstream #756) what it
+//!   chooses from a structure that was never built is uninitialized voxel
+//!   memory: pink and orange noise over the indoor screen probes (the
+//!   prison's cell block) and glowing hair in tile-shaped blocks.
 //!
-//! With the switch on, in a frame where the builder is held back, their
-//! dispatches are left out: not bound, not clamped, not run, and not
-//! counted as dropped; [`log`] counts them with the frame line. In a frame
-//! where the builder runs they run as before. Their pipelines are made as
-//! before (the early list starts them at creation), so that the A/B runs
+//! With a part on (unset is the two above), in a frame where the builder is
+//! held back, its dispatches are left out: not bound, not clamped, not run,
+//! and not counted as dropped; [`log`] counts them with the frame line. In a
+//! frame where the builder runs they run as before. Their pipelines are made
+//! as before (the early list starts them at creation), so that the A/B runs
 //! make the same pipelines and a frame the builder runs in has them.
 //!
 //! Programs are known by name: the bytes of the name in the shader
@@ -55,10 +60,38 @@
 //!   reflections when it ran. So `activate` and `resolve` can be left out
 //!   on their own.
 //!
-//! `RAY_SKIP=1` (or `on`, `all`): both; `resolve`: the resolves
-//! only; `activate`: the activation only (`resolve,activate` is both).
-//! Unset, empty, `0` or `off`: nothing is left out and nothing here runs
-//! but one check of a stored value per container and per pipeline.
+//! - The local lights' shadow rays (`CS_RaytraceShadows_Mixed`,
+//!   `CS_TraceShadowRays_*`): traced against what the structures held,
+//!   they mark whole light tiles lit for a frame now and then. In the
+//!   cell, on an M1 Max, the picture flashed white in radial rays and
+//!   tiles 6.5 to 9.7 times per 100 frames with them, 1.6 without (all
+//!   left in the opening cutscene); the ceiling lights stay.
+//!
+//! Unset or empty: `activate` and `shadow`, the two whose reads of a
+//! structure that was never built the picture cannot keep. Every frame is
+//! one where the builder is held back by default (`BVH_BUILDER=1`
+//! is what lets it run, upstream #2118), so this is the default that needs
+//! no workaround; in a frame where the builder runs nothing is left out,
+//! whichever way the switch is set.
+//!
+//! `RAY_SKIP=0` or `off`: nothing is left out, the behaviour before
+//! this default (the passes run against unbuilt structures, so the noise
+//! above comes back).
+//!
+//! `RAY_SKIP=1` (or `on`, `all`): the resolves and the activation
+//! (the shadow rays stay on unless they are named);
+//! `resolve`, `activate` or `shadow`: exactly those parts, in place of the
+//! default, and parts combine with commas (`resolve,activate,shadow` is all
+//! three). So `activate,shadow` is the default written out, and `shadow`
+//! alone leaves the activation in. Nothing here runs but one check of a
+//! stored value per container, per pipeline and per report while the
+//! switch is off.
+//!
+//! mac: on this line unset or empty leaves nothing out, as before upstream
+//! #763 ([`on_here`]; Developer_1, 29 November: off until a game run across
+//! a cut shows it). `RAY_SKIP=activate,shadow` is upstream's default
+//! ([`DEFAULT`]); `0`, `off` and every named value mean what they mean
+//! upstream.
 
 // Used by `crate::pipeline` and `crate::draw`, which are only built for
 // Windows.
@@ -73,12 +106,24 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) const RESOLVE: u8 = 1;
 /// The screen probes' ray activation.
 pub(crate) const ACTIVATE: u8 = 2;
+/// The local lights' shadow rays.
+pub(crate) const SHADOW: u8 = 4;
+/// The parts, in the order the counts below keep them.
+const PARTS: [u8; 3] = [RESOLVE, ACTIVATE, SHADOW];
+
+/// The parts left out when `RAY_SKIP` is unset or empty: the screen
+/// probes' activation and the shadow rays, the two whose work on a
+/// structure that was never built the picture cannot keep (upstream #756).
+/// Nothing is left out in a frame where the builder runs, whatever this is.
+pub(crate) const DEFAULT: u8 = ACTIVATE | SHADOW;
 
 /// The programs' names, as their shader containers hold them (followed by
 /// a part of their own and `_Wrapped`).
-const NAMES: [(u8, &[u8]); 2] = [
+const NAMES: [(u8, &[u8]); 4] = [
     (RESOLVE, b"CS_RaytracingResolve"),
     (ACTIVATE, b"CS_ScreenProbes_ActivateRays"),
+    (SHADOW, b"CS_RaytraceShadows_Mixed"),
+    (SHADOW, b"CS_TraceShadowRays"),
 ];
 
 /// The parts `value` of `RAY_SKIP` turns on, and whether it was
@@ -94,6 +139,7 @@ fn parts(value: Option<&str>) -> (u8, bool) {
             "1" | "on" | "all" => RESOLVE | ACTIVATE,
             "resolve" => RESOLVE,
             "activate" => ACTIVATE,
+            "shadow" => SHADOW,
             _ => return (0, false),
         };
     }
@@ -101,15 +147,20 @@ fn parts(value: Option<&str>) -> (u8, bool) {
 }
 
 /// The parts that are on, read once (side A of `AB`, `crate::ab`).
+///
+/// Unset or empty is [`DEFAULT`] (`activate` and `shadow`), so that a run
+/// on a host without hardware ray tracing needs no workaround; `0` or `off`
+/// is nothing, the behaviour before that default. Any other value names its
+/// parts ([`parts`]).
 pub(crate) fn on() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         let value = std::env::var("RAY_SKIP").ok();
-        let (on, understood) = parts(value.as_deref());
+        let (on, understood) = on_here(value.as_deref());
         if !understood {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
-                "RAY_SKIP takes 1, resolve or activate: nothing is left out"
+                "RAY_SKIP takes 0, 1, resolve, activate or shadow: nothing is left out"
             );
         }
         on
@@ -135,28 +186,79 @@ fn learnt() -> u8 {
     on() | if crate::ab::names("RAY_SKIP") { parts_at(true) } else { 0 }
 }
 
+/// What `value` of `RAY_SKIP` leaves out, and whether it was
+/// understood: unset or empty is [`DEFAULT`], any other value is its own
+/// ([`parts`]).
+fn effective(value: Option<&str>) -> (u8, bool) {
+    if value.map(str::trim).unwrap_or_default().is_empty() {
+        return (DEFAULT, true);
+    }
+    parts(value)
+}
+
+/// mac: [`effective`] on this line: unset or empty leaves nothing out (the
+/// behaviour before upstream #763), any other value is upstream's rule, so
+/// `activate,shadow` is upstream's [`DEFAULT`].
+fn on_here(value: Option<&str>) -> (u8, bool) {
+    if value.map(str::trim).unwrap_or_default().is_empty() {
+        return (0, true);
+    }
+    effective(value)
+}
+
+/// The programs the parts leave out, named, joined; `None` for none.
+fn what(parts: u8) -> Option<String> {
+    let what: Vec<&str> = PARTS
+        .into_iter()
+        .filter(|p| parts & p != 0)
+        .map(|p| match p {
+            RESOLVE => "CS_RaytracingResolve (the shading of reflection hits, one program per material)",
+            ACTIVATE => "CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)",
+            _ => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
+        })
+        .collect();
+    if what.is_empty() {
+        return None;
+    }
+    Some(what.join(" and "))
+}
+
 /// The line said at start when something is left out.
 fn start_line(parts: u8) -> Option<String> {
-    let what = match parts & (RESOLVE | ACTIVATE) {
-        0 => return None,
-        RESOLVE => {
-            "CS_RaytracingResolve (the shading of reflection hits, one program per material)"
-        }
-        ACTIVATE => "CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)",
-        _ => {
-            "CS_RaytracingResolve (the shading of reflection hits, one program per material) \
-             and CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)"
-        }
-    };
-    Some(format!(
-        "RAY_SKIP: in frames where the BVH builder is held back, dispatches of {what} \
-         are left out (their pipelines are still made)"
-    ))
+    what(parts).map(|what| {
+        format!(
+            "RAY_SKIP: in frames where the BVH builder is held back, dispatches of {what} \
+             are left out (their pipelines are still made)"
+        )
+    })
+}
+
+/// The line said at start when nothing was set: the default, and the value
+/// that turns it off.
+fn default_line(parts: u8) -> Option<String> {
+    what(parts).map(|what| {
+        format!(
+            "RAY_SKIP: by default, in frames where the BVH builder is held back, \
+             dispatches of {what} are left out (their pipelines are still made); \
+             RAY_SKIP=0 runs them"
+        )
+    })
 }
 
 /// Says what is left out, once, when the host device is ready.
 pub(crate) fn announce() {
-    if let Some(line) = start_line(on()) {
+    let value = std::env::var("RAY_SKIP").ok();
+    let named = !value
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty();
+    let line = if named {
+        start_line(on())
+    } else {
+        default_line(on())
+    };
+    if let Some(line) = line {
         tracing::info!("{line}");
     }
 }
@@ -174,8 +276,8 @@ fn kind_of(container: &[u8]) -> u8 {
 /// hash as logged.
 static PROGRAMS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
 
-/// Programs known so far, by part (resolves, activation).
-static KNOWN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Programs known so far, by part ([`PARTS`]).
+static KNOWN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The title passed the shader container `container` of `stage` for the
 /// first time, `hash` as logged: remembered if a part that is on leaves
@@ -189,7 +291,7 @@ pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
     if kind == 0 {
         return;
     }
-    for (i, part) in [RESOLVE, ACTIVATE].into_iter().enumerate() {
+    for (i, part) in PARTS.into_iter().enumerate() {
         if kind & part != 0 && KNOWN[i].fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(
                 hash,
@@ -206,10 +308,10 @@ pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
 }
 
 fn name(part: u8) -> &'static str {
-    if part == ACTIVATE {
-        "CS_ScreenProbes_ActivateRays"
-    } else {
-        "CS_RaytracingResolve"
+    match part {
+        ACTIVATE => "CS_ScreenProbes_ActivateRays",
+        SHADOW => "CS_RaytraceShadows_Mixed or CS_TraceShadowRays",
+        _ => "CS_RaytracingResolve",
     }
 }
 
@@ -229,23 +331,25 @@ pub(crate) fn kind<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
 }
 
 /// Dispatches left out since the last [`log`], by part.
-static LEFT_OUT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static LEFT_OUT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-/// A dispatch of a pipeline of `kind` was left out.
+/// A dispatch of a pipeline of `kind` was left out: counted with its
+/// first part.
 pub(crate) fn left_out(kind: u8) {
-    let i = usize::from(kind & RESOLVE == 0);
-    LEFT_OUT[i].fetch_add(1, Ordering::Relaxed);
+    if let Some(i) = PARTS.iter().position(|p| kind & p != 0) {
+        LEFT_OUT[i].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The line logged with the frame line, `left` dispatches left out over
 /// `frames` frames and `known` programs seen, by part.
-fn frame_line(left: [u64; 2], frames: f64, known: [u64; 2]) -> String {
-    let [resolve, activate] = left.map(|n| n as f64 / frames.max(1.0));
+fn frame_line(left: [u64; 3], frames: f64, known: [u64; 3]) -> String {
+    let [resolve, activate, shadow] = left.map(|n| n as f64 / frames.max(1.0));
     format!(
         "ray passes left out while the BVH builder is held back (RAY_SKIP): \
-         {resolve:.1} CS_RaytracingResolve and {activate:.1} CS_ScreenProbes_ActivateRays \
-         dispatches/frame; programs known {} and {}",
-        known[0], known[1]
+         {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays and \
+         {shadow:.1} shadow-ray dispatches/frame; programs known {}, {} and {}",
+        known[0], known[1], known[2]
     )
 }
 
@@ -269,7 +373,8 @@ mod tests {
     /// either side leaves out are learnt.
     #[test]
     fn side_b_leaves_out_the_other_parts_and_both_sides_are_learnt() {
-        if std::env::var_os("RAY_SKIP").is_some() {
+        // Only where side A leaves nothing out.
+        if on() != 0 {
             return;
         }
         assert_eq!((parts_at(false), parts_at(true), learnt()), (0, 0, 0), "no toggle: nothing, as before");
@@ -297,8 +402,61 @@ mod tests {
         assert_eq!(parts(Some("resolve")), (RESOLVE, true));
         assert_eq!(parts(Some(" Activate ")), (ACTIVATE, true));
         assert_eq!(parts(Some("resolve, activate")), (RESOLVE | ACTIVATE, true));
+        assert_eq!(parts(Some("shadow")), (SHADOW, true));
+        assert_eq!(parts(Some("1,shadow")), (RESOLVE | ACTIVATE | SHADOW, true));
         assert_eq!(parts(Some("yes")), (0, false));
         assert_eq!(parts(Some("resolve,x")), (0, false));
+    }
+
+    /// Unset or empty is the default: the activation and the shadow rays,
+    /// so that a host without hardware ray tracing needs no workaround.
+    /// `0` and `off` name nothing, so the passes run as they did before.
+    #[test]
+    fn unset_is_the_activation_and_the_shadow_rays() {
+        assert_eq!(effective(None), (ACTIVATE | SHADOW, true));
+        assert_eq!(effective(Some("")), (ACTIVATE | SHADOW, true));
+        assert_eq!(effective(Some("   ")), (ACTIVATE | SHADOW, true));
+        assert_eq!(effective(Some("0")), (0, true));
+        assert_eq!(effective(Some(" off ")), (0, true));
+        // A named value is exactly its parts, in place of the default.
+        assert_eq!(effective(Some("activate")), (ACTIVATE, true));
+        assert_eq!(effective(Some("activate,shadow")), (DEFAULT, true));
+        assert_eq!(effective(Some("resolve")), (RESOLVE, true));
+        assert_eq!(effective(Some("yes")), (0, false));
+    }
+
+    /// mac: unset or empty leaves nothing out here; the named values are
+    /// upstream's, and `activate,shadow` turns its default on.
+    #[test]
+    fn unset_leaves_nothing_out_on_this_line() {
+        assert_eq!(on_here(None), (0, true));
+        assert_eq!(on_here(Some("")), (0, true));
+        assert_eq!(on_here(Some("  ")), (0, true));
+        assert_eq!(on_here(Some("0")), (0, true));
+        assert_eq!(on_here(Some("off")), (0, true));
+        assert_eq!(on_here(Some("activate,shadow")), (DEFAULT, true));
+        assert_eq!(on_here(Some(" shadow , activate ")), (DEFAULT, true));
+        assert_eq!(on_here(Some("1")), (RESOLVE | ACTIVATE, true));
+        assert_eq!(on_here(Some("shadow")), (SHADOW, true));
+        assert_eq!(on_here(Some("yes")), (0, false));
+        // Unset: no start line (`announce` says nothing, as before).
+        assert_eq!(default_line(on_here(None).0), None);
+    }
+
+    /// The default line names its parts and the value that runs them.
+    #[test]
+    fn the_default_line_says_how_to_turn_it_off() {
+        let line = default_line(DEFAULT).unwrap();
+        assert!(line.starts_with("RAY_SKIP: "), "{line}");
+        assert!(
+            line.contains("by default") && line.contains("ActivateRays"),
+            "{line}"
+        );
+        assert!(
+            line.contains("shadow rays") && line.contains("RAY_SKIP=0"),
+            "{line}"
+        );
+        assert_eq!(default_line(0), None);
     }
 
     /// Programs are known by their name anywhere in the container, as the
@@ -328,6 +486,9 @@ mod tests {
             0
         );
         assert_eq!(kind_of(&container("CS_RaytraceVBuffer")), 0);
+        assert_eq!(kind_of(&container("CS_RaytraceShadows_Mixed_22f3acbc")), SHADOW);
+        assert_eq!(kind_of(&container("CS_TraceShadowRays_Checkerboard_c568be8a")), SHADOW);
+        assert_eq!(kind_of(&container("CS_RTDistantShadowTrace32_Tiled")), 0);
         assert_eq!(kind_of(&container("CS_RaytracingResolv")), 0);
         assert_eq!(kind_of(b""), 0);
     }
@@ -365,7 +526,9 @@ mod tests {
         );
         assert!(!start_line(RESOLVE).unwrap().contains("ActivateRays"));
         assert!(!start_line(ACTIVATE).unwrap().contains("RaytracingResolve"));
-        let line = frame_line([3_160, 10], 10.0, [278, 1]);
-        assert!(line.contains(" 316.0 CS_RaytracingResolve and 1.0 CS_ScreenProbes_ActivateRays dispatches/frame; programs known 278 and 1"), "{line}");
+        let shadow = start_line(SHADOW).unwrap();
+        assert!(shadow.contains("shadow rays") && !shadow.contains("Resolve"), "{shadow}");
+        let line = frame_line([3_160, 10, 25], 10.0, [278, 1, 2]);
+        assert!(line.contains(" 316.0 CS_RaytracingResolve, 1.0 CS_ScreenProbes_ActivateRays and 2.5 shadow-ray dispatches/frame; programs known 278, 1 and 2"), "{line}");
     }
 }
