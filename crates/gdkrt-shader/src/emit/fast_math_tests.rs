@@ -363,3 +363,78 @@ fn unknown_operands_translate_as_without_the_switch() {
         assert!(!differs && off == on, "{what}: {off} -> {on}");
     }
 }
+
+// ---- values known flushed (`Mac::fast_flush`) ----
+
+fn denormal(x: u32) -> bool {
+    x & EXP == 0 && x & MAGNITUDE != 0
+}
+
+/// What the module notes take as no denormal is none: the flush's result
+/// (and the flush of it is itself), a minimum or maximum with or without the
+/// shortcuts, a converted integer.
+#[test]
+fn values_taken_as_flushed_are_no_denormals() {
+    for &x in &edges() {
+        assert!(!denormal(ftz(x)) && ftz(ftz(x)) == ftz(x), "{x:#x}");
+    }
+    for &x in &from_ints() {
+        assert!(!denormal(x), "{x:#x}");
+    }
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    let r = max_min(h, max, a, b);
+                    assert!(!denormal(r), "{h:?} max={max} {a:#x} {b:#x}: {r:#x}");
+                    for constant in [None, Some(0), Some(1)] {
+                        if let Some(r) = max_min_known(h, max, a, b, constant) {
+                            assert!(!denormal(r), "{h:?} max={max} {a:#x} {b:#x} {constant:?}: {r:#x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const V_MAX3_V1_V2_V3: [u32; 2] = [0xD554_0000, 0x101 | 0x102 << 9 | 0x103 << 18];
+
+fn flush() -> Mac {
+    Mac { fast_flush: true, ..Mac::default() }
+}
+
+#[test]
+fn the_flush_test_programs_are_what_their_comments_say() {
+    let text = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = gfx10::decode(&code).expect("decodes");
+        let n = insts.len() - 1;
+        insts[..n].iter().map(|i| i.text(true)).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(text(&V_MAX3_V1_V2_V3), "v_max3_f32 v0, v1, v2, v3");
+    assert_eq!(
+        text(&[vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
+        "v_max_f32 v0, 0, v1\nv_min_f32 v0, 1.0, v0"
+    );
+}
+
+#[test]
+fn values_known_flushed_are_not_flushed_again() {
+    let both = Mac { fast_math: true, ..flush() };
+    for (what, body) in [
+        ("max3", V_MAX3_V1_V2_V3.to_vec()),
+        ("min of a max", vec![vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
+        ("max of a converted u32", vec![CVT_V2_V1, vop2(V_MAX_F32, 0, vg(1), 2)]),
+    ] {
+        let off = lowered(&body, Mac::default());
+        let on = lowered(&body, flush());
+        assert!(on.shape.instructions < off.shape.instructions, "{what}: {} -> {}", off.shape.instructions, on.shape.instructions);
+        let fast = lowered(&body, fast());
+        let all = lowered(&body, both);
+        assert!(all.shape.instructions <= fast.shape.instructions.min(on.shape.instructions), "{what}");
+    }
+    // Nothing known: the translation without the switch.
+    let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
+    assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
+}

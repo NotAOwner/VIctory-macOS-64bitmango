@@ -236,6 +236,11 @@ pub(crate) struct Mac {
     /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`;
     /// after notmytempo's `FAST_EXCHANGE`).
     pub fast_first: bool,
+    /// The flush of a value that is no denormal is left out: a minimum,
+    /// maximum or median, a value after the output modifier, a flushed
+    /// value clamped, a converted integer, a constant ([`super::fast_math`],
+    /// "Values known flushed"; `emit::Options::fast_flush`).
+    pub fast_flush: bool,
 }
 
 thread_local! {

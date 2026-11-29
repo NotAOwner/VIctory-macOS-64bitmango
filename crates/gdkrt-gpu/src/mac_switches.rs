@@ -229,6 +229,24 @@ pub(crate) fn fast_first() -> bool {
     })
 }
 
+/// Whether the console's flush of 32-bit denormals is left out where the
+/// value cannot be one (`gdkrt_shader::emit::Options::fast_flush`): the
+/// result of a minimum, maximum or median, after an output modifier, a
+/// flushed value clamped, a converted integer, a constant. Only with
+/// `FAST_FLUSH=1`. The same results, bit for bit.
+pub(crate) fn fast_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("FAST_FLUSH").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "FAST_FLUSH=1: values that cannot be denormals are not flushed again"
+            );
+        }
+        on
+    })
+}
+
 /// From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254

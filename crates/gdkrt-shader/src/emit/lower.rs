@@ -2809,6 +2809,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(r) = self.ftz_known(f) {
+            return r;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -2820,7 +2823,9 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.note_flushed(r);
+        r
     }
 
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
@@ -2828,11 +2833,15 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        if let Some(r) = self.max_min_known(max, a, b) {
-            return r;
-        }
-        let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let r = match self.max_min_known(max, a, b) {
+            Some(r) => r,
+            None => {
+                let (a, b) = (self.ftz(a), self.ftz(b));
+                self.max_min_flushed(max, a, b)
+            }
+        };
+        self.note_flushed(r);
+        r
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -3088,7 +3097,9 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let r = self.s.m.select(c, nan, least, median);
+        self.note_flushed(r);
+        r
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -3500,10 +3511,11 @@ impl<'a> Lower<'a> {
                 let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
                 let x = self.s.m.select(c, tiny, zero, x);
                 f = self.as_float(x);
+                self.note_flushed(f);
             }
         }
         if v.clamp {
-            f = self.unary(7, f);
+            f = self.saturate_known(f);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");

@@ -731,6 +731,15 @@ pub struct Options {
     /// (ryriiiigh, `fork/gdkrt-shader-speed.patch`: the fused pair
     /// exchange). The shader cache keys on it. Mac.
     pub halves_fast_first: bool,
+    /// The console's flush of 32-bit denormals (`Lower::ftz`, five
+    /// instructions) is left out where the value cannot be one
+    /// (`lower::fast_math`, "Values known flushed"): the result of a
+    /// minimum, maximum or median (so `v_max3_f32`'s second step, and a
+    /// minimum of a maximum), a result after an output modifier, a flushed
+    /// value clamped, a value converted from an integer; a constant's flush
+    /// is a constant. The same results, bit for bit. Mac (in the spirit of
+    /// notmytempo's `FAST_MATH`). The shader cache keys on it.
+    pub fast_flush: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1272,6 +1281,7 @@ fn emit_form(
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
+            fast_flush: options.fast_flush,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {

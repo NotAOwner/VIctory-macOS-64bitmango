@@ -38,6 +38,29 @@
 //! notmytempo's form compares with a float compare and so treats a
 //! denormal constant as no zero; here a constant's exponent bits decide, as
 //! the lowering's own tests do.
+//!
+//! # Values known flushed
+//!
+//! Mac ([`Mac::fast_flush`], `emit::Options::fast_flush`,
+//! `FAST_FLUSH=1`; this line's, in the same spirit). The flush
+//! ([`Lower::ftz`]: five instructions on the bits) is the identity on a
+//! value that is no denormal, and some values the lowering makes cannot
+//! be one ([`Known::flushed`]):
+//!
+//! * what the flush itself gives;
+//! * a minimum or maximum ([`Lower::max_min`], with or without the
+//!   shortcuts above) and a median ([`Lower::med3`]): the host's operation
+//!   gives one of its operands, which are flushed, or a NaN, or the
+//!   fix-up's zero; where a shortcut keeps an operand unflushed, the
+//!   constant beats it and a denormal gives the constant;
+//! * a result after the output modifier, which flushes ([`Lower::write_f`]),
+//!   and a clamp to [0, 1] of a flushed value (it gives the value, 0 or 1);
+//! * a value converted from an integer ([`Known::from_int`]);
+//! * a constant: its flush is worked out here, as a constant.
+//!
+//! So `v_max3_f32` flushes its first result no more, nor does a minimum of
+//! a maximum (`min(max(x, 0), 1)` written as two instructions) or a
+//! median of a clamp.
 
 use super::*;
 
@@ -52,6 +75,8 @@ pub(super) struct Known {
     /// Values converted from integers (`v_cvt_f32_*`): +0, or finite and at
     /// least 1 in size.
     pub from_int: Set<V>,
+    /// Values that are no denormal ([`Mac::fast_flush`]; the module notes).
+    pub flushed: Set<V>,
 }
 
 impl Lower<'_> {
@@ -65,6 +90,44 @@ impl Lower<'_> {
     /// Notes that `f` is a value converted from an integer (`v_cvt_f32_*`).
     pub(super) fn note_from_int(&mut self, f: V) {
         self.known.from_int.insert(f);
+    }
+
+    /// Notes that `f` is no denormal (the module notes, "Values known
+    /// flushed"), with [`Mac::fast_flush`].
+    pub(super) fn note_flushed(&mut self, f: V) {
+        if self.x.mac.fast_flush {
+            self.known.flushed.insert(f);
+        }
+    }
+
+    /// [`Lower::ftz`] of a value known: itself, or a constant's flush as a
+    /// constant; `None` otherwise, or without [`Mac::fast_flush`].
+    pub(super) fn ftz_known(&mut self, f: V) -> Option<V> {
+        if !self.x.mac.fast_flush {
+            return None;
+        }
+        if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
+            return Some(f);
+        }
+        let k = *self.known.consts.get(&f)?;
+        if k & EXP != 0 {
+            self.known.flushed.insert(f);
+            return Some(f);
+        }
+        let zero = self.s.m.i32(k & 0x8000_0000);
+        let r = self.as_float(zero);
+        self.known.flushed.insert(r);
+        Some(r)
+    }
+
+    /// The output modifier `clamp` (DXIL `saturate`) of `f`: no denormal
+    /// where `f` is none ([`Mac::fast_flush`]).
+    pub(super) fn saturate_known(&mut self, f: V) -> V {
+        let r = self.unary(7, f);
+        if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
+            self.note_flushed(r);
+        }
+        r
     }
 
     /// The bits of a float constant operand, with [`Mac::fast_math`].
