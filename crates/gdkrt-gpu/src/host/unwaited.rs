@@ -396,14 +396,12 @@ pub(crate) fn settle_waits(
     seen: &mut u64,
 ) -> bool {
     // mac (`super::relay`): a wait a flight's bottom-of-pipe write meets is
-    // held until that flight lands (the queues look again then); one no
-    // flight's write meets settles (what the flights' shaders write may).
-    if super::relay::on() && super::relay::in_air() {
-        if waits.iter().any(|w| super::relay::writes_at(w.address as usize, usize::from(w.bytes))) {
-            super::relay::met();
-        } else {
-            relay_settle(super::lander::Why::Value);
-        }
+    // held until that flight lands (the queues look again then); one a
+    // flight may write otherwise settles; one nothing in the air writes is
+    // held as without flights (`relay::value_waits`, after notmytempo's
+    // `late_met`).
+    if super::relay::on() && super::relay::in_air() && super::relay::value_waits(waits) {
+        relay_settle(super::lander::Why::Value);
     }
     if VALUE.load(Acquire) != 0 {
         let flights = flights::on();
@@ -1327,6 +1325,8 @@ impl Host {
                         } else {
                             (*at, at + n)
                         };
+                        let kind = if *marked { super::relay::KIND_MARKED } else { super::relay::KIND_DECLARED };
+                        plan.kinds.push((range.0, range.1, kind));
                         match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
                             Some((_, list)) => list.push(range),
                             None => plan.copies.push((copy.clone(), vec![range])),
@@ -1346,6 +1346,11 @@ impl Host {
             }
             plan.lands.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
             plan.lands.extend(deferred.texture_backs.iter().map(|b| b.lands()));
+            plan.kinds.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n, super::relay::KIND_DECLARED)));
+            plan.kinds.extend(deferred.texture_backs.iter().map(|b| {
+                let (from, to) = b.lands();
+                (from, to, super::relay::KIND_DECLARED)
+            }));
             plan.values.extend(deferred.writes.iter().map(|&(at, what, n)| {
                 let value = match what {
                     crate::queue::Written::Value(v) => Some(v),
@@ -1361,19 +1366,24 @@ impl Host {
         // mac (verify2 runs 29 November): shaders that take views from the
         // heap itself write through its unordered views with no list
         // declaring it (`crate::bindless::written`), and marked views mark
-        // wherever they land in their copy: until the look, each such copy
-        // whole, as a marked declaration.
+        // the pages they write. Until the look: what those views reach in
+        // each such copy (a view reaches only its range: `written_ranges`),
+        // in whole pages (the first `=2` runs took each copy whole; the
+        // texture and value-wait gates then met most of title memory),
+        // as a marked declaration.
+        let started = Instant::now();
         for heap in &heaps {
-            crate::bindless::written(heap, |copy| {
+            crate::bindless::written_reach(heap, crate::watch::PAGE, |copy, reach| {
                 plan.marks |= copy.marked();
-                let (start, len) = copy.range();
-                let whole = (start as usize, (start + len) as usize);
+                plan.kinds.extend(reach.iter().map(|&(a, b)| (a, b, super::relay::KIND_HEAPS)));
                 match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                    Some((_, list)) if list.contains(&whole) => {}
-                    Some((_, list)) => list.push(whole),
-                    None => plan.copies.push((copy.clone(), vec![whole])),
+                    Some((_, list)) => list.extend(reach),
+                    None => plan.copies.push((copy.clone(), reach)),
                 }
             });
+        }
+        if !heaps.is_empty() {
+            super::relay::heaps_planned(started);
         }
         plan
     }
@@ -3006,24 +3016,27 @@ mod tests {
             reference: 1,
             mask: u64::MAX,
         };
-        let settles: Vec<(Why, Gate)> = vec![
+        // (A value wait only where a flight may write it: here its landing.)
+        let settles: Vec<(Why, Plan, Gate)> = vec![
             (
                 Why::Sync,
+                Plan::default(),
                 Box::new(|| {
                     let _ = settle(By::Ours);
                 }) as Gate,
             ),
             (
                 Why::Value,
+                Plan { lands: vec![(at, at + 4096)], ..Default::default() },
                 Box::new(move || {
                     let _ = settle_waits(&[wait(at)], &[], &mut 0);
                 }) as Gate,
             ),
         ];
-        for (why, gate) in settles {
+        for (why, plan, gate) in settles {
             let before = waits(why);
             let first = relay::fly(u64::MAX, Plan::default());
-            let seq = relay::fly(u64::MAX, Plan::default());
+            let seq = relay::fly(u64::MAX, plan);
             let landing = (lands(first), lands(seq));
             let started = Instant::now();
             gate();
@@ -3042,6 +3055,15 @@ mod tests {
         let (quick, stays) = (started.elapsed() < Duration::from_millis(60), relay::in_air());
         relay::land_by_hand(seq);
         assert!(quick && stays && waits(Why::Value) == before, "a wait a flight's write meets does not settle");
+        // A value wait nothing in the air writes (as the title's own word, or
+        // a Signal not made yet): held as without flights, no settle
+        // (notmytempo's `late_met`; the first runs' 14 a frame).
+        let seq = relay::fly(u64::MAX, Plan { lands: vec![(at, at + 4096)], ..Default::default() });
+        let started = Instant::now();
+        let _ = settle_waits(&[wait(at + 8192)], &[], &mut 0);
+        let (quick, stays) = (started.elapsed() < Duration::from_millis(60), relay::in_air());
+        relay::land_by_hand(seq);
+        assert!(quick && stays && waits(Why::Value) == before, "a wait nothing in the air writes does not settle");
         drop((mem, word));
     }
 
@@ -3118,8 +3140,9 @@ mod tests {
     }
 
     /// mac (`LANDER=2`): a later part of a copy-order split is
-    /// prepared only once the part before it has landed (counted); without
-    /// the split, the second list's step of its own (on memory no flight
+    /// prepared only once the GPU has run the part before it (its look done;
+    /// counted; since 29 November's settles not its landing); without the
+    /// split, the second list's step of its own (on memory no flight
     /// writes: no wait) runs before the first's landing.
     #[test]
     fn relay_a_split_piece_waits_for_the_part_before_it() {
@@ -3144,7 +3167,12 @@ mod tests {
                 lists[1].starts_after_copy();
             }
             let log = order.clone();
-            lists[1].defer_own(z.as_ptr() as usize, z.len(), move || log.lock().unwrap().push("the second's steps"));
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let all_ran = ran.clone();
+            lists[1].defer_own(z.as_ptr() as usize, z.len(), move || {
+                all_ran.store(crate::host::relay::next_unlooked().is_none(), Relaxed);
+                log.lock().unwrap().push("the second's steps");
+            });
             lists.iter().for_each(|l| l.close());
             let parts = copy_order_parts(lists.to_vec());
             assert_eq!(parts.len(), if split { 2 } else { 1 });
@@ -3153,12 +3181,11 @@ mod tests {
                 back.extend(host.execute_title(1, part));
             }
             settle(By::Signal);
-            let want = if split {
-                ["the first has landed", "the second's steps"]
-            } else {
-                ["the second's steps", "the first has landed"]
-            };
-            assert_eq!(*order.lock().unwrap(), want, "split: {split}");
+            if !split {
+                assert_eq!(*order.lock().unwrap(), ["the second's steps", "the first has landed"], "no split");
+            }
+            assert_eq!(order.lock().unwrap().len(), 2, "both ran (split: {split})");
+            assert!(ran.load(Relaxed), "the GPU had run what was in the air at the second's steps (split: {split})");
             assert_eq!(waits(Why::Split) > before, split, "the later part waited, counted (split: {split})");
             drop(back);
             drop(take_done());
@@ -3211,8 +3238,10 @@ mod tests {
 
     /// mac (verify2 runs 29 November): shaders that take views from the heap
     /// itself write through its unordered views with no list declaring it;
-    /// the relay's plan has each such copy whole (and its marks), and a
-    /// marked page there is inside the plan, counted as covered only so.
+    /// the relay's plan has what those views reach in each such copy, in
+    /// whole pages (and its marks; the copy whole until 29 November's
+    /// settles), and a marked page there is inside the plan, counted as
+    /// covered only so; a marked page beside it is outside.
     #[test]
     fn relay_plans_the_copies_the_heaps_unordered_views_reach() {
         use crate::host::relay::{self, Plan};
@@ -3225,8 +3254,6 @@ mod tests {
             return; // no host GPU here
         };
         crate::host::lander::FORCED.store(5, Relaxed);
-        let (start, len) = copy.range();
-        let whole = (start as usize, (start + len) as usize);
         let viewed = std::sync::Arc::new(crate::bindless::Viewed::new(false));
         viewed.set_seen(0, Some(crate::bindless::Seen::Buffer(copy.clone(), (p + PAGE) as u64, 0x100, true)));
         let list = std::sync::Arc::new(host.new_list().unwrap());
@@ -3234,8 +3261,9 @@ mod tests {
         list.close();
         let plan = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
         assert!(
-            plan.copies.iter().any(|(c, l)| std::sync::Arc::ptr_eq(c, &copy) && l.contains(&whole)),
-            "the copy the heap views for unordered access, whole"
+            plan.copies.iter().any(|(c, l)| std::sync::Arc::ptr_eq(c, &copy) && l == &[(p + PAGE, p + 2 * PAGE)]),
+            "of the copy the heap views for unordered access, the page its view reaches: {:x?}",
+            plan.copies.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>()
         );
         assert_eq!(plan.marks, copy.marked(), "its marks");
         assert!(plan.declared.is_empty(), "no list declares it");
@@ -3244,16 +3272,44 @@ mod tests {
         relay::verify_heaps();
         relay::verify_give(u64::MAX - 4, &plan);
         let mut set = crate::host::lander::WriteSet::default();
-        set.marked_page(&copy, p + 2 * PAGE);
+        set.marked_page(&copy, p + PAGE);
         relay::verify_landed(u64::MAX - 4, set, Duration::ZERO);
         assert_eq!(relay::verify_found().1, found.1, "nothing outside the plan");
         assert_eq!(relay::verify_heaps(), 1, "covered through the heap's copies only");
         // The same page with a plan of the declarations only: outside.
         relay::verify_give(u64::MAX - 3, &Plan { marks: true, ..Default::default() });
         let mut set = crate::host::lander::WriteSet::default();
-        set.marked_page(&copy, p + 2 * PAGE);
+        set.marked_page(&copy, p + PAGE);
         relay::verify_landed(u64::MAX - 3, set, Duration::ZERO);
         assert_eq!(relay::verify_found().1, found.1 + 1, "outside a plan without the heap's copies");
+        // A marked page beside what the view reaches: outside (verify2's (b)).
+        relay::verify_give(u64::MAX - 2, &plan);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 2, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1 + 2, "a page the view does not reach is outside the plan");
+        // In the air: a texture on a page of the copy the view does not
+        // reach is brought up without a wait (with the copy whole it waited).
+        {
+            use crate::host::lander::{Why, waits};
+            let before = waits(Why::Texture);
+            let seq = relay::fly(u64::MAX, plan);
+            let started = Instant::now();
+            relay::textures([(p + 3 * PAGE, 64)].into_iter());
+            let quick = started.elapsed() < Duration::from_millis(60);
+            let unchanged = waits(Why::Texture) == before;
+            // One on the page it reaches waits for the landing.
+            let landing = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                relay::land_by_hand(seq);
+            });
+            let started = Instant::now();
+            relay::textures([(p + PAGE + 0x80, 64)].into_iter());
+            let waited = started.elapsed();
+            landing.join().unwrap();
+            assert!(quick && unchanged, "no texture wait beside the view's reach");
+            assert!(waited >= Duration::from_millis(100) && waits(Why::Texture) > before, "a wait on the page it reaches");
+        }
         viewed.set_seen(0, None);
         crate::shadow::unregister(p, p as u64);
         drop(copy);
