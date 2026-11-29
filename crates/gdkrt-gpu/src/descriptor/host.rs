@@ -848,6 +848,30 @@ impl HostHeap {
         }
     }
 
+    /// mac (`PREP_NULLS`): whether the view slot `index` holds marks
+    /// shader writes (an unordered buffer view's mark bit); true where the
+    /// heap has no mark table, or the slot lies past it.
+    fn marks_writes(&self, index: u32) -> bool {
+        let Some((_, data)) = &self.marks else {
+            return true;
+        };
+        if index >= self.count.max(gdkrt_shader::emit::HEAP_VIEWS) {
+            return true;
+        }
+        // SAFETY: the first of the slot's two dwords in the mapped table
+        // (two per slot below the larger of the title's count and
+        // `HEAP_VIEWS`, as `set_mark` writes them).
+        let word = unsafe { (*data as *const u32).add(2 * index as usize).read_volatile() };
+        word != gdkrt_shader::emit::VIEW_MARK_NONE
+    }
+
+    /// mac (`PREP_NULLS=verify`): whether slot `index`, whose record
+    /// starts with `tag` now, holds a view made from a record that is no
+    /// view any more (left so by the heap sync, `crate::prep_cut`).
+    pub(crate) fn holds_past_record(&self, index: u32, tag: u32) -> bool {
+        tag != VIEW_TAG && index < self.count && self.made.peek(index).is_some_and(|key| key != 0)
+    }
+
     /// The view-mark table, for the root SRV of shaders marking their writes.
     pub(crate) fn marks(&self) -> Option<&ID3D12Resource> {
         self.marks.as_ref().map(|(buffer, _)| buffer)

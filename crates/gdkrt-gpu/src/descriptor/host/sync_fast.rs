@@ -708,6 +708,12 @@ impl HostHeap {
     ) -> Vec<u32> {
         let mut stale = Vec::new();
         let (mut looked, mut verified_skips, mut empty_skips) = (0u64, 0u64, 0u64);
+        // mac (`PREP_NULLS`, `crate::prep_cut`): slots whose record
+        // is no view any more keep the view they have, unless it marks
+        // shader writes; with `verify` their read marks are cleared, so that
+        // a shader reading one through the heap is seen.
+        let lazy = crate::prep_cut::nulls();
+        let (mut left, mut left_writes) = (Vec::new(), 0u64);
         with_scan_scratch(|candidates, current| {
             for &(first, last) in pages {
                 looked += u64::from(last.saturating_sub(first));
@@ -731,6 +737,14 @@ impl HostHeap {
                         if tag != VIEW_TAG {
                             match self.made.peek(i) {
                                 Some(0) => empty_skips += 1,
+                                Some(_) if lazy != crate::prep_cut::Mode::Off => {
+                                    if self.marks_writes(i) {
+                                        left_writes += 1;
+                                        stale.push(i);
+                                    } else {
+                                        left.push(i);
+                                    }
+                                }
                                 _ => stale.push(i),
                             }
                             continue;
@@ -760,6 +774,13 @@ impl HostHeap {
         count(LOOKED, looked);
         count(VERIFIED, verified_skips);
         count(EMPTY, empty_skips);
+        if lazy != crate::prep_cut::Mode::Off {
+            crate::prep_cut::add(crate::prep_cut::C::Left, left.len() as u64);
+            crate::prep_cut::add(crate::prep_cut::C::LeftWrites, left_writes);
+            if lazy == crate::prep_cut::Mode::Verify && !left.is_empty() {
+                crate::shadow::forget_reads(&left);
+            }
+        }
         stale
     }
 

@@ -2689,6 +2689,11 @@ impl Host {
         // Texture views left null that shaders read: made for what follows.
         let read = crate::shadow::take_reads();
         if !read.is_empty() {
+            // mac: `PREP_NULLS=verify`: slots the heap sync left with
+            // a view their record no longer holds, read by shaders.
+            if crate::prep_cut::nulls() == crate::prep_cut::Mode::Verify {
+                crate::descriptor::count_past_record_reads(&read);
+            }
             // mac: `PLACED_AT_ONCE=read` keeps when slots were read.
             crate::placed_read::note_reads(&read);
             crate::descriptor::make_read(&read);
