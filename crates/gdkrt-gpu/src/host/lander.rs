@@ -64,9 +64,13 @@ pub(crate) enum Mode {
     /// mac (`LANDER=2`, `super::relay`): several submissions in
     /// the air, landed in send order.
     Relay,
+    /// mac (`LANDER=verify2`, `super::relay::verifying`): the plain
+    /// finish (the lander off), with the relay's bookkeeping beside it.
+    VerifyRelay,
 }
 
-/// Tests: 0 the environment, 1 off, 2 on, 3 verify, 4 the relay.
+/// Tests: 0 the environment, 1 off, 2 on, 3 verify, 4 the relay, 5 the
+/// relay's verify.
 #[cfg(test)]
 pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -80,6 +84,7 @@ pub(crate) fn mode() -> Mode {
         2 => return Mode::On,
         3 => return Mode::Verify,
         4 => return Mode::Relay,
+        5 => return Mode::VerifyRelay,
         // A test that forces flights on (asked each time: the switch below
         // is read once, with whatever test came first).
         _ if super::unwaited::flights::on() => return Mode::Off,
@@ -91,6 +96,7 @@ pub(crate) fn mode() -> Mode {
             Ok("1") => Mode::On,
             Ok("verify") => Mode::Verify,
             Ok("2") => Mode::Relay,
+            Ok("verify2") => Mode::VerifyRelay,
             _ => Mode::Off,
         };
         if asked == Mode::Off {
@@ -102,9 +108,17 @@ pub(crate) fn mode() -> Mode {
         }
         // mac (R2): the relay frees lock words and changes tiles only with
         // nothing in the air, which these switches do after every submission.
-        if asked == Mode::Relay && (super::free_locks::on() || crate::alias_physical::on()) {
-            tracing::warn!("LANDER=2: not with FREE_LOCKS or ALIAS_PHYSICAL=gpu; off");
+        if matches!(asked, Mode::Relay | Mode::VerifyRelay) && (super::free_locks::on() || crate::alias_physical::on()) {
+            tracing::warn!("LANDER=2|verify2: not with FREE_LOCKS or ALIAS_PHYSICAL=gpu; off");
             return Mode::Off;
+        }
+        if asked == Mode::VerifyRelay {
+            tracing::info!(
+                "LANDER=verify2: the plain finish, with the relay's bookkeeping beside it (what each \
+                 submission may write as the relay plans it, against what it wrote; title writes under where the \
+                 relay would still be landing)"
+            );
+            return asked;
         }
         if asked == Mode::Relay {
             tracing::info!(
@@ -122,8 +136,10 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
+/// The lander or the relay finishes submissions (not with `verify2`,
+/// which finishes them plainly).
 pub(crate) fn on() -> bool {
-    mode() != Mode::Off
+    !matches!(mode(), Mode::Off | Mode::VerifyRelay)
 }
 
 /// Why the submitting thread (or another) waited for a landing.
@@ -341,7 +357,7 @@ impl WriteSet {
             }
         };
         list.push((at, at + len));
-        if back && !copy.is_aliased() && mode() == Mode::Verify {
+        if back && !copy.is_aliased() && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
             match self.check.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
                 Some((_, list)) => list.push((at, at + len)),
                 None => self.check.push((copy.clone(), vec![(at, at + len)])),
@@ -357,7 +373,7 @@ impl WriteSet {
     /// The page at `page` of `copy`, which its shaders marked as written.
     pub(crate) fn marked_page(&mut self, copy: &Arc<Shadow>, page: usize) {
         self.copy(copy, page, crate::watch::PAGE, true);
-        if !copy.is_aliased() && mode() == Mode::Verify {
+        if !copy.is_aliased() && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
             self.marked.entry(Arc::as_ptr(copy) as usize).or_default().push(page);
         }
     }
@@ -371,6 +387,14 @@ impl WriteSet {
     /// mac (R2): the copies' ranges and the rest (`super::relay::looked`).
     pub(crate) fn into_parts(self) -> (ByCopy, Vec<(usize, usize)>) {
         (self.copies, self.extra)
+    }
+
+    /// mac (`verify2`, `super::relay::verify_landed`): the copies' ranges,
+    /// the rest, the ranges whose bytes go back (not aliased), and whether
+    /// marked pages were found.
+    pub(crate) fn into_verify(self) -> (ByCopy, Vec<(usize, usize)>, ByCopy, bool) {
+        let marked = !self.marked.is_empty();
+        (self.copies, self.extra, self.check, marked)
     }
 }
 
@@ -466,7 +490,8 @@ fn land(work: Box<dyn FnOnce() + Send>) {
 /// the list's page bitmap, so not in the write set and not waited for.
 /// Counted: the write set is whole only while this stays 0.
 pub(crate) fn landed_outside(pages: u64) {
-    if pages > 0 && IS_LANDER.with(std::cell::Cell::get) {
+    // mac (`verify2`): the plain finish's, where the relay would land it.
+    if pages > 0 && (IS_LANDER.with(std::cell::Cell::get) || mode() == Mode::VerifyRelay) {
         STATS[OUTSIDE].fetch_add(pages, Relaxed);
     }
 }
@@ -1009,6 +1034,11 @@ pub(crate) fn differing() -> u64 {
 
 /// The `lander:` line (ms a frame), with the switch on; else nothing.
 pub(crate) fn log(frames: f64) {
+    if mode() == Mode::VerifyRelay {
+        let outside = STATS[OUTSIDE].swap(0, Relaxed) as f64 / frames.max(1.0);
+        tracing::info!("{}", super::relay::verify_line(frames, outside));
+        return;
+    }
     if !on() {
         return;
     }

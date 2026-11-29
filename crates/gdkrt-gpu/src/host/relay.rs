@@ -688,3 +688,193 @@ static AHEAD_ALL: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn ahead() -> u64 {
     AHEAD_ALL.load(Relaxed)
 }
+
+// mac (`LANDER=verify2`): the plain finish, with the relay's
+// bookkeeping beside it. Each submission left is planned as the relay plans
+// it ([`verify_give`]: the plan the relay's gates use until its look); at
+// its plain finish ([`verify_landed`]) what it wrote (the look's exact write
+// set) is checked against that plan, and the pages that go back are watched
+// until the next hand-over: with the relay the next submission is prepared
+// while this one lands, so a title write to them meanwhile would come
+// before its landing. Nothing waits and nothing lands differently: this
+// only counts.
+
+/// Whether `LANDER=verify2` is on.
+pub(crate) fn verifying() -> bool {
+    lander::mode() == lander::Mode::VerifyRelay
+}
+
+/// A submission given, as the relay would have planned it.
+struct Planned {
+    /// Its value on the host fence.
+    value: u64,
+    /// What it may write (joined).
+    written: Vec<(usize, usize)>,
+    /// It may write every copy until its look.
+    everywhere: bool,
+    /// It may set marks.
+    marks: bool,
+}
+
+/// Pages watched until the next hand-over: copy, from, to.
+type Watched = Vec<(Arc<Shadow>, usize, usize)>;
+
+struct Verify {
+    /// Given, not finished yet, in send order.
+    given: VecDeque<Planned>,
+    /// The pages that went back since the last hand-over.
+    watched: Watched,
+}
+
+static VERIFY: Mutex<Verify> = Mutex::new(Verify { given: VecDeque::new(), watched: Vec::new() });
+
+fn verify() -> MutexGuard<'static, Verify> {
+    VERIFY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Since the last line (`verify2`).
+static VSTATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const V_GIVEN: usize = 0;
+/// Pages watched, and those the title wrote before the next hand-over.
+const V_WATCHED: usize = 1;
+const V_WRITTEN: usize = 2;
+/// Submissions that wrote outside their plan, their pages, those that
+/// marked with no marks planned.
+const V_MISSED: usize = 3;
+const V_MISSED_PAGES: usize = 4;
+const V_MISSED_MARKS: usize = 5;
+/// The plain landing's ns, and finishes with no plan (not paired).
+const V_LANDING_NS: usize = 6;
+const V_UNPAIRED: usize = 7;
+/// Over the run (tests and the warnings).
+static V_WRITTEN_ALL: AtomicU64 = AtomicU64::new(0);
+static V_MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// `verify2`: submission `value` is given with `plan` (under the submission
+/// lock, before it is left). First, the pages watched since the last
+/// hand-over that the title wrote meanwhile (a).
+pub(crate) fn verify_give(value: u64, plan: &Plan) {
+    let watched = std::mem::take(&mut verify().watched);
+    verify_watched(&watched);
+    let mut written = plan.lands.clone();
+    join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
+    verify().given.push_back(Planned { value, written, everywhere: plan.memory, marks: plan.marks });
+    VSTATS[V_GIVEN].fetch_add(1, Relaxed);
+}
+
+/// The pages of `watched` the title wrote since they went back.
+fn verify_watched(watched: &Watched) {
+    let written = watched.iter().filter(|(copy, x, y)| copy.tracker().is_some_and(|t| !t.unchanged(*x, *y))).count() as u64;
+    VSTATS[V_WATCHED].fetch_add(watched.len() as u64, Relaxed);
+    VSTATS[V_WRITTEN].fetch_add(written, Relaxed);
+    if written > 0 && V_WRITTEN_ALL.fetch_add(written, Relaxed) == 0 {
+        tracing::warn!(
+            written,
+            watched = watched.len(),
+            "LANDER=verify2: the title wrote pages a submission wrote back before the next hand-over \
+             (with the relay, before that submission's landing)"
+        );
+    }
+}
+
+/// 64 KiB pages of `[from, to)`, each cut to it.
+fn pages(from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
+    let page = crate::watch::PAGE;
+    (from / page * page..to).step_by(page).map(move |p| (p.max(from), (p + page).min(to)))
+}
+
+/// `verify2`: submission `value` was finished plainly (its landing took
+/// `landing`); `set`: what it wrote (the look's write set). Counted: (b)
+/// what it wrote outside the relay's plan of it (pages; marks with none
+/// planned), which the relay's gates before its look would have missed;
+/// and the pages that go back are watched until the next hand-over (a).
+pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::time::Duration) {
+    let (copies, extra, check, marked) = set.into_verify();
+    VSTATS[V_LANDING_NS].fetch_add(landing.as_nanos() as u64, Relaxed);
+    let planned = {
+        let mut v = verify();
+        while v.given.front().is_some_and(|p| p.value < value) {
+            v.given.pop_front();
+            VSTATS[V_UNPAIRED].fetch_add(1, Relaxed);
+        }
+        if v.given.front().is_some_and(|p| p.value == value) { v.given.pop_front() } else { None }
+    };
+    let Some(planned) = planned else {
+        VSTATS[V_UNPAIRED].fetch_add(1, Relaxed);
+        return;
+    };
+    if !planned.everywhere {
+        let mut outside = 0u64;
+        let own = copies.iter().flat_map(|(copy, list)| {
+            let (start, len) = copy.range();
+            let (start, end) = (start as usize, (start + len) as usize);
+            list.iter().map(move |&(a, b)| (a.max(start), b.min(end)))
+        });
+        for (a, b) in own.chain(extra.iter().copied()).filter(|r| r.0 < r.1) {
+            outside += pages(a, b).filter(|&(x, y)| !lander::covers(&planned.written, x, y)).count() as u64;
+        }
+        let marks = marked && !planned.marks;
+        if outside > 0 || marks {
+            VSTATS[V_MISSED].fetch_add(1, Relaxed);
+            VSTATS[V_MISSED_PAGES].fetch_add(outside, Relaxed);
+            VSTATS[V_MISSED_MARKS].fetch_add(u64::from(marks), Relaxed);
+            if V_MISSED_ALL.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    value,
+                    outside,
+                    marks,
+                    "LANDER=verify2: a submission wrote outside what the relay planned for it"
+                );
+            }
+        }
+    }
+    // The pages that went back, the title having written none since the
+    // copy took them (the copy-back included).
+    let mut watched = Watched::new();
+    for (copy, ranges) in check {
+        let Some(t) = copy.tracker().filter(|_| !copy.is_aliased()) else { continue };
+        let (start, len) = copy.range();
+        let (start, end) = (start as usize, (start + len) as usize);
+        for &(a, b) in &ranges {
+            for (x, y) in pages(a.max(start), b.min(end)) {
+                if x < y && t.untracked(x, y).is_empty() && t.unchanged(x, y) {
+                    watched.push((copy.clone(), x, y));
+                }
+            }
+        }
+    }
+    verify().watched.extend(watched);
+}
+
+/// `verify2`: watched pages the title wrote, and submissions that wrote
+/// outside their plan, over the run (tests); the pages still watched are
+/// looked at first.
+#[cfg(test)]
+pub(crate) fn verify_found() -> (u64, u64) {
+    let watched = std::mem::take(&mut verify().watched);
+    verify_watched(&watched);
+    (V_WRITTEN_ALL.load(Relaxed), V_MISSED_ALL.load(Relaxed))
+}
+
+/// The `lander:` line with `verify2` (per frame); `outside`: pages landed
+/// outside the write set (the title-memory page-table path).
+pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
+    let f = frames.max(1.0);
+    let s: Vec<u64> = VSTATS.iter().map(|a| a.swap(0, Relaxed)).collect();
+    format!(
+        "lander (LANDER=verify2: the plain finish, the relay's bookkeeping beside it): {:.1} submissions \
+         left a frame, plain landing {:.1} ms; (a) pages written back that the title wrote before the next \
+         hand-over {:.2} (of {:.0} watched; must be 0); (b) submissions that wrote outside what the relay planned \
+         {:.2} ({:.1} pages; {:.2} marked with no marks planned; must be 0), pages landed outside the write set \
+         {:.1} (must be 0); finishes not paired with a plan {:.2}",
+        s[V_GIVEN] as f64 / f,
+        s[V_LANDING_NS] as f64 / 1e6 / f,
+        s[V_WRITTEN] as f64 / f,
+        s[V_WATCHED] as f64 / f,
+        s[V_MISSED] as f64 / f,
+        s[V_MISSED_PAGES] as f64 / f,
+        s[V_MISSED_MARKS] as f64 / f,
+        outside,
+        s[V_UNPAIRED] as f64 / f,
+    )
+}

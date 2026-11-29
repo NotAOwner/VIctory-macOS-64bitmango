@@ -1188,7 +1188,19 @@ impl Host {
         }
         {
             let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-            self.finish(None, &runs, ran);
+            if super::relay::verifying() {
+                // mac (`LANDER=verify2`): `Host::finish`, with the
+                // look's write set handed to the relay's bookkeeping.
+                let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
+                let look = self.finish_look(&runs, ran);
+                let set = Host::write_set(&runs, &look);
+                let landing = Instant::now();
+                self.finish_land(&runs, look, true);
+                drop(holder);
+                super::relay::verify_landed(value, set, landing.elapsed());
+            } else {
+                self.finish(None, &runs, ran);
+            }
         }
         // The Signals behind it: the work before them has run, and what it
         // owes title memory is there.
@@ -2811,6 +2823,11 @@ mod tests {
         let plain = run(1);
         assert_eq!(plain, run(2), "with the lander");
         assert_eq!(plain, run(4), "with the relay");
+        // The plain finish with the relay's bookkeeping: the same bytes,
+        // nothing written outside a plan (the landings' memory is planned).
+        let found = crate::host::relay::verify_found();
+        assert_eq!(plain, run(5), "with verify2");
+        assert_eq!(crate::host::relay::verify_found(), found, "verify2 found nothing");
     }
 
     /// mac (`LANDER=2` and `=1`; `notes/lander.md`, "Verify
@@ -3121,4 +3138,47 @@ mod tests {
         }
     }
 
+    /// mac (`LANDER=verify2`): a submission that writes a page
+    /// outside what the relay planned for it is counted (b); a page it
+    /// wrote back that the title writes before the next hand-over is
+    /// counted (a); one within the plan and not written since is not.
+    #[test]
+    fn relay_verify2_counts_writes_outside_the_plan_and_title_writes_before_the_next_hand_over() {
+        use crate::host::relay::{self, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let Some(copy) = crate::shadow::find(p as u64, (4 * PAGE) as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let mut batch = Batch::default();
+        batch.add(&copy, p, 4 * PAGE);
+        batch.flush();
+        let found = relay::verify_found();
+        // Planned: page 0; written: pages 0 (back to title memory) and 1.
+        relay::verify_give(u64::MAX - 2, &Plan { copies: vec![(copy.clone(), vec![(p, p + PAGE)])], ..Default::default() });
+        let mut set = crate::host::lander::WriteSet::default();
+        set.copy(&copy, p, PAGE, true);
+        set.copy(&copy, p + PAGE, PAGE, false);
+        relay::verify_landed(u64::MAX - 2, set, Duration::ZERO);
+        // The title writes page 0 before the next hand-over.
+        // SAFETY: our pool, guarded since the copy took it.
+        unsafe { ((p + 8) as *mut u8).write_volatile(1) };
+        let after = relay::verify_found();
+        assert_eq!(after.1, found.1 + 1, "the submission that wrote outside its plan, counted");
+        assert_eq!(after.0, found.0 + 1, "the title's write to a page that went back, counted");
+        // Within the plan, nothing written since: nothing counted.
+        let plan = Plan { copies: vec![(copy.clone(), vec![(p + 2 * PAGE, p + 4 * PAGE)])], ..Default::default() };
+        relay::verify_give(u64::MAX - 1, &plan);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.copy(&copy, p + 2 * PAGE, PAGE, true);
+        relay::verify_landed(u64::MAX - 1, set, Duration::ZERO);
+        assert_eq!(relay::verify_found(), after, "nothing outside the plan, nothing written since");
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
 }

@@ -2185,7 +2185,7 @@ impl Host {
         lap(&mut part, Part::Flush);
         // mac (`relay`): what its shaders read through copies (before the
         // in-place ranges are counted and cleared).
-        let relay_reads = relay::on().then(|| batch.relay_reads());
+        let relay_reads = (relay::on() || relay::verifying()).then(|| batch.relay_reads());
         batch.count_zero_copy();
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(*submitted + 1, runs.len());
@@ -2291,10 +2291,15 @@ impl Host {
         {
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
             // mac (`relay`): the cap on lists in the air, the shared marks.
-            let plan = relay_reads.map(|reads| {
+            let plan = relay_reads.and_then(|reads| {
                 let plan = Host::relay_plan(title.1, uploads.is_some(), reads);
+                // (`LANDER=verify2`: left plainly, the plan counted.)
+                if relay::verifying() {
+                    relay::verify_give(*submitted + 1, &plan);
+                    return None;
+                }
                 relay::before_give(&plan);
-                plan
+                Some(plan)
             });
             let ran = Ran { gpu: Duration::ZERO, removed_in, batch, heaps, traced };
             crate::serial_clocks::before_giving(prepared);
