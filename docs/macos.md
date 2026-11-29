@@ -148,7 +148,16 @@ Run `./setup.sh` again to add controller support to an older install, then recon
 
 Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
 
-This ports [gdkrt-macOS #466](https://github.com/pragyaangaur/gdkrt-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. PlayStation pads remain unverified here. The launcher's existing `PAD_RUMBLE=0` setting still disables rumble in play.
+This ports [gdkrt-macOS #466](https://github.com/pragyaangaur/gdkrt-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. PlayStation pads need one more step, below. The launcher's existing `PAD_RUMBLE=0` setting still disables rumble in play.
+
+PlayStation pads (Sony, vendor 054C) need one registry value in the game's Wine prefix as well. For a DualShock 4 or DualSense, Wine's HID bus prefers the raw HID device over SDL's (`is_dualshock4_gamepad` and `is_dualsense_gamepad` in `dlls/winebus.sys`), and the raw device is not a gamepad to XInput, so the pad stays invisible even with SDL. Tell the bus to leave the pad to SDL, with no game running:
+
+```sh
+WINEPREFIX=<the game's prefix> target/wine-cx/bin/wine reg add \
+  "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /t REG_DWORD /d 1 /f
+```
+
+`tools/macos/gdkrt.sh` uses `target/wineprefix-play` unless `WINEPREFIX` is set. `DisableHidraw` turns the raw HID bus off for every device. The narrower choice, not tested here, is the DWORD value `Hidraw` = 0 in the key `HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/09CC` (one pad model; `Devices\054C` covers every Sony device). Undo with `wine reg delete "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /f`. With `DisableHidraw` = 1 and SDL2 2.32.10 in Wine's HID bus, a DualShock 4 (054C:09CC) on an M4 Pro on 26 November 2026 showed `creating non-hidraw device 054c:09cc` in a `WINEDEBUG=+hid` trace and was connected in XInput slot 0, on the USB cable; in the game it moved the character and the camera, over Bluetooth. Rumble and the DualSense were not tested.
 
 The build stamp includes SDL2 so setup upgrades existing installs once. Wine configure must find SDL2 or the build stops. The shared library is installed with `install` rather than overwritten in place, so Rosetta does not retain an old cached code signature.
 
