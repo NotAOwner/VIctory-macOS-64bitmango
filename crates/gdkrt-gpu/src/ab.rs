@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// The switches a toggle may name, and `none`, which flips sides and
 /// changes nothing (the A/A check).
-pub(crate) const SWITCHES: [&str; 18] = [
+pub(crate) const SWITCHES: [&str; 19] = [
     "SYNC_EPOCH",
     "FLUSH_OVERLAPPING",
     "COPY_BACK_SPLIT",
@@ -48,6 +48,7 @@ pub(crate) const SWITCHES: [&str; 18] = [
     "PLACED_AT_ONCE",
     "BATCH_CLAMPS",
     "DISPATCH_CLAMPS",
+    "DISPATCH_BATCH",
     "COPY_ORDER",
     "WIDENED_IN_PLACE",
     "RAY_SKIP",

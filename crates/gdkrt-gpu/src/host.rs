@@ -1310,6 +1310,9 @@ pub(crate) struct HostList {
     /// Clamps of the list after it recorded here but not yet run
     /// (`crate::indirect`, batches): recorded where the run of clamps ends.
     pub(crate) clamp_batch: Mutex<Option<crate::indirect::Pending>>,
+    /// mac: the clamps of runs of indirect dispatches batched in the list
+    /// itself (`DISPATCH_BATCH`, `crate::indirect::dispatch_batch`).
+    pub(crate) dispatch_batch: Mutex<crate::indirect::dispatch_batch::Batches>,
     /// mac: the `AB` side (`crate::ab`) of the title list it records
     /// for, taken at that list's reset ([`HostList::ab`]).
     ab: std::sync::atomic::AtomicBool,
@@ -1748,6 +1751,7 @@ impl Host {
                 orders: Default::default(),
                 hoisted: Mutex::default(),
                 clamp_batch: Mutex::new(None),
+                dispatch_batch: Mutex::default(),
                 ab: false.into(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -3254,6 +3258,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         crate::indirect::flush(self);
         self.clamp_done();
+        crate::indirect::dispatch_batch::close(self);
         self.textures_back();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -3302,6 +3307,7 @@ impl HostList {
             (hoisted.used, hoisted.at, hoisted.readable) = (0, 0, false);
         }
         *self.clamp_batch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::indirect::dispatch_batch::reset(self);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -6034,6 +6040,8 @@ impl Meter {
             // mac: guarded pages and write faults (`NMT_PAGES`; nothing without it).
             crate::nmt_pages::log(report_frames);
             crate::ray_skip::log(report_frames);
+            // mac: `DISPATCH_BATCH` (nothing without it).
+            crate::indirect::dispatch_batch::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);
             // mac: widened views and their barrier history copies.

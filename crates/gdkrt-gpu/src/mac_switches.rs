@@ -461,6 +461,30 @@ pub(crate) fn dispatch_clamps_at(b: bool) -> bool {
     crate::ab::flag_at("DISPATCH_CLAMPS", b, asked, |v| dispatch_rule(Some(v))) && batch_clamps_at(b)[0]
 }
 
+/// Whether the clamps of a run of indirect dispatches are one dispatch of
+/// ours in the title's own host list (`crate::indirect::dispatch_batch`):
+/// `DISPATCH_BATCH=1`, off by default (from ryriiiigh's
+/// notmytempo). The run ends where `DISPATCH_CLAMPS`'s does, but
+/// The title list is not cut: the first dispatch of a run records the
+/// batch, the others add their entry to its table. Where
+/// `DISPATCH_CLAMPS` hoists a dispatch's clamp, that comes first.
+///
+/// mac: on `AB` side `b` (`crate::ab`), a title list's from its
+/// reset, as [`dispatch_clamps_at`].
+pub(crate) fn dispatch_batch_at(b: bool) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let asked = dispatch_rule(std::env::var("DISPATCH_BATCH").ok().as_deref());
+        if asked {
+            tracing::info!(
+                "DISPATCH_BATCH=1: the clamps of a run of indirect dispatches are one dispatch in the title's list (a run ends at the title's next barrier)"
+            );
+        }
+        asked
+    });
+    crate::ab::flag_at("DISPATCH_BATCH", b, asked, |v| dispatch_rule(Some(v)))
+}
+
 /// Whether every BVH node test misses without reading the node
 /// (`gdkrt_shader::emit::Options::bvh_miss`): `BVH_MISS=1`, as in
 /// trustno1-coder 24a479d3. Off by default. This line holds the structure

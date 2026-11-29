@@ -548,4 +548,56 @@ pub(crate) mod tests {
         assert_eq!(under.0[..12].iter().step_by(4).copied().collect::<Vec<_>>(), [1 << 24, 1 << 24, 0]);
         assert!(under.0[12..].iter().all(|&w| w == FRESH));
     }
+
+    /// mac: `DISPATCH_BATCH` (`crate::indirect::dispatch_batch`): a
+    /// run of indirect dispatches in a table of 64 entries, theirs in order
+    /// and the rest all zero (an entry that asks for no records), clamps as
+    /// each dispatch alone does, with the budget charged the same; and an
+    /// entry whose records are set to 0 afterwards (a dispatch that did not
+    /// run) is as if it had never been added.
+    #[test]
+    fn a_padded_table_of_dispatches_clamps_as_each_alone_does() {
+        use super::{ENTRY, Entry};
+        const CAP: usize = 64;
+        let dispatch = |w: [u32; 3], source| Spec { kind: 2, stride: 12, records: 1, words: w.to_vec(), count: None, source, counter: 0 };
+        let all = vec![
+            dispatch([64, 64, 4], 0),
+            dispatch([70_000, 1, 1], 1),
+            dispatch([1 << 10, 1 << 9, 1], 0),
+            dispatch([u32::MAX, 2, 1], 2),
+            dispatch([0, 0, 1], 1),
+            dispatch([1 << 10, 1 << 9, 1], 2),
+            dispatch([2048, 2048, 16], 0),
+            dispatch([1 << 10, 1 << 9, 1], 1),
+            dispatch([1 << 10, 1 << 9, 1], 0),
+            dispatch([3, 5, 7], 2),
+        ];
+        let padded = |specs: &[Spec], spent: u32, widest: u32, cancelled: Option<usize>| {
+            let (buffers, places, words) = laid_out(specs);
+            let mut table = vec![0u32; CAP * ENTRY];
+            for (i, (s, &(from, _, to))) in specs.iter().zip(&places).enumerate() {
+                let slot = s.source as u32;
+                let e = Entry { kind: 2, stride: 12, records: 1, flags: 0, from: (slot, from), count: (slot, from), to };
+                table[i * ENTRY..(i + 1) * ENTRY].copy_from_slice(&e.words());
+            }
+            if let Some(i) = cancelled {
+                table[i * ENTRY + 2] = 0;
+            }
+            let sources = [&buffers[0][..], &buffers[1][..], &buffers[2][..], &buffers[0][..]];
+            let (mut dest, mut spent) = (vec![FRESH; words], spent);
+            model::batch(&mut spent, &table, CAP as u32, widest, sources, &mut dest);
+            (dest, spent)
+        };
+        for widest in [65_535, 1 << 20] {
+            for spent in [0, BUDGET - (1 << 26), BUDGET] {
+                assert_eq!(padded(&all, spent, widest, None), alone(&all, spent, widest), "widest {widest}, spent {spent}");
+                // Cancelled: the same as the run without it, its slot unwritten.
+                let without: Vec<_> = all.iter().enumerate().map(|(i, s)| if i == 5 { Spec { records: 0, ..s.clone() } } else { s.clone() }).collect();
+                let (dest, left) = padded(&all, spent, widest, Some(5));
+                let (want, want_left) = alone(&without, spent, widest);
+                assert_eq!(left, want_left, "a cancelled entry charges nothing");
+                assert_eq!(dest, want, "and writes nothing");
+            }
+        }
+    }
 }
