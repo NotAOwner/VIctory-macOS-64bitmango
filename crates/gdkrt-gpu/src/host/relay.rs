@@ -44,8 +44,10 @@ use crate::shadow::Shadow;
 
 mod ahead;
 pub(crate) mod gpu_copies;
+mod programs;
 #[cfg(test)]
 pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
+pub(crate) use programs::join_most;
 
 /// Whether the relay is on (`LANDER=2`, [`lander::mode`]).
 pub(crate) fn on() -> bool {
@@ -86,6 +88,13 @@ pub(crate) struct Plan {
     /// compute, so until its look it may write every copy, and their tables
     /// are rewritten in place by the next one's `Step::Memory`.
     pub(crate) memory: bool,
+    /// mac (title-memory programs, 30 November): with [`Plan::memory`],
+    /// what those programs can write, per page table they use: the copies
+    /// the table names at the hand-over, in whole pages
+    /// (`crate::memory::reach`). Kept until the landing, which copies their
+    /// marked pages back (the look does not read their bitmaps). `None`: a
+    /// table not found, then every copy until the look, as before.
+    pub(crate) programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
     /// It may set marks in the shared written-pages bitmaps (taken whole
     /// by a look, `crate::shadow::take_marks`).
     pub(crate) marks: bool,
@@ -274,10 +283,11 @@ const KIND_NAMES: [&str; 5] =
 
 /// Which part of flight `f`'s plan `[from, to)` meets (a [`HITS`] place).
 fn kind_of(f: &Flight, from: usize, to: usize) -> usize {
+    let programs = programs::meet(f, from, to);
     if f.looked {
-        return 0;
+        return usize::from(programs && !touches(&f.written, from, to));
     }
-    if f.everywhere {
+    if programs {
         return 1;
     }
     let met = |kind: u8| f.plan.kinds.iter().any(|&(a, b, k)| k == kind && a < to && from < b);
@@ -287,6 +297,9 @@ fn kind_of(f: &Flight, from: usize, to: usize) -> usize {
         3
     } else if met(KIND_HEAPS) {
         4
+    } else if f.everywhere {
+        // A value wait (its gate does not test the programs' reach).
+        1
     } else {
         // Plans made without kinds (tests).
         2
@@ -483,6 +496,7 @@ pub(crate) fn fly(value: u64, mut plan: Plan) -> u64 {
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let index = plan.copies.iter().enumerate().map(|(i, (c, _))| (Arc::as_ptr(c) as usize, i)).collect();
     let everywhere = plan.memory;
+    programs::given(&plan);
     let mut l = line();
     l.given += 1;
     let seq = l.given;
@@ -768,6 +782,8 @@ pub(crate) fn title_copy(dst: usize, src: usize, len: usize, fill: bool) {
     if len == 0 || !in_air() {
         return;
     }
+    let (d, s) = ((dst, dst.saturating_add(len)), (src, src.saturating_add(len)));
+    programs::count_exempt(programs::EXEMPT_COPY, &if fill { vec![s] } else { vec![d, s] });
     if !fill {
         if last(|f| writes(f, (dst, dst.saturating_add(len)))).is_some() {
             COPIES[INTO_ALIASED].fetch_add(u64::from(gpu_copy_candidate(dst, src, len)), Relaxed);
@@ -777,9 +793,10 @@ pub(crate) fn title_copy(dst: usize, src: usize, len: usize, fill: bool) {
     title_copy_from(src, len, fill);
 }
 
-/// Whether flight `f` may write `[a, b)`.
+/// Whether flight `f` may write `[a, b)`: its plan, or its title-memory
+/// programs' reach until its landing ([`programs::may_write`]).
 fn writes(f: &Flight, (a, b): (usize, usize)) -> bool {
-    f.everywhere || touches(&f.written, a, b)
+    programs::may_write(f, a, b)
 }
 
 /// [`title_copy`]'s destination part (not a fill): the flights that may
@@ -877,7 +894,7 @@ pub(crate) fn split_copy(dst: usize, src: usize, len: usize) {
         let (writes, reads, n) = {
             let l = line();
             let (a, b) = (dst, dst.saturating_add(len));
-            let writes = l.flights.iter().any(|f| f.everywhere || touches(&f.written, a, b));
+            let writes = l.flights.iter().any(|f| writes(f, (a, b)));
             let reads = l.flights.iter().any(|f| touches(&f.plan.reads, a, b));
             (writes, reads, l.flights.len())
         };
@@ -900,11 +917,11 @@ pub(crate) fn textures(ranges: impl Iterator<Item = (usize, usize)>) {
     if !in_air() {
         return;
     }
-    let ranges: Vec<(usize, usize)> = ranges.collect();
-    let hit = |f: &Flight| f.everywhere || ranges.iter().any(|&(at, n)| touches(&f.written, at, at.saturating_add(n)));
+    let pairs: Vec<(usize, usize)> = ranges.map(|(at, n)| (at, at.saturating_add(n))).collect();
+    let hit = |f: &Flight| pairs.iter().any(|&(a, b)| programs::may_write(f, a, b));
+    programs::count_exempt(programs::EXEMPT_TEXTURE, &pairs);
     if last(hit).is_some() {
-        let pairs: Vec<(usize, usize)> = ranges.iter().map(|&(at, n)| (at, at.saturating_add(n))).collect();
-        count_hit(G_TEXTURE, &pairs, |f, a, b| f.everywhere || touches(&f.written, a, b));
+        count_hit(G_TEXTURE, &pairs, programs::may_write);
     }
     wait_for(Why::Texture, hit);
 }
@@ -1187,6 +1204,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         COPIES[SPLIT_ALIASED].swap(0, Relaxed) as f64 / f,
     ) + &ahead::line_part(frames)
         + &gpu_copies::line_part(frames)
+        + &programs::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".
@@ -1246,6 +1264,8 @@ struct Planned {
     kinds: Vec<(usize, usize, u8)>,
     /// It may write every copy until its look.
     everywhere: bool,
+    /// Its title-memory programs' reach ([`Plan::programs`]).
+    programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
     /// It may set marks.
     marks: bool,
 }
@@ -1295,6 +1315,9 @@ struct Verify {
     released: Vec<(usize, usize, usize)>,
     preparing: u64,
     released_since: bool,
+    /// The pages title-memory programs wrote, by page table
+    /// ([`verify_by_table`]), until [`verify_landed`] takes them.
+    by_table: Vec<usize>,
 }
 
 static VERIFY: Mutex<Verify> = Mutex::new(Verify {
@@ -1307,6 +1330,7 @@ static VERIFY: Mutex<Verify> = Mutex::new(Verify {
     released: Vec::new(),
     preparing: 0,
     released_since: false,
+    by_table: Vec::new(),
 });
 
 fn verify() -> MutexGuard<'static, Verify> {
@@ -1314,7 +1338,7 @@ fn verify() -> MutexGuard<'static, Verify> {
 }
 
 /// Since the last line (`verify2`).
-static VSTATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static VSTATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 /// mac (30 November): declarations on a copy the last submission given may
 /// write that the relay lets go ahead (aliased) and that still wait; pages of
 /// aliased ranges a copy-back in the relay's order would find released
@@ -1355,6 +1379,9 @@ const V_OVERLAP_BYTES: usize = 15;
 /// words the plain finish left holding another value (must be 0).
 const V_AHEAD: usize = 16;
 const V_AHEAD_OTHERWISE: usize = 17;
+/// Of the pages outside the plan: pages title-memory programs wrote by
+/// page table outside their reach (30 November).
+const V_OUT_TABLE: usize = 21;
 /// Over the run (tests and the warnings).
 static V_WRITTEN_ALL: AtomicU64 = AtomicU64::new(0);
 static V_MISSED_ALL: AtomicU64 = AtomicU64::new(0);
@@ -1373,7 +1400,7 @@ pub(crate) fn verify_give(value: u64, plan: &Plan) {
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let declared = plan.declared.clone();
     let mut v = verify();
-    v.given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, marks: plan.marks });
+    v.given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, programs: plan.programs.clone(), marks: plan.marks });
     v.last = plan.copies.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect();
     v.last_everywhere = plan.memory;
     // The copy-backs before this hand-over: with the relay they come after
@@ -1466,6 +1493,12 @@ pub(crate) fn verify_held_clear() {
 #[cfg(test)]
 pub(crate) fn verify_declare_counts() -> (u64, u64) {
     (VSTATS[V_DECLARE_AHEAD].swap(0, Relaxed), VSTATS[V_DECLARE_WAIT].swap(0, Relaxed))
+}
+
+/// `verify2`, from the plain landing (`crate::memory::bind`'s work for
+/// after): the pages title-memory programs wrote through the page table.
+pub(crate) fn verify_by_table(pages: impl Iterator<Item = usize>) {
+    verify().by_table.extend(pages);
 }
 
 /// `verify2`, from the plain landing's copy-backs (`crate::shadow`): the
@@ -1584,6 +1617,7 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
     let set = set.into_verify();
     // What this landing took from the GPU (also any waited finish's before).
     let changed = std::mem::take(&mut verify().changed);
+    let by_table = std::mem::take(&mut verify().by_table);
     VSTATS[V_LANDING_NS].fetch_add(landing.as_nanos() as u64, Relaxed);
     let planned = {
         let mut v = verify();
@@ -1597,15 +1631,18 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
         VSTATS[V_UNPAIRED].fetch_add(1, Relaxed);
         return;
     };
-    if !planned.everywhere {
+    // mac (30 November): a flight with title-memory programs is checked
+    // against its programs' reach too (with a table not found, not at all).
+    if !planned.everywhere || planned.programs.is_some() {
         let (mut outside, mut heaps) = (0u64, 0u64);
-        let mut kinds = [0u64; 3];
+        let mut kinds = [0u64; 4];
         // mac (the boat's pages outside the plan, 30 November): the first
         // and last page outside, and in how many runs.
         let (mut first, mut last, mut runs) = (usize::MAX, 0usize, 0u64);
         let declared_by = &set.declared;
+        let reach = planned.programs.as_deref().unwrap_or_default();
         let mut found = |x: usize, y: usize, kind: usize, copy: Option<&Arc<Shadow>>| {
-            if !lander::covers(&planned.written, x, y) {
+            if !lander::covers(&planned.written, x, y) && !reach.iter().any(|r| lander::covers(r, x, y)) {
                 outside += 1;
                 kinds[kind] += 1;
                 runs += u64::from(x != last);
@@ -1641,7 +1678,7 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
                     tracing::warn!(
                         value,
                         page = format_args!("{x:#x}..{y:#x}"),
-                        kind = ["a marked page", "a declared range", "a landing"][kind],
+                        kind = ["a marked page", "a declared range", "a landing", "a page by page table"][kind],
                         copy = format_args!("{start:#x}+{len:#x}"),
                         marked_copy = copy.is_some_and(|c| c.marked()),
                         aliased = copy.is_some_and(|c| c.is_aliased()),
@@ -1673,13 +1710,16 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
                 found(x, y, 2, None);
             }
         }
+        for &at in &by_table {
+            found(at, at + page, 3, None);
+        }
         let marks = !set.marked.is_empty() && !planned.marks;
         VSTATS[V_HEAPS].fetch_add(heaps, Relaxed);
         if outside > 0 || marks {
             VSTATS[V_MISSED].fetch_add(1, Relaxed);
             VSTATS[V_MISSED_PAGES].fetch_add(outside, Relaxed);
             VSTATS[V_MISSED_MARKS].fetch_add(u64::from(marks), Relaxed);
-            for (at, n) in [(V_OUT_MARKED, kinds[0]), (V_OUT_DECLARED, kinds[1]), (V_OUT_LANDS, kinds[2])] {
+            for (at, n) in [(V_OUT_MARKED, kinds[0]), (V_OUT_DECLARED, kinds[1]), (V_OUT_LANDS, kinds[2]), (V_OUT_TABLE, kinds[3])] {
                 VSTATS[at].fetch_add(n, Relaxed);
             }
             if V_MISSED_ALL.fetch_add(1, Relaxed) == 0 {
@@ -1750,7 +1790,8 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
          hand-over {:.2} (of {:.0} watched; must be 0), of them with bytes the landing took from the GPU {:.2}, \
          where the title wrote over those bytes {:.2} ({:.1} bytes; these end differently with the relay), with \
          GPU bytes no declared range keeps {:.2} (the relay's landing would drop them); (b) submissions that wrote \
-         outside what the relay planned {:.2} ({:.1} pages: {:.1} marked, {:.1} declared, {:.1} landed; {:.2} \
+         outside what the relay planned {:.2} ({:.1} pages: {:.1} marked, {:.1} declared, {:.1} landed, {:.1} by page \
+         table outside the programs' reach; {:.2} \
          marked with no marks planned; must be 0), pages the plan covers only through the heaps' unordered copies \
          {:.1}; pages landed outside the write set {:.1} (must be 0); finishes not paired with a plan {:.2}; value \
          waits the relay meets ahead by a pending value {:.1}, of them found otherwise after the finish {:.2} (must be 0); \
@@ -1772,6 +1813,7 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
         s[V_OUT_MARKED],
         s[V_OUT_DECLARED],
         s[V_OUT_LANDS],
+        s[V_OUT_TABLE],
         s[V_MISSED_MARKS],
         s[V_HEAPS],
         outside,

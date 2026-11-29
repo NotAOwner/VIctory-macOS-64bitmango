@@ -1357,6 +1357,9 @@ impl Host {
                 None => plan.copies.push((copy.clone(), vec![range])),
             }
         };
+        // mac (title-memory programs, 30 November): per page table their
+        // reach (`crate::memory::reach`); `None` once a table is not found.
+        let mut programs: Option<Vec<std::sync::Arc<Vec<(usize, usize)>>>> = Some(Vec::new());
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
@@ -1369,9 +1372,17 @@ impl Host {
                         Some((_, list)) => list.push(*index),
                         None => slots.push((viewed.clone(), vec![*index])),
                     },
-                    Step::Memory(_) => {
+                    &Step::Memory(heap) => {
                         plan.memory = true;
                         plan.marks = true;
+                        match (programs.as_mut(), crate::memory::reach(heap)) {
+                            (Some(reach), Some(more)) => {
+                                if !reach.iter().any(|r| std::sync::Arc::ptr_eq(r, &more)) {
+                                    reach.push(more);
+                                }
+                            }
+                            _ => programs = None,
+                        }
                     }
                     Step::Heap(viewed) => {
                         if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
@@ -1439,6 +1450,9 @@ impl Host {
                 Some((_, list)) => list.extend(reach),
                 None => plan.copies.push((copy, reach)),
             }
+        }
+        if plan.memory {
+            plan.programs = programs;
         }
         if super::relay::verifying() {
             super::lander::join(&mut plan.declared, plan.lands.iter().copied());
@@ -3895,6 +3909,113 @@ mod tests {
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
+    }
+
+    /// mac (title-memory programs, 30 November): a list whose programs use
+    /// title memory plans what its page table maps (the copies the table
+    /// names, in whole pages), not every copy. In the air, a texture or a
+    /// title copy on memory no copy holds goes on without a wait (title
+    /// memory then as in the plain order); one on a copy the table names
+    /// waits for the landing, and so does every one with the table not
+    /// found (every copy, as before). verify2 counts a page written by page
+    /// table outside the reach as written outside the plan.
+    #[test]
+    fn relay_plans_title_memory_programs_by_the_pages_their_table_maps() {
+        use crate::host::lander::{Why, WriteSet, covers, touches, waits};
+        use crate::host::relay;
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let (p, q) = (crate::watch::tests::pool(4), crate::watch::tests::pool(2));
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let done = |copy: Option<std::sync::Arc<crate::shadow::Shadow>>| {
+            crate::shadow::unregister(p, p as u64);
+            drop(copy);
+            crate::watch::tests::free(p);
+            crate::watch::tests::free(q);
+        };
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            return done(None); // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        let Some(_map) = crate::memory::bind(&list, crate::memory::OURS) else {
+            return done(Some(copy)); // no page table here
+        };
+        // The table as the list's submission names it (its preparation).
+        crate::memory::prepare(crate::memory::OURS, |_, _, _| {});
+        list.close();
+        let plan_of = || Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        let plan = plan_of();
+        let reach = plan.programs.clone().expect("its table's reach");
+        assert!(plan.memory && plan.marks, "programs, which mark");
+        assert!(reach.iter().any(|r| covers(r, p, p + 4 * PAGE)), "the copy the table names, whole pages");
+        assert!(!reach.iter().any(|r| touches(r, q, q + 2 * PAGE)), "not memory no copy holds");
+        // verify2: a page by page table in the reach is inside the plan; one
+        // on memory no copy holds is outside.
+        let found = relay::verify_found();
+        relay::verify_give(u64::MAX - 4, &plan);
+        relay::verify_by_table([p + PAGE].into_iter());
+        relay::verify_landed(u64::MAX - 4, WriteSet::default(), Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1, "a page by page table in the reach: inside the plan");
+        relay::verify_give(u64::MAX - 3, &plan);
+        relay::verify_by_table([q].into_iter());
+        relay::verify_landed(u64::MAX - 3, WriteSet::default(), Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1 + 1, "a page by page table outside it: outside (verify2's (b))");
+        // In the air: on memory no copy holds no wait, title memory as in the
+        // plain order; on the copy, or with the table not found, a wait for
+        // the landing, counted.
+        let src = [0x5au8; 64];
+        for texture in [true, false] {
+            let why = if texture { Why::Texture } else { Why::Copy };
+            for (at, known, waits_for_it) in [(q + 0x100, true, false), (p + 2 * PAGE, true, true), (q + 0x100, false, true)] {
+                let mut plan = plan_of();
+                if !known {
+                    plan.programs = None;
+                }
+                let before = waits(why);
+                let seq = relay::fly(u64::MAX, plan);
+                let landing = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    relay::land_by_hand(seq);
+                });
+                let started = Instant::now();
+                if texture {
+                    relay::textures([(at, 64)].into_iter());
+                } else {
+                    relay::title_copy(at, src.as_ptr() as usize, 64, false);
+                    // SAFETY: our pools, 64 bytes inside.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), at as *mut u8, 64) };
+                }
+                let waited = started.elapsed() >= Duration::from_millis(100);
+                let counted = waits(why) > before;
+                landing.join().unwrap();
+                assert_eq!((waited, counted), (waits_for_it, waits_for_it), "texture {texture}, at {at:#x}, table found {known}");
+                if !texture {
+                    // SAFETY: as above.
+                    let now = unsafe { std::slice::from_raw_parts(at as *const u8, 64) };
+                    assert_eq!(now, &src[..], "title memory as in the plain order");
+                }
+            }
+        }
+        drop(plan);
+        drop(list);
+        done(Some(copy));
+    }
+
+    /// mac (30 November): past `most`, ranges are joined across their
+    /// smallest gaps, and the largest holes stay.
+    #[test]
+    fn relay_joins_a_reach_across_its_smallest_gaps() {
+        let mut r = vec![(0, 10), (12, 20), (100, 110), (111, 120), (1000, 1010)];
+        crate::host::relay::join_most(&mut r, 3);
+        assert_eq!(r, vec![(0, 20), (100, 120), (1000, 1010)]);
+        let mut r = vec![(0, 1), (2, 3), (4, 5), (6, 7)];
+        crate::host::relay::join_most(&mut r, 2);
+        assert_eq!(r.len(), 2, "equal gaps: as many joined as due ({r:?})");
+        assert_eq!((r[0].0, r[1].1), (0, 7));
+        let mut r = vec![(0, 1), (5, 6)];
+        crate::host::relay::join_most(&mut r, 4);
+        assert_eq!(r, vec![(0, 1), (5, 6)], "within the count: unchanged");
     }
 
     /// mac (verify2, the brief's item 2): the landing merges the GPU's
