@@ -4597,10 +4597,11 @@ impl HostList {
                     if !marked {
                         batch.flush();
                     }
-                    // mac (`lander`): a copy's snapshot and pending ranges
-                    // are its own, not a submission's.
-                    lander::declare(shadow);
-                    shadow.writing(*address, *len, *marked);
+                    // mac (`lander`): a copy's snapshot and armed pages are
+                    // its own, not a submission's; its pending ranges are
+                    // counted per submission (`relay::declare`, `=2`).
+                    let by = lander::declare(shadow, *address, *len, *marked);
+                    shadow.writing_by(*address, *len, *marked, by);
                     continue;
                 }
                 // Brought up to date before the submission's lists were made.

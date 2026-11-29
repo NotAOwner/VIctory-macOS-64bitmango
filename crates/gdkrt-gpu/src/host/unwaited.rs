@@ -3265,6 +3265,8 @@ mod tests {
             });
         };
         let before = (waits(Why::Declare), waits(Why::Marks));
+        let declared = relay::declare_counts();
+        assert!(!cp.is_aliased(), "a copy that is not aliased (a snapshot per copy)");
         // Declared on the same copy.
         let first = std::sync::Arc::new(host.new_list().unwrap());
         first.defer_gpu_write(&cp, p, PAGE, false);
@@ -3279,6 +3281,8 @@ mod tests {
         settle(By::Signal);
         assert!(waits(Why::Declare) > before.0, "the declaration waited, counted");
         assert!(landed_first, "for the first's landing");
+        let now = relay::declare_counts();
+        assert!(now.1 > declared.1 && now.0 == declared.0, "counted as still waiting (not aliased), none gone ahead");
         // Marked writes on two copies, the GPU held 200 ms.
         let held = hold_queue(host, 200);
         let third = std::sync::Arc::new(host.new_list().unwrap());
@@ -3303,6 +3307,91 @@ mod tests {
         drop((cp, cq));
         crate::watch::tests::free(p);
         crate::watch::tests::free(q);
+    }
+
+    /// mac (`LANDER=2`, 30 November; after notmytempo shadow.rs
+    /// `Flights`): writes declared on an aliased copy by two flights in the
+    /// air at once (the same range, overlapping ranges, disjoint ranges) do
+    /// not wait (counted as gone ahead); a range stays pending until its last
+    /// declaring flight has landed (still pending after the first, free after
+    /// the second); the flights land in send order and leave title memory as
+    /// the plain order does. With verify2 the second declaration is counted
+    /// as one the relay lets go ahead, and no copy-back in the relay's order
+    /// finds its range released.
+    #[test]
+    fn relay_declarations_on_an_aliased_copy_go_ahead_and_are_held_per_flight() {
+        use crate::host::lander::{Why, waits};
+        use crate::watch::PAGE;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let Some((buffer, data)) = host.shared_buffer((4 * PAGE) as u64) else {
+            return; // no host GPU here
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        // Title memory is the buffer's own (aliased): its mapping.
+        let base = data as usize;
+        let copy = crate::shadow::Shadow::new_aliased(buffer, data, gpu, base as u64, (4 * PAGE) as u64);
+        crate::shadow::register_aliased(copy.clone());
+        let r = |from: usize, pages: usize| (base + from * PAGE, base + (from + pages) * PAGE);
+        // (first's range, second's range) in pages.
+        let cases = [(r(0, 2), r(0, 2)), (r(0, 2), r(1, 2)), (r(0, 1), r(2, 1))];
+        let run = |mode: u8, (one, two): ((usize, usize), (usize, usize))| {
+            // SAFETY: the buffer's mapping, ours.
+            unsafe { std::ptr::write_bytes(data, 0, 4 * PAGE) };
+            crate::host::lander::FORCED.store(mode, Relaxed);
+            let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let (declare, ahead, given) = (waits(Why::Declare), relay::declare_counts(), relay::ahead());
+            // Each landing writes 4 KiB of title memory, the second's over
+            // part of the first's.
+            let first = relay_list(host, base, vec![1; 4096], None, 100, &order, 1);
+            first.defer_gpu_write(&copy, one.0, one.1 - one.0, false);
+            first.close();
+            let back = host.execute_title(1, vec![first]);
+            // The GPU held: the second stays in the air after the first lands.
+            let held = (mode == 4).then(|| hold_queue(host, 700));
+            let second = relay_list(host, base + 2048, vec![2; 4096], None, 0, &order, 2);
+            second.defer_gpu_write(&copy, two.0, two.1 - two.0, false);
+            second.close();
+            let back2 = host.execute_title(1, vec![second]);
+            if mode == 4 {
+                assert_eq!(waits(Why::Declare), declare, "the declaration did not wait");
+                assert_eq!(relay::declare_counts().0, ahead.0 + 1, "counted as gone ahead");
+                assert!(relay::ahead() > given, "the second was given with the first in the air");
+                let started = Instant::now();
+                while !order.lock().unwrap().contains(&1) && started.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(*order.lock().unwrap(), vec![1], "the first landed, the second is held");
+                assert_eq!(copy.pending_count(two.0, two.1), 1, "the second's range is still pending");
+                if one != two {
+                    assert_eq!(copy.pending_count(one.0, one.1), 0, "the first's range is free");
+                }
+            }
+            if let Some(held) = held {
+                held.join().unwrap();
+            }
+            settle(By::Signal);
+            assert_eq!(*order.lock().unwrap(), vec![1, 2], "landed in send order");
+            assert_eq!(copy.pending_count(one.0, one.1) + copy.pending_count(two.0, two.1), 0, "free after the second");
+            drop((back, back2));
+            drop(take_done());
+            // SAFETY: as above.
+            unsafe { std::slice::from_raw_parts(data, 4 * PAGE) }.to_vec()
+        };
+        for case in cases {
+            let plain = run(1, case);
+            assert!(plain[..2048].iter().all(|&b| b == 1) && plain[2048..6144].iter().all(|&b| b == 2));
+            assert_eq!(run(4, case), plain, "with the relay: the plain order's title memory");
+            relay::verify_held_clear();
+            let (early, _) = (relay::verify_freed_early(), relay::verify_declare_counts());
+            assert_eq!(run(5, case), plain, "with verify2");
+            assert!(relay::verify_declare_counts().0 >= 1, "verify2: counted as one the relay lets go ahead");
+            assert_eq!(relay::verify_freed_early(), early, "verify2: no range found released early");
+        }
+        assert!(crate::shadow::unregister_aliased(base as u64));
     }
 
     /// mac (`LANDER=2`): a later part of a copy-order split is

@@ -663,17 +663,22 @@ pub(crate) fn textures(mut ranges: impl Iterator<Item = (usize, usize)>) {
 }
 
 /// A write declared on `copy` (`Shadow::writing`): waits if N writes it.
-pub(crate) fn declare(copy: &Arc<Shadow>) {
-    if mode() == Mode::Relay {
-        return super::relay::declare(copy);
+/// The number its pending range is counted for (`Shadow::writing_by`): 0
+/// but with the relay, which numbers the submission being prepared.
+pub(crate) fn declare(copy: &Arc<Shadow>, address: usize, len: usize, marked: bool) -> u64 {
+    match mode() {
+        Mode::Relay => return super::relay::declare(copy, marked),
+        Mode::VerifyRelay => super::relay::verify_declare(copy, address, len, marked),
+        _ => {}
     }
     if !LANDING.load(Acquire) {
-        return;
+        return 0;
     }
     let hit = state().landing.as_ref().is_some_and(|l| l.index.contains_key(&(Arc::as_ptr(copy) as usize)));
     if hit {
         wait(Why::Declare);
     }
+    0
 }
 
 /// What a refresh of `[address, address + len)` of `copy` may do while N

@@ -26,10 +26,12 @@
 //!   that only reads a range a flight may write waits too, and a refresh
 //!   where the title wrote under a flight's writes waits (no byte merge).
 //!
-//! Per copy, at most one flight in the air has declared writes: a
-//! declaration on a copy a flight writes waits for it
-//! ([`Why::Declare`]), as snapshots and pending ranges are per copy
-//! (`crate::shadow::Shadow::writing`).
+//! Declared writes ([`declare`]): pending ranges are counted per flight
+//! (`crate::shadow::Shadow::writing_by`, from notmytempo `Flights`), so on an
+//! aliased copy several flights in the air may declare writes. On a copy
+//! that is not aliased (a snapshot or armed pages per copy, and a landing
+//! that writes the copy) a declaration still waits for the last flight that
+//! may write it ([`Why::Declare`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -773,14 +775,79 @@ pub(crate) fn textures(ranges: impl Iterator<Item = (usize, usize)>) {
     wait_for(Why::Texture, hit);
 }
 
-/// A write declared on `copy` (`Shadow::writing`): waits for a flight
-/// that writes it (snapshots and pending ranges are per copy).
-pub(crate) fn declare(copy: &Arc<Shadow>) {
-    if !in_air() {
-        return;
-    }
+/// mac (30 November): declarations on a copy a flight in the air may write
+/// (`f.everywhere` or in its plan), since the last line: gone ahead on an
+/// aliased copy (marked: it keeps nothing; else its pending range counted
+/// per flight), still waited on a copy that is not aliased (unmarked: a
+/// snapshot; marked: armed pages), and of those, the flight waited for had
+/// the copy only through the heaps' unordered views, or ran title-memory
+/// programs.
+static DECLARE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const D_AHEAD_MARKED: usize = 0;
+const D_AHEAD_COUNTED: usize = 1;
+const D_WAIT_SNAPSHOT: usize = 2;
+const D_WAIT_ARMED: usize = 3;
+const D_WAIT_HEAPS: usize = 4;
+const D_WAIT_EVERYWHERE: usize = 5;
+/// The same over the run (tests): gone ahead, still waited.
+static DECLARE_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether flight `f` has `copy` in its plan only through the heaps'
+/// unordered views (no declared, landed or marked range in it; before its
+/// look).
+fn heaps_only(f: &Flight, copy: &Shadow) -> bool {
+    let (start, len) = copy.range();
+    let (a, b) = (start as usize, (start + len) as usize);
+    let met = |kind: u8| f.plan.kinds.iter().any(|&(x, y, k)| k == kind && x < b && a < y);
+    !f.looked && met(KIND_HEAPS) && !met(KIND_DECLARED) && !met(KIND_MARKED)
+}
+
+/// A write declared on `copy` (`Shadow::writing_by`; `marked`: its writes
+/// are marked): the number of the submission being prepared (under the
+/// submission lock, the next flight's), for which its pending range is
+/// counted.
+///
+/// mac (30 November; after notmytempo shadow.rs `Flights::declare`,
+/// ryriiiigh): an aliased copy keeps no bytes for a landing (shaders write
+/// title memory itself) and its pending ranges are counted per flight, so a
+/// declaration there does not wait for a flight that writes the copy: the
+/// first flight's landing leaves the range declared for the second's, which
+/// tells the trackers in turn. A copy that is not aliased keeps a snapshot
+/// (`before`, the pieces compared) or armed pages per copy, and its landing
+/// writes the copy, which a later flight's shaders may be writing: there the
+/// declaration still waits for the last flight that may write the copy
+/// (counted apart by kind).
+pub(crate) fn declare(copy: &Arc<Shadow>, marked: bool) -> u64 {
     let key = Arc::as_ptr(copy) as usize;
-    wait_for(Why::Declare, |f| f.everywhere || f.index.contains_key(&key));
+    let (by, last) = {
+        let l = line();
+        let last = l
+            .flights
+            .iter()
+            .rev()
+            .find(|f| f.everywhere || f.index.contains_key(&key))
+            .map(|f| (f.seq, f.everywhere, heaps_only(f, copy)));
+        (l.given + 1, last)
+    };
+    let Some((seq, everywhere, heaps)) = last else { return by };
+    if copy.is_aliased() {
+        DECLARE[if marked { D_AHEAD_MARKED } else { D_AHEAD_COUNTED }].fetch_add(1, Relaxed);
+        DECLARE_ALL[0].fetch_add(1, Relaxed);
+        return by;
+    }
+    DECLARE[if marked { D_WAIT_ARMED } else { D_WAIT_SNAPSHOT }].fetch_add(1, Relaxed);
+    DECLARE[D_WAIT_HEAPS].fetch_add(u64::from(heaps), Relaxed);
+    DECLARE[D_WAIT_EVERYWHERE].fetch_add(u64::from(everywhere), Relaxed);
+    DECLARE_ALL[1].fetch_add(1, Relaxed);
+    wait_upto(Why::Declare, seq);
+    by
+}
+
+/// Tests: declarations gone ahead of a flight writing their copy, and those
+/// that still waited, over the run.
+#[cfg(test)]
+pub(crate) fn declare_counts() -> (u64, u64) {
+    (DECLARE_ALL[0].load(Relaxed), DECLARE_ALL[1].load(Relaxed))
 }
 
 /// A title-memory program's tables about to be rewritten in place
@@ -921,6 +988,7 @@ pub(crate) fn before_prepare(lists: &[usize]) {
 pub(crate) fn line_part(frames: f64) -> String {
     let f = frames.max(1.0);
     let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let d: Vec<u64> = DECLARE.iter().map(|a| a.swap(0, Relaxed)).collect();
     let given = s[GIVEN].max(1) as f64;
     // Peaks are kept until the next line.
     let l = line();
@@ -937,7 +1005,11 @@ pub(crate) fn line_part(frames: f64) -> String {
          what they met (its look done, title-memory programs, a declared range or land, a whole copy for a marked \
          write, the heaps' unordered views only): value waits {}, texture {}, title copy {}; {:.1} plans took the \
          heaps' unordered views in {:.2} ms; table slots looked up {:.1} in {:.2} ms, of them unordered views no list \
-         declared (the title wrote the slot after the draw; planned) {:.2}",
+         declared (the title wrote the slot after the draw; planned) {:.2}; \
+         writes declared on a copy a flight may write: {:.1} gone ahead (aliased; \
+         {:.1} marked, {:.1} counted per flight), {:.1} still waited (not aliased; {:.1} a snapshot, {:.1} armed \
+         pages; {:.1} for a flight with the copy only through the heaps' unordered views, {:.1} for title-memory \
+         programs)",
         s[GIVEN] as f64 / f,
         s[GIVEN_AHEAD] as f64 / f,
         s[AIR_SUM] as f64 / given,
@@ -964,6 +1036,14 @@ pub(crate) fn line_part(frames: f64) -> String {
         s[SLOTS] as f64 / f,
         s[SLOTS_NS] as f64 / 1e6 / f,
         s[SLOTS_CHANGED] as f64 / f,
+        (d[D_AHEAD_MARKED] + d[D_AHEAD_COUNTED]) as f64 / f,
+        d[D_AHEAD_MARKED] as f64 / f,
+        d[D_AHEAD_COUNTED] as f64 / f,
+        (d[D_WAIT_SNAPSHOT] + d[D_WAIT_ARMED]) as f64 / f,
+        d[D_WAIT_SNAPSHOT] as f64 / f,
+        d[D_WAIT_ARMED] as f64 / f,
+        d[D_WAIT_HEAPS] as f64 / f,
+        d[D_WAIT_EVERYWHERE] as f64 / f,
     )
 }
 
@@ -1058,17 +1138,50 @@ struct Verify {
     /// The words the plain landing's copy-backs took from the GPU, by page
     /// ([`verify_changed`]), until [`verify_landed`] takes them.
     changed: std::collections::BTreeMap<usize, Words>,
+    /// mac (30 November): the copies (`Arc` pointers) the last submission
+    /// given may write, and whether it runs title-memory programs: a
+    /// declaration on one of them would have waited before.
+    last: Vec<usize>,
+    last_everywhere: bool,
+    /// The relay's count of aliased pending ranges in its order
+    /// ([`verify_declare`], [`verify_released`]): per (copy, from, to), the
+    /// submissions holding it and the last; the copy-backs since the last
+    /// hand-over, released at the next (after its declarations, as the
+    /// relay lands them); the number of the declaring preparation, and
+    /// whether a copy-back came since its last declaration.
+    held: std::collections::BTreeMap<(usize, usize, usize), (u32, u64)>,
+    released: Vec<(usize, usize, usize)>,
+    preparing: u64,
+    released_since: bool,
 }
 
-static VERIFY: Mutex<Verify> =
-    Mutex::new(Verify { given: VecDeque::new(), watched: Vec::new(), changed: std::collections::BTreeMap::new() });
+static VERIFY: Mutex<Verify> = Mutex::new(Verify {
+    given: VecDeque::new(),
+    watched: Vec::new(),
+    changed: std::collections::BTreeMap::new(),
+    last: Vec::new(),
+    last_everywhere: false,
+    held: std::collections::BTreeMap::new(),
+    released: Vec::new(),
+    preparing: 0,
+    released_since: false,
+});
 
 fn verify() -> MutexGuard<'static, Verify> {
     VERIFY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Since the last line (`verify2`).
-static VSTATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static VSTATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+/// mac (30 November): declarations on a copy the last submission given may
+/// write that the relay lets go ahead (aliased) and that still wait; pages of
+/// aliased ranges a copy-back in the relay's order would find released
+/// already (its trackers not told, the only thing an aliased landing writes;
+/// must be 0).
+const V_DECLARE_AHEAD: usize = 18;
+const V_DECLARE_WAIT: usize = 19;
+const V_FREED_EARLY: usize = 20;
+static V_FREED_EARLY_ALL: AtomicU64 = AtomicU64::new(0);
 const V_GIVEN: usize = 0;
 /// Pages watched, and those the title wrote before the next hand-over.
 const V_WATCHED: usize = 1;
@@ -1117,8 +1230,100 @@ pub(crate) fn verify_give(value: u64, plan: &Plan) {
     let mut written = plan.lands.clone();
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let declared = plan.declared.clone();
-    verify().given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, marks: plan.marks });
+    let mut v = verify();
+    v.given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, marks: plan.marks });
+    v.last = plan.copies.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect();
+    v.last_everywhere = plan.memory;
+    // The copy-backs before this hand-over: with the relay they come after
+    // its declarations.
+    let mut early = 0u64;
+    for r in std::mem::take(&mut v.released) {
+        match v.held.get_mut(&r) {
+            Some((n, _)) if *n > 1 => *n -= 1,
+            Some(_) => {
+                v.held.remove(&r);
+            }
+            None => early += pages(r.1, r.2).count() as u64,
+        }
+    }
+    // Bounded (ranges no copy-back released).
+    if v.held.len() > 1 << 16 {
+        v.held.clear();
+    }
+    drop(v);
     VSTATS[V_GIVEN].fetch_add(1, Relaxed);
+    if early > 0 {
+        VSTATS[V_FREED_EARLY].fetch_add(early, Relaxed);
+        if V_FREED_EARLY_ALL.fetch_add(early, Relaxed) == 0 {
+            tracing::warn!(
+                pages = early,
+                "LANDER=verify2: an aliased range a copy-back in the relay's order finds released already"
+            );
+        }
+    }
+}
+
+/// `verify2`, from `lander::declare`: a write declared on `copy`. Counted
+/// where the last submission given may write the copy (the relay waited
+/// there before): gone ahead (aliased) or still waiting; an aliased unmarked
+/// range is counted as the relay counts it in its order (the declaring
+/// preparation once).
+pub(crate) fn verify_declare(copy: &Arc<Shadow>, address: usize, len: usize, marked: bool) {
+    let key = Arc::as_ptr(copy) as usize;
+    let mut v = verify();
+    if v.last_everywhere || v.last.contains(&key) {
+        VSTATS[if copy.is_aliased() { V_DECLARE_AHEAD } else { V_DECLARE_WAIT }].fetch_add(1, Relaxed);
+    }
+    if !copy.is_aliased() || marked {
+        return;
+    }
+    // A preparation's declarations come before its copy-backs: the first
+    // after a copy-back is the next preparation's.
+    if std::mem::take(&mut v.released_since) {
+        v.preparing += 1;
+    }
+    let by = v.preparing;
+    v.held
+        .entry((key, address, address + len))
+        .and_modify(|(n, last)| {
+            if *last != by {
+                *n += 1;
+                *last = by;
+            }
+        })
+        .or_insert((1, by));
+}
+
+/// `verify2`, from an aliased copy-back (`Shadow::copy_back_or_not`): the
+/// pending range `[from, to)` of copy `key` released; in the relay's order
+/// at the next hand-over.
+pub(crate) fn verify_released(key: usize, from: usize, to: usize) {
+    let mut v = verify();
+    v.released.push((key, from, to));
+    v.released_since = true;
+}
+
+/// `verify2`, tests: pages a copy-back in the relay's order found released
+/// already, over the run.
+#[cfg(test)]
+pub(crate) fn verify_freed_early() -> u64 {
+    V_FREED_EARLY_ALL.load(Relaxed)
+}
+
+/// `verify2`, tests: the relay-order counts emptied (what earlier tests left
+/// when they changed modes with ranges pending).
+#[cfg(test)]
+pub(crate) fn verify_held_clear() {
+    let mut v = verify();
+    v.held.clear();
+    v.released.clear();
+}
+
+/// `verify2`, tests: declarations the relay lets go ahead and that still
+/// wait, since the last line (taken).
+#[cfg(test)]
+pub(crate) fn verify_declare_counts() -> (u64, u64) {
+    (VSTATS[V_DECLARE_AHEAD].swap(0, Relaxed), VSTATS[V_DECLARE_WAIT].swap(0, Relaxed))
 }
 
 /// `verify2`, from the plain landing's copy-backs (`crate::shadow`): the
@@ -1408,7 +1613,10 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
          {:.1}; pages landed outside the write set {:.1} (must be 0); finishes not paired with a plan {:.2}; value \
          waits the relay meets ahead by a pending value {:.1}, of them found otherwise after the finish {:.2} (must be 0); \
          table slots the plans looked up {:.1} in {:.2} ms, of them unordered views no list declared (the title wrote \
-         the slot after the draw; planned) {:.2}",
+         the slot after the draw; planned) {:.2}; \
+         writes declared on a copy the last submission given may write: {:.1} the relay lets go ahead (aliased), {:.1} \
+         still wait (not aliased); pages of aliased ranges a copy-back in the relay's order finds released already \
+         {:.2} (their trackers not told; must be 0)",
         s[V_GIVEN],
         s[V_LANDING_NS] / 1e6,
         s[V_WRITTEN],
@@ -1431,6 +1639,9 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
         STATS[SLOTS].swap(0, Relaxed) as f64 / f,
         STATS[SLOTS_NS].swap(0, Relaxed) as f64 / 1e6 / f,
         STATS[SLOTS_CHANGED].swap(0, Relaxed) as f64 / f,
+        s[V_DECLARE_AHEAD],
+        s[V_DECLARE_WAIT],
+        s[V_FREED_EARLY],
     )
 }
 

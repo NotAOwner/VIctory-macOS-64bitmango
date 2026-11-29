@@ -128,7 +128,7 @@ impl Shadow {
             self.refresh_widened(start + from, start + to);
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.remove(&(address, address + len));
+        super::release_pending(&mut pending, (address, address + len));
         if pending.is_empty() {
             compared.clear();
             for (_, bytes) in segments.drain(..) {
