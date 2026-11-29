@@ -333,6 +333,8 @@ Per frame it adds two small dispatches after `CS_CacheScreenSpaceRadiance` (2,30
 
 Under Rosetta with D3DMetal, memory the title commits read-write with `XMemVirtualAlloc`, in whole 64 KiB pages, is pointed at the pages of a D3DMetal buffer with `mach_vm_remap` (#204). The GPU then reads and writes the title's own memory, so those buffers need no host copy, no copy-back after a submission that wrote them, and no refresh before one. A probe at start-up falls back to the copies if the remap does not work, and `ALIAS_BUFFERS=0` keeps the copies. On this line it is off unless `ALIAS_BUFFERS=1`, and it needs `COPY_ORDER=split` (refused otherwise, with a line that says why): title copies are made on the CPU before the GPU runs the submission, and in aliased memory only the split's cuts keep them behind the commands recorded before them. Here GPU writes into aliased memory mark the other trackers without opening their write guards, memory the title frees or decommits through the host and commits again is pointed back at its buffer, and the end of the frame line counts what took the zero-copy path against the copy path.
 
+Such a buffer is one host buffer of the region's length, which can exceed 512 MiB. Root views are raw views from a copy's first byte, and D3DMetal returns zeros for raw loads past a view's end, so under Wine raw views hold up to 2 GiB instead of D3D12's 2^27 elements (512 MiB). `RAW_VIEWS_512MIB=1` keeps the old size.
+
 ## Optional switches for slow storage, low memory and speed
 
 None of these changes the default. Each is read from the environment when the game starts, and all of them are tools for testers, so please post what you see on #131 or #135 when you try one.
@@ -364,3 +366,15 @@ None of these changes the default. Each is read from the environment when the ga
 | `ALPHA_LIGHT=0` or `<scale>` | Off by default. The ray-traced alpha light volume (32x16x64 R11G11B10_FLOAT, which lights the fog, glass, hair and particles) is cleared (`0`) or multiplied by the scale (`0.25`) by a small compute pass right after each dispatch of `CS_SpatialFilterAlpha`, the program that writes it last in a frame. Without a built BVH every alpha ray misses and takes the sky probe, so indoors the fog carries open-sky light as a bright veil. The volume is found at the program's table place (1, 24). Alpha surfaces lose that ambient light (all of it with `0`); the real fix is the BVH builder. `1` and `off` change nothing. Logged at start and at the first pass (`ALPHA_LIGHT: first pass ...`). |
 
 To find what the estimate costs on the GPU in a scene, `AMBIENT_PROBE=<n>` leaves its passes out in turn, each step for `n` frame lines: nothing, the gather, the creases' shade, the reflections' hold, the keeping, the raising, every pass. The estimate's line ends with the step the frame line above it was measured with (`probe (AMBIENT_PROBE) step 1 of 7: these frames were recorded without the gather ...`), so one run gives the frame line's GPU time with and without each part. The picture changes with the steps. Each pass is also named among its list's pipelines (`[ambient estimate: gather]` and so on), so a `slow host submission` or `slow host list` line says when a slow list holds one. In a diagnostics build with `GPU_TIMING=1` and `D3D12_DRED=1`, a slow list also logs `slow list commands by kind`, since GPU timestamps read 0 under D3DMetal.
+
+## Checks against your own copy of the Microsoft GDK
+
+If you have the GDK (with its Xbox parts), three checks compare our code with Microsoft's. They only read the SDK's files where you keep them. Never copy its headers or DLLs into the repository.
+
+```bash
+GDK=".../Microsoft GDK/261000"   # your own copy
+cargo xtask gdk-slots "$GDK/xbox/include/gen9/d3d12_xs.h"   # our D3D12.X method slots beside the header's
+export GDK_BIN="$GDK/GXDK/bin/Scarlett"
+tools/macos/test-wine.sh -p gdkrt-formats --test gdk_bcpack -- --ignored --nocapture   # BCPack.dll packs, we unpack
+tools/macos/test-wine.sh -p gdkrt-hle --test gdk_xg -- --ignored --nocapture           # xg_xs.dll layouts and tiling vs ours
+```

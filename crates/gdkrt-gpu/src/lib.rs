@@ -146,9 +146,14 @@ pub mod signature;
 // plain std, so its tests run everywhere.
 mod serial_clocks;
 mod mac_switches;
+mod memory_kinds;
+mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
+mod wait_probe;
+mod whole_changed;
+mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
@@ -227,6 +232,8 @@ pub use alias_physical::{
 };
 #[cfg(windows)]
 pub use physical_runs::gpu_mode as physical_gpu_mode;
+// mac: `MEMORY_KINDS`.
+pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,

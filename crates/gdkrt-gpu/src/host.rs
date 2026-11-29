@@ -2634,6 +2634,7 @@ impl Host {
                         if goes_back {
                             let written = shadow.copy_back(address, len);
                             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                            crate::memory_kinds::copied_back(address, written);
                         } else {
                             shadow.keep_writes(address, len);
                             crate::memory::note_withheld(len as u64);
@@ -2647,6 +2648,7 @@ impl Host {
                     if *goes_back {
                         let written = shadow.copy_back(address, len);
                         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                        crate::memory_kinds::copied_back(address, written);
                     } else {
                         shadow.keep_writes(address, len);
                         crate::memory::note_withheld(len as u64);
@@ -2660,6 +2662,7 @@ impl Host {
                 if *goes_back {
                     let written = shadow.copy_back(address, len);
                     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                    crate::memory_kinds::copied_back(address, written);
                 } else {
                     shadow.keep_writes(address, len);
                     crate::memory::note_withheld(len as u64);
@@ -4910,6 +4913,7 @@ impl Batch {
                     PREPARING[0].fetch_add(us, Ordering::Relaxed);
                     PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
                     REFRESH_CLOCK[2].fetch_add(us, Ordering::Relaxed);
+                    crate::memory_kinds::refreshed(from, copied, us);
                     total += copied;
                     let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                     let (_, have) = match self.current.entry(key) {
@@ -4950,6 +4954,7 @@ impl Batch {
                 PREPARING[0].fetch_add(us, Ordering::Relaxed);
                 PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
                 REFRESH_CLOCK[2].fetch_add(us, Ordering::Relaxed);
+                crate::memory_kinds::refreshed(from, copied, us);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                 // The copy's memory joins the index as its first range
@@ -5721,6 +5726,8 @@ impl Meter {
             // from gdkrt-macOS #419), always.
             let pieces = joined::frame_line(report_frames);
             let dropped = crate::draw::take_dropped() as f64 / report_frames;
+            // mac: the dropped ones by why, always.
+            let dropped_by = crate::draw::take_dropped_causes(report_frames);
             let indirect = crate::list::take_indirect() as f64 / report_frames;
             let [records, counted] =
                 crate::indirect::take_records().map(|n| n as f64 / report_frames);
@@ -5744,13 +5751,19 @@ impl Meter {
                  {hoists:.0} lists cut for them; {batched:.0} of them in {batches:.0} batches; \
                  {for_dispatches:.0} clamps of indirect dispatches, {dispatches_hoisted:.0} of them \
                  in the list before, {dispatch_hoists:.0} lists cut at one, {dispatches_batched:.0} \
-                 batched){zero_copy}{guards}{epoch}{snapshots}{flushes}{pieces}{refresh_clock}{marked}{ab}",
+                 batched){dropped_by}{zero_copy}{guards}{epoch}{snapshots}{flushes}{pieces}{refresh_clock}{marked}{ab}",
                  making = crate::pipeline::making(),
                  ab = crate::ab::label().map_or(String::new(), |side| format!("; ab={side}"))
             );
             unwaited::log(report_frames);
             // mac: the serial path's parts and waits, always.
             crate::serial_clocks::log(report_frames);
+            // mac: `WAIT_PROBE` and `MEMORY_KINDS` (nothing without them).
+            crate::wait_probe::log(report_frames);
+            crate::memory_kinds::log(report_frames);
+            // mac: `WHOLE_CHANGED` (nothing without it).
+            crate::whole_changed::log(report_frames);
+            crate::hot_pages::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

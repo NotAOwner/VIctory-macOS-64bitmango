@@ -1541,6 +1541,7 @@ impl Shadow {
         for (a, b) in t.untracked(from, to).into_iter().filter(|_| !early) {
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
+            self.note_whole(a, b);
             copied += self.copy(a, b);
             sync_before(a, b);
             #[cfg(feature = "diagnostics")]
@@ -1589,6 +1590,7 @@ impl Shadow {
     fn update_untracked(&self, from: usize, to: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        self.note_whole(from, to);
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         {
@@ -1673,12 +1675,33 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// mac: before `[from, to)` is copied whole, what of it changed since
+    /// its last copy (`WHOLE_CHANGED`; one load without it).
+    fn note_whole(&self, from: usize, to: usize) {
+        if !crate::whole_changed::on() {
+            return;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        // SAFETY: inside the mapping; only read here.
+        let ours = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
+        crate::whole_changed::note(ours, |buf| crate::host::read_into(from as *const u8, buf));
+    }
+
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // mac: timed by the kind of memory (`MEMORY_KINDS`).
+        let timed = crate::memory_kinds::on().then(std::time::Instant::now);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        if let Some(t) = timed {
+            crate::memory_kinds::copied(from, to - from, t.elapsed().as_micros() as u64);
+        }
         if self.has_widened.load(Ordering::Acquire) {
             self.refresh_widened(from, to);
         }
@@ -4058,8 +4081,14 @@ pub(crate) mod tests {
 
     /// A write through a distinct exact shadow patches the touched bytes of
     /// a widened element even when that shadow does not hold all 12 bytes.
+    /// The widened-view tests make shadows of the same title addresses
+    /// (from 0x1000), which the crate's widened views find by address: run
+    /// in parallel, one test's shadows were patched into another's.
+    static WIDENED_AT_0X1000: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn widened_views_patch_partial_elements_from_another_shadow() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         if host().is_none() {
             return; // no host GPU here
         }
@@ -4107,6 +4136,7 @@ pub(crate) mod tests {
     /// barriers instead of resetting earlier widened-only bytes.
     #[test]
     fn widened_views_compose_patches_across_barriers() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         use windows::core::Interface;
 
         if host().is_none() {
@@ -4368,6 +4398,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// back the direct source root SRV; it must use the composed patch path.
     #[test]
     fn widened_views_patch_an_aligned_later_shadow() {
+        let _alone = WIDENED_AT_0X1000.lock().unwrap_or_else(|e| e.into_inner());
         if host().is_none() {
             return;
         }

@@ -246,6 +246,14 @@ extern "system" fn node_count(_: This) -> u32 {
 /// confirms these slots gate it. (Init still stops later, at `+0x247a098`,
 /// where the title wants a real object of that IID — not null and not the
 /// device — so this is a probe, not a fix.)
+///
+/// The console SDK's header (`cargo xtask gdk-slots`) names the three:
+/// 0x1b8 `CreateDerivedGraphicsPipelineStateX` `(base pipeline, count,
+/// state records, iid, out)`, 0x1c8 `DeserializeGraphicsPipelineStateX`
+/// and 0x218 `DeserializeComputePipelineStateX`, and the IID is the
+/// pipeline state's (`pipeline::PIPELINE_IIDS[0]`). So the object the
+/// title wants is a pipeline: a variant of one it has, or one rebuilt from
+/// a serialized blob.
 extern "system" fn query_feature_x(
     _this: This,
     _a: usize,
@@ -262,6 +270,24 @@ extern "system" fn query_feature_x(
     }
     let _ = out;
     E_NOTIMPL
+}
+
+/// mac: [`query_feature_x`] by slot, counted (`SYNC_CENSUS`).
+extern "system" fn derived_pipeline_x(this: This, a: usize, iid: *const Iid, out: *mut usize) -> HRESULT {
+    crate::sync_census::note(crate::sync_census::Site::DeviceQuery, 0x1b8, 0, 0, 0);
+    query_feature_x(this, a, iid, out)
+}
+
+/// See [`derived_pipeline_x`].
+extern "system" fn deserialize_graphics_x(this: This, a: usize, iid: *const Iid, out: *mut usize) -> HRESULT {
+    crate::sync_census::note(crate::sync_census::Site::DeviceQuery, 0x1c8, 0, 0, 0);
+    query_feature_x(this, a, iid, out)
+}
+
+/// See [`derived_pipeline_x`].
+extern "system" fn deserialize_compute_x(this: This, a: usize, iid: *const Iid, out: *mut usize) -> HRESULT {
+    crate::sync_census::note(crate::sync_census::Site::DeviceQuery, 0x218, 0, 0, 0);
+    query_feature_x(this, a, iid, out)
 }
 
 /// Whether `STUB_DEVICE_QUERY` is set (read once).
@@ -457,9 +483,9 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[55] = query_feature_x as *const (); // 0x1b8 (diagnostics probe, see fn)
-    f[57] = query_feature_x as *const (); // 0x1c8 (diagnostics probe, see fn)
-    f[67] = query_feature_x as *const (); // 0x218 (diagnostics probe, see fn)
+    f[55] = derived_pipeline_x as *const (); // 0x1b8 (diagnostics probe, see query_feature_x)
+    f[57] = deserialize_graphics_x as *const (); // 0x1c8 (as 0x1b8)
+    f[67] = deserialize_compute_x as *const (); // 0x218 (as 0x1b8)
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
     f[69] = object::ignore as *const (); // 0x228 debug error filter

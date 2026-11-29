@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod gdk_slots;
 mod policy;
 mod wide_stores;
 
@@ -33,6 +34,12 @@ enum Cmd {
         /// The mapped title image in gdkrt's cache (`images/gdkrt-image-<hash>.dll`).
         image: PathBuf,
     },
+    /// Our D3D12.X method tables beside the console SDK's (local only):
+    /// `cargo xtask gdk-slots <GDK>/xbox/include/gen9/d3d12_xs.h`.
+    GdkSlots {
+        /// The header from your own copy of the Microsoft GDK.
+        header: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -40,6 +47,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::WideStores { image } => wide_stores::run(&image),
+        Cmd::GdkSlots { header } => gdk_slots::run(&root, &header),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

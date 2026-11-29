@@ -458,7 +458,8 @@ pub(crate) struct Plane {
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Execute2, flags, u32::from(token != 0), 0, 0);
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
@@ -467,9 +468,11 @@ extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
-    _bottom: *const u8,
-    _top: *const u8,
+    bottom: *const crate::sync_census::SyncParams,
+    top: *const crate::sync_census::SyncParams,
 ) -> HRESULT {
+    crate::sync_census::note_params(crate::sync_census::Site::Signal2Bottom, bottom);
+    crate::sync_census::note_params(crate::sync_census::Site::Signal2Top, top);
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers.
@@ -949,14 +952,25 @@ const PAGE: u64 = 64 << 10;
 ///
 /// shortcut: done ahead of work the queue still holds (counted in the frame
 /// line); queue it as an item like Signal if that count is not 0.
+///
+/// The flags (the console SDK's header, `cargo xtask gdk-slots`) are 1 "no
+/// hazard" and 2 "2 MiB pages". shortcut: pages are taken as 64 KiB
+/// whatever the flags say; a title that passes 2 is logged once, as its
+/// ranges would then map a 32nd of what it asks.
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
+    if flags & 2 != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(flags, "page mappings in 2 MiB pages, mapped as 64 KiB ones")
+        });
+    }
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
@@ -970,7 +984,18 @@ extern "system" fn copy_page_mappings(
     // The queue's work before it has run: what it owes title memory goes
     // where the pages still are.
     #[cfg(windows)]
-    unwaited::settle(unwaited::By::Mapping);
+    {
+        // mac: the flags, and the settle's time (`SYNC_CENSUS`).
+        let held = crate::sync_census::on() && held().holds_work(this as usize);
+        let started = std::time::Instant::now();
+        unwaited::settle(unwaited::By::Mapping);
+        crate::sync_census::note_us(
+            crate::sync_census::Site::PageMappings,
+            flags,
+            held.into(),
+            started.elapsed().as_micros() as u64,
+        );
+    }
     #[cfg(not(windows))]
     let _ = this;
     let batches = (count > 0).then(|| {
@@ -1047,8 +1072,11 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// 48 slots: the newest console SDK's queue has 38 (`cargo xtask
+/// gdk-slots`), and a call past the table's end would jump into whatever
+/// follows it instead of logging.
+const fn queue_table(newer: bool) -> [*const (); 48] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 48>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1058,8 +1086,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<48> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<48> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {

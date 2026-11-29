@@ -188,6 +188,48 @@ pub(crate) fn take_dropped() -> u64 {
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// mac: why each of [`DROPPED`] was not run.
+#[derive(Clone, Copy)]
+enum Cause {
+    /// Its pipeline is left out (`SKIP_PIPELINES`, diagnostics).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    Skipped,
+    /// A dispatch of the BVH builder, which runs whole or not at all.
+    HeldBack,
+    /// A builder dispatch counted in threads whose form is refused.
+    FormMissing,
+    /// A dispatch with no host pipeline.
+    NoPipeline,
+    /// A dispatch whose bind failed.
+    BindFailed,
+    /// A draw or mesh dispatch that did not run (no host pipeline, or its
+    /// bind failed).
+    DrawNotRun,
+}
+const CAUSES: usize = 6;
+static DROPPED_BY: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
+
+/// Counts one dropped draw or dispatch, and why.
+fn drop_for(cause: Cause) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    DROPPED_BY[cause as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// mac: the frame line's split of the dropped draws and dispatches by why
+/// (`frames` since the last line), empty when none were.
+pub(crate) fn take_dropped_causes(frames: f64) -> String {
+    let n = DROPPED_BY.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if n.iter().all(|&x| x == 0.0) {
+        return String::new();
+    }
+    let [skipped, held, form, none, bind, draws] = n;
+    format!(
+        "; dropped by why: {held:.0} BVH builder dispatches held back, {form:.0} builder dispatches without their form, \
+         {none:.0} dispatches without a host pipeline, {bind:.0} dispatch binds failed, {draws:.0} draws and mesh dispatches not run, \
+         {skipped:.0} of skipped pipelines"
+    )
+}
+
 /// Marks the last traced draw as not run on the host, counts it by why
 /// (the reason [`not_run`] gave, if its pipeline has a host one) and notes
 /// it in the list (diagnostics).
@@ -1325,7 +1367,7 @@ impl State {
     pub(crate) fn dispatch_x(&mut self, list: &HostList, mut x: u32, mut y: u32, mut z: u32, flags: u32) {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::Skipped);
             dropped(list, self.pipeline, "dispatch");
             return;
         }
@@ -1333,7 +1375,7 @@ impl State {
         // (`pipeline::builder`).
         if crate::pipeline::held_back(self.pipeline as This) {
             once!("a dispatch of the BVH builder held back");
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::HeldBack);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "dispatch");
             return;
@@ -1366,7 +1408,7 @@ impl State {
                 }
                 crate::pipeline::Counted::Missing(why) => {
                     crate::pipeline::stop_builder(why);
-                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    drop_for(Cause::FormMissing);
                     return;
                 }
             }
@@ -1378,7 +1420,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::NoPipeline);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "dispatch");
             return;
@@ -1393,7 +1435,7 @@ impl State {
         let bound = self.bind(list, p, true);
         self.thread_counts = [0; 3];
         if !bound {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::BindFailed);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "dispatch");
             return;
@@ -1653,7 +1695,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::DrawNotRun);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "mesh");
         }
@@ -2109,7 +2151,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::DrawNotRun);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "draw");
         }
@@ -2204,7 +2246,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Cause::DrawNotRun);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "indexed");
         }

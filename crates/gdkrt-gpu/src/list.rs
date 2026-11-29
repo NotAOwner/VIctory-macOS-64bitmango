@@ -1354,6 +1354,8 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// the counts are threads, not groups, where the pipeline has a form for
 /// that (`draw::State::dispatch_x`).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    // mac: `SYNC_CENSUS`.
+    crate::sync_census::note(crate::sync_census::Site::DispatchX, flags, 0, 0, 0);
     #[cfg(windows)]
     state::dispatch_x(this, x, y, z, flags);
     #[cfg(not(windows))]
@@ -1451,6 +1453,17 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
     let _ = this;
 }
 
+/// [`sync`] at the top and at the bottom of the pipe, apart so that
+/// `SYNC_CENSUS` can tell them apart.
+extern "system" fn sync_top(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    crate::sync_census::note(crate::sync_census::Site::SyncTop, flags, control, address, size);
+    sync(this, flags, control, address, size);
+}
+extern "system" fn sync_bottom(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    crate::sync_census::note(crate::sync_census::Site::SyncBottom, flags, control, address, size);
+    sync(this, flags, control, address, size);
+}
+
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
@@ -1461,13 +1474,12 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// owns until it is reset, which the CPU writes and the GPU reads at the
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+/// `E_NOTIMPL` as a pointer). Both arguments are 32-bit (the console SDK's
+/// `AllocateFromCommandAllocatorX`, `cargo xtask gdk-slots`): the high
+/// halves of their registers are whatever the caller left there.
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1603,17 +1615,22 @@ extern "system" fn depth_order(this: This, first: u64, second: u64) {
     }
 }
 
-/// Newer lists' 0x470 `(u64)`: ignored (see [`NEWER_METHODS`]). mac: its
-/// argument logged with `DEPTH_TOUCH_LOG=1` (`crate::depth_touch`),
-/// and counted with `MASK_COUNT=1` (`crate::mask_count`: the title's
-/// sample mask).
+/// `OMSetSampleMaskX(mask)`, 0x470 in newer lists (the console SDK's
+/// name): a sample mask over a quad of pixels. shortcut: ignored (every
+/// sample written; see [`NEWER_METHODS`]). mac: its argument logged with
+/// `DEPTH_TOUCH_LOG=1` (`crate::depth_touch`), counted per list
+/// with the draws under it with `MASK_COUNT=1` (`crate::mask_count`),
+/// and masks that leave samples out counted with `SYNC_CENSUS=1`.
 #[inline(never)]
-extern "system" fn method_470(this: This, value: u64) {
+extern "system" fn sample_mask_x(this: This, mask: u64) {
     if crate::mask_count::on() {
-        crate::mask_count::mask(this, value);
+        crate::mask_count::mask(this, mask);
     }
     if crate::depth_touch::on() {
-        crate::depth_touch::raw(crate::depth_touch::Kind::Method470, this, value, 0);
+        crate::depth_touch::raw(crate::depth_touch::Kind::Method470, this, mask, 0);
+    }
+    if mask != u64::MAX {
+        crate::sync_census::note(crate::sync_census::Site::SampleMask, mask as u32, (mask >> 32) as u32, 0, 0);
     }
 }
 
@@ -2033,10 +2050,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Write32, flush, flags, 0, 0);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
 }
-pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Write64, flush, flags, 0, 0);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2131,8 +2150,8 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
     (98, state::dispatch_mesh_x as *const ()),      // 0x310
     (99, driver_hint as *const ()),                 // 0x318
     // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_top as *const ()),
+    (130, sync_bottom as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 
@@ -2150,11 +2169,12 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from the title's state flush: the console SDK's header
+/// names it `OMSetSampleMaskX`, a sample mask over a quad of pixels
+/// (`cargo xtask gdk-slots`). shortcut: ignored, so every sample is
+/// written; that is wrong only for a mask that leaves some out.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, method_470 as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2965,6 +2985,15 @@ void main(uint3 g : SV_GroupID) {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
+        // A caller passing 32-bit arguments leaves the registers' high
+        // halves as they were: they are not part of the size or alignment.
+        // SAFETY: on x64 a u32 argument takes the whole register, so this is
+        // how a caller with stale high halves reaches the function.
+        let narrow: extern "system" fn(This, u32, u32) -> *mut u8 = allocate_upload;
+        let dirty: extern "system" fn(This, u64, u64) -> *mut u8 =
+            unsafe { std::mem::transmute(narrow) };
+        let q = dirty(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100);
+        assert!(!q.is_null() && (q as usize).is_multiple_of(0x100));
         assert_eq!(reset(list, allocator, null), S_OK);
         assert!(
             // SAFETY: the list is ours.
