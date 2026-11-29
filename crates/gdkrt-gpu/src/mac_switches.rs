@@ -582,6 +582,61 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
     bits.is_some_and(|b: u32| b & 64 != 0)
 }
 
+/// The clean-up passes over each translated module
+/// (`gdkrt_shader::emit::Options::shader_clean`; from notmytempo's
+/// `emit/bitcode/opt.rs`): `SHADER_CLEAN=1` turns them on, every
+/// pass unless `SHADER_CLEAN_PASSES` names some (a mask of
+/// `gdkrt_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
+/// 2 constants and identities, 4 one instruction for one value, 8 what a
+/// branch taken says, 16 one read for one place within a block). Off by
+/// default. Exact: fewer instructions, the same results. It changes every
+/// translation, so the first run with it translates every program again.
+pub(crate) fn shader_clean() -> u32 {
+    static PASSES: OnceLock<u32> = OnceLock::new();
+    *PASSES.get_or_init(|| {
+        let on = std::env::var("SHADER_CLEAN").ok();
+        let passes = std::env::var("SHADER_CLEAN_PASSES").ok();
+        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        if passes != 0 {
+            tracing::info!(passes, "SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
+        }
+        passes
+    })
+}
+
+/// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
+/// first is `1`, every pass unless the second is a number.
+fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
+    if on.map(str::trim) != Some("1") {
+        return 0;
+    }
+    let all = gdkrt_shader::emit::clean::ALL;
+    let mask = passes.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    });
+    mask.map_or(all, |m: u32| m & all)
+}
+
+#[cfg(test)]
+mod shader_clean_tests {
+    use super::shader_clean_passes;
+
+    #[test]
+    fn the_clean_up_switch_is_off_or_names_its_passes() {
+        let all = gdkrt_shader::emit::clean::ALL;
+        assert_eq!(shader_clean_passes(None, None), 0);
+        assert_eq!(shader_clean_passes(Some("0"), Some("31")), 0);
+        assert_eq!(shader_clean_passes(Some("on"), None), 0);
+        assert_eq!(shader_clean_passes(Some(" 1 "), None), all);
+        assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
+        assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
+        assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
+        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
+        assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
+    }
+}
+
 #[cfg(test)]
 mod wide_load_tests {
     use super::shader_opt_wide;

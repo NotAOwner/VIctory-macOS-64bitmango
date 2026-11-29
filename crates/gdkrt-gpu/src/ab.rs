@@ -58,7 +58,7 @@ pub(crate) const SWITCHES: [&str; 18] = [
 pub(crate) const NOTHING: &str = "none";
 
 /// Switches asked for often that a toggle cannot flip, and why.
-const REFUSED: [(&str, &str); 6] = [
+const REFUSED: [(&str, &str); 7] = [
     (
         "ASYNC_",
         "the async set (cached by several dependents, a thread started once)",
@@ -81,6 +81,10 @@ const REFUSED: [(&str, &str); 6] = [
     ),
     (
         "BVH_",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "SHADER_CLEAN",
         "it changes shader translation (separate runs, in blocks)",
     ),
 ];
