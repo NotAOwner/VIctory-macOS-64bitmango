@@ -1274,6 +1274,14 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // macOS port: `HOST_PADS=0` leaves every XInput slot empty, so
+            // only the keyboard's stand-in pad exists (bench runs: a controller
+            // waking over Bluetooth took over from the scripted keys and paused
+            // The title, queue89 29 Nov).
+            static HOST_PADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*HOST_PADS.get_or_init(|| std::env::var("HOST_PADS").as_deref() != Ok("0")) {
+                return self.rearm.pad(slot, Some(None), now());
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 self.watch.pad(slot, None, now());
                 return self.rearm.pad(slot, Some(None), now());
