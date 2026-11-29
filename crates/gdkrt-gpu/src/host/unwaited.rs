@@ -1311,22 +1311,34 @@ impl Host {
             ..Default::default()
         };
         let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
+        let mut marked_reach: super::relay::ByCopy = Vec::new();
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
                 match step {
                     Step::GpuWrite(copy, at, n, marked, _) => {
                         plan.marks |= *marked;
-                        // Marked writes may be anywhere in the copy until the
-                        // look reads the marks.
-                        let range = if *marked {
-                            let (start, len) = copy.range();
-                            (start as usize, (start + len) as usize)
-                        } else {
-                            (*at, at + n)
-                        };
-                        let kind = if *marked { super::relay::KIND_MARKED } else { super::relay::KIND_DECLARED };
-                        plan.kinds.push((range.0, range.1, kind));
+                        // mac (the marked-write plan, 29 November): until the
+                        // look reads the marks, what a marked write reaches:
+                        // its view's range (a view's mark entry names the
+                        // pages of the bytes written through it from its
+                        // first byte, `Shadow::mark_entry`), in the whole
+                        // pages the marks name, cut to the copy. The copy
+                        // whole before: on the console textures and buffers
+                        // share memory, and the texture and title-copy gates
+                        // met it far from the write. verify2's (b) counts a
+                        // marked page outside it.
+                        if *marked {
+                            let (from, len) = copy.page_range(*at as u64, *n as u64);
+                            let range = (from as usize, (from + len) as usize);
+                            match marked_reach.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                                Some((_, list)) => list.push(range),
+                                None => marked_reach.push((copy.clone(), vec![range])),
+                            }
+                            continue;
+                        }
+                        let range = (*at, at + n);
+                        plan.kinds.push((range.0, range.1, super::relay::KIND_DECLARED));
                         match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
                             Some((_, list)) => list.push(range),
                             None => plan.copies.push((copy.clone(), vec![range])),
@@ -1358,6 +1370,22 @@ impl Host {
                 };
                 (at, value, n)
             }));
+        }
+        // Per copy: the marked writes' pages joined, their hull past
+        // `MARKED_MOST` ranges (as `crate::bindless::written_reach`). A copy
+        // whose writes reach nothing stays planned (a declaration on it
+        // waits, `super::relay::declare`).
+        const MARKED_MOST: usize = 4096;
+        for (copy, mut reach) in marked_reach {
+            super::lander::join(&mut reach, std::iter::empty());
+            if reach.len() > MARKED_MOST {
+                reach = vec![(reach[0].0, reach[reach.len() - 1].1)];
+            }
+            plan.kinds.extend(reach.iter().map(|&(a, b)| (a, b, super::relay::KIND_MARKED)));
+            match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, &copy)) {
+                Some((_, list)) => list.extend(reach),
+                None => plan.copies.push((copy, reach)),
+            }
         }
         if super::relay::verifying() {
             super::lander::join(&mut plan.declared, plan.lands.iter().copied());
@@ -3311,6 +3339,95 @@ mod tests {
             assert!(waited >= Duration::from_millis(100) && waits(Why::Texture) > before, "a wait on the page it reaches");
         }
         viewed.set_seen(0, None);
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (the marked-write plan, 29 November): until the look, a marked
+    /// write is planned by its declared range in whole pages, cut to its
+    /// copy (two writes in one page: that page), no longer the copy whole.
+    /// In the air, a texture or a title copy in the same copy beside those
+    /// pages goes on without a wait; one in them waits for the landing.
+    /// verify2 counts a marked page beside them as written outside the plan.
+    #[test]
+    fn relay_plans_a_marked_write_by_its_pages_not_its_copy() {
+        use crate::host::lander::{Why, WriteSet, waits};
+        use crate::host::relay::{self, KIND_MARKED};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let mut lists = Vec::new();
+        let mut plan_of = || {
+            let list = std::sync::Arc::new(host.new_list().unwrap());
+            list.defer_gpu_write(&copy, p + PAGE + 0x100, 0x200, true);
+            list.defer_gpu_write(&copy, p + PAGE + 0x8000, 0x100, true);
+            list.close();
+            let plan = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+            lists.push(list);
+            plan
+        };
+        let plan = plan_of();
+        assert!(
+            plan.copies.iter().any(|(c, l)| std::sync::Arc::ptr_eq(c, &copy) && l == &[(p + PAGE, p + 2 * PAGE)]),
+            "of the copy, the page the two marked writes reach: {:x?}",
+            plan.copies.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(plan.kinds, vec![(p + PAGE, p + 2 * PAGE, KIND_MARKED)], "planned as a marked write");
+        assert!(plan.marks, "its marks");
+        // verify2: a marked page there is inside the plan (declared, not
+        // through the heaps); one beside it, in the same copy, is outside.
+        let found = relay::verify_found();
+        relay::verify_heaps();
+        relay::verify_give(u64::MAX - 4, &plan);
+        let mut set = WriteSet::default();
+        set.marked_page(&copy, p + PAGE);
+        relay::verify_landed(u64::MAX - 4, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1, "a marked page the write reaches: inside the plan");
+        assert_eq!(relay::verify_heaps(), 0, "covered by the marked write, not the heaps");
+        relay::verify_give(u64::MAX - 3, &plan);
+        let mut set = WriteSet::default();
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 3, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1 + 1, "a marked page beside what it reaches: outside (verify2's (b))");
+        // In the air: beside the write's page no wait (with the copy whole
+        // both waited); in it, each waits for the landing.
+        let src = [0u8; 64];
+        let src = src.as_ptr() as usize;
+        for texture in [true, false] {
+            let why = if texture { Why::Texture } else { Why::Copy };
+            let before = (waits(Why::Texture), waits(Why::Copy), waits(Why::ReadOnly));
+            let seq = relay::fly(u64::MAX, plan_of());
+            let started = Instant::now();
+            relay::textures([(p + 3 * PAGE, 64)].into_iter());
+            relay::title_copy(p + 2 * PAGE + 0x40, src, 64, false);
+            relay::title_copy(p, src, 64, false);
+            let quick = started.elapsed() < Duration::from_millis(60);
+            let unchanged = (waits(Why::Texture), waits(Why::Copy), waits(Why::ReadOnly)) == before;
+            let landing = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                relay::land_by_hand(seq);
+            });
+            let started = Instant::now();
+            if texture {
+                relay::textures([(p + PAGE + 0x80, 64)].into_iter());
+            } else {
+                relay::title_copy(p + 2 * PAGE - 0x40, src, 64, false);
+            }
+            let waited = started.elapsed();
+            landing.join().unwrap();
+            assert!(quick && unchanged, "no wait beside the marked write's page (texture {texture})");
+            let counted = waits(why) > if texture { before.0 } else { before.1 };
+            assert!(waited >= Duration::from_millis(100) && counted, "a wait in it, counted (texture {texture})");
+        }
+        drop(plan);
+        drop(lists);
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);

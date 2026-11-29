@@ -7,8 +7,8 @@
 //!
 //! - [`crate::host::Host::run`] gives submission N+1 to the GPU without
 //!   waiting for N. Each submission given joins a line of flights in send
-//!   order ([`fly`]), with what it may write (its declared ranges, whole
-//!   copies where its writes are marked, what its work for after and its
+//!   order ([`fly`]), with what it may write (its declared ranges, in whole
+//!   pages where its writes are marked, what its work for after and its
 //!   texture copy-backs land in; every copy if it runs title-memory
 //!   programs), what it reads through copies, and the Signals put behind
 //!   it.
@@ -82,7 +82,7 @@ pub(crate) struct Plan {
     /// It may set marks in the shared written-pages bitmaps (taken whole
     /// by a look, `crate::shadow::take_marks`).
     pub(crate) marks: bool,
-    /// Per copy, what its shaders may write (declared; whole copies where
+    /// Per copy, what its shaders may write (declared; in whole pages where
     /// marked).
     pub(crate) copies: ByCopy,
     /// Title memory its landing writes outside the copies.
@@ -104,7 +104,8 @@ pub(crate) struct Plan {
 
 /// [`Plan::kinds`]: a declared range or a land (the exact range).
 pub(crate) const KIND_DECLARED: u8 = 1;
-/// [`Plan::kinds`]: a whole copy for a marked declaration.
+/// [`Plan::kinds`]: a marked declaration, in whole pages (until 29
+/// November its whole copy; the `lander:` line keeps that name).
 pub(crate) const KIND_MARKED: u8 = 2;
 /// [`Plan::kinds`]: a whole copy the heaps' unordered views reach.
 pub(crate) const KIND_HEAPS: u8 = 3;
