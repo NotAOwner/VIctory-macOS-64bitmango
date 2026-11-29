@@ -4279,12 +4279,17 @@ impl HostList {
         // mac: each step timed by kind from its start to the next one's
         // (`crate::serial_clocks`), log only.
         let mut clock = crate::serial_clocks::Steps::new();
-        for step in &self.deferred().copies {
+        // mac: the slot steps, counted; with `SLOT_STEPS` looked up
+        // a chunk at a time (`crate::slot_steps`), the old way with a gate.
+        let mut slots = crate::slot_steps::Slots::new(gate.is_some());
+        let mut last: Option<(std::time::Instant, crate::serial_clocks::Step)> = None;
+        let deferred = self.deferred();
+        let steps = &deferred.copies;
+        for (at, step) in steps.iter().enumerate() {
             if let Some(gate) = gate.as_mut() {
                 gate(step);
             }
-            let started = std::time::Instant::now();
-            clock.step(started, {
+            let kind = {
                 use crate::serial_clocks::Step as S;
                 match step {
                     Step::Heap(_) => S::Heap,
@@ -4296,7 +4301,26 @@ impl HostList {
                     Step::Copy(..) | Step::Move(..) | Step::Fill(..) => S::Copy,
                     Step::Texture(..) => S::Texture,
                 }
-            });
+            };
+            // mac (`SLOT_STEPS`): a slot or refresh step after one of
+            // its kind reads no clock (it uses none but the kind's sum, the
+            // same either way).
+            let started = match last {
+                Some((from, was))
+                    if was as u8 == kind as u8
+                        && slots.batching()
+                        && !cfg!(feature = "diagnostics")
+                        && matches!(kind, crate::serial_clocks::Step::Slot | crate::serial_clocks::Step::Refresh) =>
+                {
+                    from
+                }
+                _ => {
+                    let now = std::time::Instant::now();
+                    clock.step(now, kind);
+                    now
+                }
+            };
+            last = Some((started, kind));
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(
                 started,
@@ -4360,7 +4384,7 @@ impl HostList {
                     if let Some((address, len)) = crate::bindless::slot_range(viewed, *index) {
                         batch.reads.read(address, len);
                     }
-                    crate::bindless::refresh_slot(viewed, *index, |s, a, l| batch.add(s, a, l));
+                    slots.step(at, viewed, *index, || slots_ahead(steps, at), |s, a, l| batch.add(s, a, l));
                     continue;
                 }
                 Step::Host(work) | Step::Own(work, ..) => {
@@ -4402,7 +4426,25 @@ impl HostList {
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         clock.end();
+        slots.end();
     }
+}
+
+/// mac (`crate::slot_steps`): the slot steps of `steps` from `at` on (index,
+/// heap, slot), up to the first `Step::Host`, whose work may make a view
+/// again (`Step::Own`'s writes only the list's own memory and our flags).
+fn slots_ahead(
+    steps: &[Step],
+    at: usize,
+) -> impl Iterator<Item = (usize, &std::sync::Arc<crate::bindless::Viewed>, u32)> {
+    steps[at..]
+        .iter()
+        .take_while(|step| !matches!(step, Step::Host(_)))
+        .enumerate()
+        .filter_map(move |(k, step)| match step {
+            Step::Slot(viewed, index) => Some((at + k, viewed, *index)),
+            _ => None,
+        })
 }
 
 /// Pieces split so that a title copy keeps its order with the commands
@@ -5764,6 +5806,8 @@ impl Meter {
             // mac: `WHOLE_CHANGED` (nothing without it).
             crate::whole_changed::log(report_frames);
             crate::hot_pages::log(report_frames);
+            // mac: the slot steps, counted (`SLOT_STEPS`), always.
+            crate::slot_steps::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

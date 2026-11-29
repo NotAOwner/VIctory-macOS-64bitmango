@@ -1432,6 +1432,62 @@ pub(crate) fn refresh_slot(
     }
 }
 
+/// mac (`crate::slot_steps`): [`refresh_slot`] as it is, counted: the
+/// buffer view the slot held (its copy's address, `Arc::as_ptr`, title
+/// address and bytes; none: not a buffer view), whether it was asked into
+/// the refreshes, and how long the census lock kept it waiting (none: it
+/// was free).
+pub(crate) fn refresh_slot_counted(
+    viewed: &Viewed,
+    index: u32,
+    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
+) -> (Option<(usize, usize, usize)>, bool, Option<std::time::Duration>) {
+    let beside = crate::host::unwaited::flights::landing();
+    let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
+    let (inner, waited) = census_locked(viewed);
+    let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) else {
+        return (None, false, waited);
+    };
+    let (address, len) = (*address as usize, *len as usize);
+    let asked = crate::flights::asked(crate::watch::clean_bit(shadow.dirty_bit()), beside, address, len);
+    if asked {
+        add(shadow, address, len);
+    }
+    (Some((Arc::as_ptr(shadow) as usize, address, len)), asked, waited)
+}
+
+/// mac (`SLOT_STEPS=batch|verify`, `crate::slot_steps`): the
+/// buffer range of the view now in each slot of `indices`, as
+/// [`refresh_slot`] finds it (none: not a buffer view), pushed onto `out`
+/// in their order, all under one take of the census lock. How long that
+/// take waited (none: the lock was free).
+pub(crate) fn slot_ranges(
+    viewed: &Viewed,
+    indices: impl IntoIterator<Item = u32>,
+    out: &mut Vec<Option<crate::slot_steps::SlotRange>>,
+) -> Option<std::time::Duration> {
+    let (inner, waited) = census_locked(viewed);
+    out.extend(indices.into_iter().map(|index| match inner.slots.get(&index) {
+        Some(Seen::Buffer(shadow, address, len, _)) => Some((shadow.clone(), *address as usize, *len as usize)),
+        _ => None,
+    }));
+    waited
+}
+
+/// mac: the census lock, and how long it kept this thread waiting (none:
+/// free at once; a clock read only then).
+fn census_locked(viewed: &Viewed) -> (std::sync::MutexGuard<'_, Inner>, Option<std::time::Duration>) {
+    match viewed.inner.try_lock() {
+        Ok(held) => (held, None),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), None),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let held = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (held, Some(began.elapsed()))
+        }
+    }
+}
+
 /// Heap UAV ranges that may need to refresh a widened SRV after a later
 /// buffer barrier. Computed heap indices do not name ordinary write steps.
 pub(crate) fn widened_writes(viewed: &Viewed) -> Vec<(Arc<Shadow>, usize, usize)> {

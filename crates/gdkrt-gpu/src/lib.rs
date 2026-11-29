@@ -145,6 +145,9 @@ pub mod signature;
 // mac: the serial path's clocks (`notes/serial-path-budget.md`), log only;
 // plain std, so its tests run everywhere.
 mod serial_clocks;
+// mac: the lists' slot steps, counted, and `SLOT_STEPS` (`notes/slot-steps.md`).
+#[cfg(any(windows, test))]
+mod slot_steps;
 mod mac_switches;
 mod memory_kinds;
 mod sync_census;
