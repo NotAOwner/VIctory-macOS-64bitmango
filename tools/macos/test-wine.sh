@@ -41,4 +41,8 @@ cargo build --quiet --manifest-path tests/fixtures/hle-probe/Cargo.toml \
     --target-dir target/fixtures --target "$TARGET"
 HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
 export HLE_PROBE
+# Tests must not inherit the game launchers' defaults: NULL_PAGE=1
+# (a launcher default since 28 Nov) and POINTER_PAGES change what the
+# memory tests expect, and memory::tests fail under them.
+unset NULL_PAGE POINTER_PAGES
 cargo test --target "$TARGET" "$@"
