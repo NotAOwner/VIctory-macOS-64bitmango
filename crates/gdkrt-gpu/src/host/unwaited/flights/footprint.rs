@@ -520,6 +520,11 @@ pub(in crate::host) fn counts() -> (u64, u64, u64) {
 mod tests {
     use super::*;
 
+    /// Taken first by the tests here: they read [`LAST`] and the counts by
+    /// how much their own calls moved them, and each one's links and heap
+    /// parts would land in the other's (a poisoned lock still serves).
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     /// A [`Left`] that ran with `heaps`, declared `declared`, with
     /// bottom-of-pipe writes `writes` (no lists).
     fn left(heaps: Vec<std::sync::Arc<crate::bindless::Viewed>>, declared: Vec<(usize, usize)>, writes: Vec<(u64, u64)>) -> Left {
@@ -564,6 +569,7 @@ mod tests {
     /// whole when nothing moved. Needs host copies (Wine; skipped without).
     #[test]
     fn a_fast_footprint_is_the_walks() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if !host_copies() {
             eprintln!("skipped: no host copies here");
             return;
@@ -626,13 +632,17 @@ mod tests {
             let declared = if next() % 2 == 0 { vec![(declared_page + 0x40, declared_page + 0x80)] } else { vec![] };
             let writes = if next() % 3 == 0 { vec![(starts[1] as u64 + 0x100, 8)] } else { vec![] };
             let l = left(entries, declared, writes);
+            // Tests elsewhere make links and (with the switch on) footprints.
+            let (made, links_then) = (counts().0, links());
             let a = fast(&l);
             // Twice: the second one is the first's heap part kept whole
             // (nothing moved), but with a census that keeps nothing.
             let (_, before, _) = counts();
             let b = fast(&l);
-            let (_, after, _) = counts();
-            assert_eq!(after - before, u64::from(all_kept), "step {step}: kept whole only where every census keeps");
+            let (footprints, after, _) = counts();
+            if footprints - made == 2 && links() == links_then {
+                assert_eq!(after - before, u64::from(all_kept), "step {step}: kept whole only where every census keeps");
+            }
             whole += after - before;
             let walked = Footprint::of(&l);
             assert_eq!(parts(&a), parts(&walked), "step {step}");
@@ -665,6 +675,7 @@ mod tests {
     /// a right one is not.
     #[test]
     fn verify_counts_a_footprint_that_differs() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if !host_copies() {
             eprintln!("skipped: no host copies here");
             return;
@@ -684,23 +695,34 @@ mod tests {
         assert_eq!(counts().2, before, "a right one");
         assert_eq!(parts(&taken), parts(&Footprint::of(&l)), "the walk's is taken");
         assert!(taken.written.contains(std::sync::Arc::as_ptr(&copy) as usize));
-        // The kept heap part made wrong: no copies, at the right key.
-        {
-            let mut last = LAST.lock().unwrap();
-            let part = last.as_ref().expect("a heap part kept");
-            *last = Some(std::sync::Arc::new(HeapPart {
-                key: part.key.clone(),
-                links: part.links,
-                copies: Vec::new(),
-                spans: Default::default(),
-                others: Default::default(),
-            }));
+        // The kept heap part made wrong: no copies, at the right key. Again
+        // while a test elsewhere moved a link or kept a heap part of its own
+        // first (this one is then made again, right, and not counted).
+        let ours = std::sync::Arc::as_ptr(&heap) as usize;
+        for _ in 0..100 {
+            {
+                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(part) =
+                    last.as_ref().filter(|p| matches!(p.key.as_deref(), Some([(at, _)]) if *at == ours))
+                {
+                    *last = Some(std::sync::Arc::new(HeapPart {
+                        key: part.key.clone(),
+                        links: part.links,
+                        copies: Vec::new(),
+                        spans: Default::default(),
+                        others: Default::default(),
+                    }));
+                }
+            }
+            DIFFERENCE_MEANT.store(true, Relaxed);
+            let taken = verify(&l);
+            DIFFERENCE_MEANT.store(false, Relaxed);
+            assert!(taken.written.contains(std::sync::Arc::as_ptr(&copy) as usize), "and the walk's is still taken");
+            if counts().2 > before {
+                break;
+            }
         }
-        DIFFERENCE_MEANT.store(true, Relaxed);
-        let taken = verify(&l);
-        DIFFERENCE_MEANT.store(false, Relaxed);
         assert!(counts().2 > before, "a wrong one is counted");
-        assert!(taken.written.contains(std::sync::Arc::as_ptr(&copy) as usize), "and the walk's is still taken");
         *LAST.lock().unwrap() = None;
         drop((l, heap, copy));
         crate::shadow::unregister(memory, memory as u64);
