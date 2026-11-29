@@ -140,6 +140,8 @@ const EARLY: Mac = Mac {
     code_table_loads: false,
     cross_page_reads: false,
     frame_seconds_at: None,
+    uniform_strict: false,
+    halves_order: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -302,6 +304,8 @@ const WRITERS: Mac = Mac {
     code_table_loads: false,
     cross_page_reads: false,
     frame_seconds_at: None,
+    uniform_strict: false,
+    halves_order: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

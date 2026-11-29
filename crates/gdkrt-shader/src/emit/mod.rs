@@ -277,6 +277,8 @@ mod f64_tests;
 #[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
+mod halves_order_tests;
+#[cfg(test)]
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
@@ -672,6 +674,30 @@ pub struct Options {
     /// title's auto-exposure step (`EXPOSURE_REALTIME`,
     /// `notes/white-flash.md`). The shader cache keys on it. Mac.
     pub frame_seconds_at: Option<u32>,
+    /// In halves, the analysis of which values are the same in every lane
+    /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
+    /// read is kept for) no longer takes three lane-dependent inputs as
+    /// such: `v_div_fmas`'s VCC (no operand names it), the inline sources
+    /// 251-254 (VCCZ, EXECZ, SCC, the LDS direct read) and attribute
+    /// operands, and the implicit vector reads of a MAC's accumulator and
+    /// `v_swap_b32`'s other side. More conservative only: a first-lane read
+    /// of such a value is handed over across the halves or refused instead
+    /// of kept. From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker,
+    /// 8dd30fc6). The shader cache keys on it. Mac.
+    pub halves_uniform_strict: bool,
+    /// A wave64 compute program of more than 32 threads, on a host of
+    /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
+    /// UAV store with no group barrier between, which the console wave's
+    /// lockstep orders, gets group barriers with the UAV fence where every
+    /// lane of the group runs together: before such a load, or at the end
+    /// of a block before divergent code that reaches one
+    /// (`lower::uav_order`). A load in divergent code that only divergent
+    /// stores reach stays as it was. Exact where it applies; it costs a
+    /// group barrier per site, and since addresses are not looked at, also
+    /// in programs whose lanes only load back their own stores. Hand port
+    /// of trustno1-coder/gdkrt-NVIDIA #2421 (steven-seagull27, 8be4a73f).
+    /// The shader cache keys on it. Mac.
+    pub halves_order: bool,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1024,6 +1050,17 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// Wave64 compute programs of more than 32 threads that load a UAV (or run
+/// an atomic on one) after a UAV store with no group barrier between, which
+/// the console's lockstep orders and 32-lane host waves do not
+/// (`lower::uav_order`; from trustno1-coder/gdkrt-NVIDIA #2421, mac): in
+/// the translation this thread made last, since the last call, the group
+/// barriers that would order it and the sites in divergent code no barrier
+/// can. `None`: no such program.
+pub fn halves_order_sites() -> Option<[u32; 2]> {
+    lower::take_halves_order()
+}
+
 /// [`emit`] made as `options` say.
 pub fn emit_with(
     c: &Container,
@@ -1175,6 +1212,8 @@ fn emit_form(
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
+            uniform_strict: options.halves_uniform_strict,
+            halves_order: options.halves_order,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {
