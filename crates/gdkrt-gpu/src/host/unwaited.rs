@@ -1312,6 +1312,7 @@ impl Host {
             reads,
             ..Default::default()
         };
+        let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
@@ -1335,6 +1336,11 @@ impl Host {
                         plan.memory = true;
                         plan.marks = true;
                     }
+                    Step::Heap(viewed) => {
+                        if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
+                            heaps.push(viewed.clone());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1351,6 +1357,23 @@ impl Host {
         if super::relay::verifying() {
             super::lander::join(&mut plan.declared, plan.lands.iter().copied());
             super::lander::join(&mut plan.declared, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
+        }
+        // mac (verify2 runs 29 November): shaders that take views from the
+        // heap itself write through its unordered views with no list
+        // declaring it (`crate::bindless::written`), and marked views mark
+        // wherever they land in their copy: until the look, each such copy
+        // whole, as a marked declaration.
+        for heap in &heaps {
+            crate::bindless::written(heap, |copy| {
+                plan.marks |= copy.marked();
+                let (start, len) = copy.range();
+                let whole = (start as usize, (start + len) as usize);
+                match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                    Some((_, list)) if list.contains(&whole) => {}
+                    Some((_, list)) => list.push(whole),
+                    None => plan.copies.push((copy.clone(), vec![whole])),
+                }
+            });
         }
         plan
     }
@@ -3181,6 +3204,57 @@ mod tests {
         set.copy(&copy, p + 2 * PAGE, PAGE, true);
         relay::verify_landed(u64::MAX - 1, set, Duration::ZERO);
         assert_eq!(relay::verify_found(), after, "nothing outside the plan, nothing written since");
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (verify2 runs 29 November): shaders that take views from the heap
+    /// itself write through its unordered views with no list declaring it;
+    /// the relay's plan has each such copy whole (and its marks), and a
+    /// marked page there is inside the plan, counted as covered only so.
+    #[test]
+    fn relay_plans_the_copies_the_heaps_unordered_views_reach() {
+        use crate::host::relay::{self, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let (start, len) = copy.range();
+        let whole = (start as usize, (start + len) as usize);
+        let viewed = std::sync::Arc::new(crate::bindless::Viewed::new(false));
+        viewed.set_seen(0, Some(crate::bindless::Seen::Buffer(copy.clone(), (p + PAGE) as u64, 0x100, true)));
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        list.defer_heap(&viewed);
+        list.close();
+        let plan = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        assert!(
+            plan.copies.iter().any(|(c, l)| std::sync::Arc::ptr_eq(c, &copy) && l.contains(&whole)),
+            "the copy the heap views for unordered access, whole"
+        );
+        assert_eq!(plan.marks, copy.marked(), "its marks");
+        assert!(plan.declared.is_empty(), "no list declares it");
+        // A marked page of it: inside the plan, through the heap only.
+        let found = relay::verify_found();
+        relay::verify_heaps();
+        relay::verify_give(u64::MAX - 4, &plan);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 4, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1, "nothing outside the plan");
+        assert_eq!(relay::verify_heaps(), 1, "covered through the heap's copies only");
+        // The same page with a plan of the declarations only: outside.
+        relay::verify_give(u64::MAX - 3, &Plan { marks: true, ..Default::default() });
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + 2 * PAGE);
+        relay::verify_landed(u64::MAX - 3, set, Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1 + 1, "outside a plan without the heap's copies");
+        viewed.set_seen(0, None);
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
