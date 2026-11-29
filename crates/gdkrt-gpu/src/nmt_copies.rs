@@ -196,6 +196,12 @@ pub(crate) mod tests {
         pub(crate) static MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     }
 
+    /// This thread's tests run as with `NMT_COPIES=value` (`None`:
+    /// the environment's).
+    pub(crate) fn set(value: Option<&str>) {
+        MODE.with(|m| m.set(value.map(|v| rule(Some(v)))));
+    }
+
     #[test]
     fn the_switch_reads_its_values() {
         assert_eq!(rule(None), 0);

@@ -631,12 +631,15 @@ fn aliases(g: &Guards, pages: &[usize]) -> Vec<(usize, usize)> {
 
 /// Guards the other mappings of taken pages, returning those that still
 /// have an unguarded mapping (cannot be taken yet).
-fn guard_aliases(g: &mut Guards, pairs: &[(usize, usize)]) -> BTreeSet<usize> {
+///
+/// `asked`: what Windows said of pages before the lock was taken
+/// ([`protect_asked`]).
+fn guard_aliases(g: &mut Guards, pairs: &[(usize, usize)], asked: &[(usize, Option<usize>)]) -> BTreeSet<usize> {
     if pairs.is_empty() {
         return BTreeSet::new();
     }
     let others: Vec<usize> = pairs.iter().map(|&(_, a)| a).collect();
-    let guarded: BTreeSet<usize> = protect(g, &others).into_iter().collect();
+    let guarded: BTreeSet<usize> = protect_asked(g, &others, &mut Vec::new(), asked).into_iter().collect();
     pairs
         .iter()
         .filter(|(_, a)| !guarded.contains(a))
@@ -975,6 +978,21 @@ fn open_run(g: &mut Guards, first: usize, last: usize) {
     crate::copystat::add(crate::copystat::C::OpenPages, (last - first) as u64);
 }
 
+/// The byte runs of `pages` (sorted page numbers) cut to `[from, to)`:
+/// those to copy, and those on `unmapped` pages (nothing mapped: zeros).
+fn split_runs(pages: &[usize], from: usize, to: usize, unmapped: &[usize]) -> (Runs, Runs) {
+    let (mut copy, mut zero): (Runs, Runs) = (Vec::new(), Vec::new());
+    for &p in pages {
+        let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
+        let runs = if unmapped.contains(&p) { &mut zero } else { &mut copy };
+        match runs.last_mut() {
+            Some((_, end)) if *end == a => *end = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    (copy, zero)
+}
+
 /// mac (`NMT_COPIES=count`): of the pages a take guarded (page
 /// numbers, in order), those in aliased memory, counted by runs of
 /// consecutive pages (asked outside the guard lock: the aliased copies'
@@ -1055,6 +1073,17 @@ impl Tracked {
             .copied()
             .filter(|&p| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to)
             .collect();
+        // From notmytempo (`NMT_COPIES=locks`): taken with the guard
+        // lock shared if nothing is to be guarded, else what Windows says of
+        // the pages to guard, asked before the lock is taken for writing.
+        let asked = if crate::nmt_copies::locks() && hot_open().is_none() {
+            match self.take_guarded(&whole) {
+                Ok(()) => return split_runs(&pages, from, to, &[]),
+                Err(asked) => asked,
+            }
+        } else {
+            Vec::new()
+        };
         // Every address showing the same pages is guarded too. A write in
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
@@ -1072,16 +1101,16 @@ impl Tracked {
         #[cfg(feature = "diagnostics")]
         drop(waited);
         #[cfg(feature = "diagnostics")]
-        let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
+        let aliasing = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
         let others = aliases(&g, &whole);
-        let unguarded = guard_aliases(&mut g, &others);
+        let unguarded = guard_aliases(&mut g, &others, &asked);
         #[cfg(feature = "diagnostics")]
-        drop(asked);
+        drop(aliasing);
         whole.retain(|p| !unguarded.contains(p));
         // mac: `HOT_OPEN`: pages kept open stay changed, unguarded.
         let opening = if hot_open().is_some() { keep_open(&mut g, &mut whole, &hot) } else { Vec::new() };
         let mut unmapped = Vec::new();
-        let taken = protect_noting(&mut g, &whole, &mut unmapped);
+        let taken = protect_asked(&mut g, &whole, &mut unmapped, &asked);
         for &page in &taken {
             changed.remove(&page);
             self.changed.taken(page);
@@ -1099,16 +1128,79 @@ impl Tracked {
             crate::nmt_copies::add(crate::nmt_copies::C::HeldUs, at.elapsed().as_micros() as u64);
             count_aliased(&taken);
         }
-        let (mut copy, mut zero): (Runs, Runs) = (Vec::new(), Vec::new());
-        for p in pages {
-            let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
-            let runs = if unmapped.contains(&p) { &mut zero } else { &mut copy };
-            match runs.last_mut() {
-                Some((_, end)) if *end == a => *end = b,
-                _ => runs.push((a, b)),
-            }
+        split_runs(&pages, from, to, &unmapped)
+    }
+
+    /// From notmytempo gdkrt-recording-and-guards.patch (`guard`'s read
+    /// side: a range its sets show settled needs no write lock, and what
+    /// memory a range is is asked with no lock held): [`Tracked::take_split`]
+    /// of the whole pages `whole` (sorted) under the guard lock shared,
+    /// where every one of them and every page showing the same memory
+    /// elsewhere is guarded already (marked through another address, by
+    /// shaders or by a retake, never opened) and none has a write the
+    /// guards do not see under way: they leave the changed set and no
+    /// protection changes. A write fault on one waits for the lock for
+    /// writing, so it lands after they left, and marks them again.
+    ///
+    /// Otherwise `Err` with what Windows says of the pages that would be
+    /// guarded ([`RuntimeRegions::region`], by page), asked now with no lock
+    /// held: under it every fault and every other take waited for those
+    /// questions. Their answers change only when the runtime maps or unmaps
+    /// the memory, which marks the pages changed again (as for
+    /// `VETTED_PAGES`).
+    ///
+    /// Ours: no blocks opened by a fault under the lock may wait to be
+    /// marked ([`OPENED`]): the next writer marks them, and until then a
+    /// block can look guarded that is not.
+    fn take_guarded(&self, whole: &[usize]) -> Result<(), Vec<(usize, Option<usize>)>> {
+        use crate::nmt_copies::{C, add};
+        if whole.is_empty() {
+            // Only parts of pages: nothing to guard, nothing leaves the set.
+            add(C::ReadTakes, 1);
+            return Ok(());
         }
-        (copy, zero)
+        let vetted = vetted_pages();
+        let mut unknown: Vec<usize> = {
+            let g = guards_read();
+            let guarded = |p: &usize| g.protected.contains(p);
+            let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
+            let all = !OPENED.load(Ordering::Acquire)
+                && whole.iter().all(|p| {
+                    guarded(p) && !busy(p) && g.alias_of.get(p).is_none_or(|o| o.iter().all(|a| guarded(a) && !busy(a)))
+                });
+            if all {
+                let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                for &page in whole {
+                    changed.remove(&page);
+                    self.changed.taken(page);
+                }
+                set_dirty(self.changed.2, !changed.is_empty());
+                add(C::ReadTakes, 1);
+                return Ok(());
+            }
+            let unknown = |p: &usize| !guarded(p) && !(vetted && g.vetted.contains_key(p));
+            whole
+                .iter()
+                .copied()
+                .chain(whole.iter().flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied()))
+                .filter(unknown)
+                .collect()
+        };
+        add(C::SentOn, 1);
+        unknown.sort_unstable();
+        unknown.dedup();
+        add(C::AskedOutside, unknown.len() as u64);
+        // Where the run of consecutive pages each page starts ends, as
+        // [`protect_asked`] works it out.
+        let mut run_ends = vec![0; unknown.len()];
+        for i in (0..unknown.len()).rev() {
+            run_ends[i] = match unknown.get(i + 1) {
+                Some(&next) if next == unknown[i] + 1 => run_ends[i + 1],
+                _ => unknown[i] + 1,
+            };
+        }
+        let mut regions = RuntimeRegions::default();
+        Err(unknown.iter().zip(run_ends).map(|(&p, end)| (p, regions.region(p, end))).collect())
     }
 
     /// Whether page `page` (a page number) changed since it was taken.
@@ -1126,7 +1218,7 @@ impl Tracked {
         let mut g = guards();
         let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         let others = aliases(&g, pages);
-        let unguarded = guard_aliases(&mut g, &others);
+        let unguarded = guard_aliases(&mut g, &others, &[]);
         let pages: Vec<usize> = pages
             .iter()
             .copied()
@@ -1259,6 +1351,18 @@ fn protect(g: &mut Guards, pages: &[usize]) -> Vec<usize> {
 /// [`protect`], also listing in `unmapped` the pages taken because nothing
 /// is mapped there.
 fn protect_noting(g: &mut Guards, pages: &[usize], unmapped_pages: &mut Vec<usize>) -> Vec<usize> {
+    protect_asked(g, pages, unmapped_pages, &[])
+}
+
+/// [`protect_noting`], with `asked` (sorted by page): what Windows said of
+/// some of the pages before the lock was taken (from notmytempo,
+/// `NMT_COPIES=locks`, [`Tracked::take_guarded`]), not asked again.
+fn protect_asked(
+    g: &mut Guards,
+    pages: &[usize],
+    unmapped_pages: &mut Vec<usize>,
+    asked: &[(usize, Option<usize>)],
+) -> Vec<usize> {
     #[cfg(feature = "diagnostics")]
     let counted = |calls: u64, pages: u64| {
         crate::copystat::add(crate::copystat::C::ProtectCalls, calls);
@@ -1327,6 +1431,9 @@ fn protect_noting(g: &mut Guards, pages: &[usize], unmapped_pages: &mut Vec<usiz
             if vetted && let Some(&end) = g.vetted.get(&p) {
                 TIMES[4].fetch_add(1, Ordering::Relaxed);
                 return Some((p, end));
+            }
+            if let Ok(i) = asked.binary_search_by_key(&p, |&(q, _)| q) {
+                return asked[i].1.map(|end| (p, end));
             }
             allowed.region(p, run_end).map(|end| (p, end))
         })
@@ -2031,7 +2138,7 @@ impl WritingRuns {
         if !taken.is_empty() {
             let mut changed_set = tracked.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             let others = aliases(&g, taken);
-            let unguarded = guard_aliases(&mut g, &others);
+            let unguarded = guard_aliases(&mut g, &others, &[]);
             let pages: Vec<usize> = taken
                 .iter()
                 .copied()
@@ -2796,6 +2903,41 @@ pub(crate) mod tests {
         drop(u);
         assert_eq!(t.take(a, a + 2 * PAGE), [(a, a + 2 * PAGE)]);
         assert!(t.clean());
+    }
+
+    /// From notmytempo (`NMT_COPIES=locks`): a take of pages that
+    /// are still guarded, with every other mapping of them (a retake marked
+    /// them), is made with the lock shared and no protection call; a title
+    /// write after it still faults and is seen through both mappings, and
+    /// the take after that guards the page that write opened.
+    #[test]
+    fn a_take_of_guarded_pages_needs_no_protection_call() {
+        crate::nmt_copies::tests::set(Some("locks"));
+        let calls = || PROTECTS.with(std::cell::Cell::get);
+        let (a, b) = twin_views(2);
+        let t = track_copy(a, 2 * PAGE, true).expect("views are tracked");
+        let u = track_copy(b, 2 * PAGE, true).expect("views are tracked");
+        assert_eq!(t.take(a, a + 2 * PAGE), [(a, a + 2 * PAGE)]);
+        assert_eq!(u.take(b, b + 2 * PAGE), [(b, b + 2 * PAGE)]);
+        retake(a + PAGE + 16, 32);
+        assert!(!t.clean() && !u.clean());
+        let before = calls();
+        assert_eq!(t.take(a, a + 2 * PAGE), [(a + PAGE, a + 2 * PAGE)]);
+        assert_eq!(u.take(b, b + 2 * PAGE), [(b + PAGE, b + 2 * PAGE)]);
+        assert_eq!(calls(), before, "taken with the lock shared");
+        assert!(t.clean() && u.clean());
+        // SAFETY: the second view, guarded all along: the handler opens it.
+        unsafe { ((b + PAGE + 8) as *mut u32).write_volatile(3) };
+        assert!(t.changed((a + PAGE) / PAGE) && u.changed((b + PAGE) / PAGE), "the write is seen");
+        // The other mapping is open now: guarded again under the lock for writing.
+        assert_eq!(t.take(a, a + 2 * PAGE), [(a + PAGE, a + 2 * PAGE)]);
+        assert!(calls() > before);
+        let after = calls();
+        assert_eq!(u.take(b, b + 2 * PAGE), [(b + PAGE, b + 2 * PAGE)]);
+        assert_eq!(calls(), after, "both mappings guarded: shared again");
+        assert!(t.clean() && u.clean());
+        drop((t, u));
+        crate::nmt_copies::tests::set(None);
     }
 
     /// A retake marks host buffer copies holding the memory, not other
