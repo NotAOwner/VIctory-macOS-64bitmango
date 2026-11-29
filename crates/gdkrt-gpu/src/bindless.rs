@@ -1404,6 +1404,44 @@ pub(crate) fn written_ranges(viewed: &Viewed, mut each: impl FnMut(u64, u64)) {
     }
 }
 
+/// mac (`LANDER=2`, the first runs' settles, 29 November): what
+/// [`written`] names, each copy with what its unordered views reach (as
+/// [`written_ranges`]: their union, or their hull past [`UNION_MAX`]),
+/// rounded out to whole pages of `page` bytes (what a look's marks name)
+/// and cut to the copy, title addresses `[from, to)`; no copy whose
+/// unordered ranges are all gone. Under the census lock, as [`written`].
+pub(crate) fn written_reach(viewed: &Viewed, page: usize, mut each: impl FnMut(&Arc<Shadow>, Vec<(usize, usize)>)) {
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    for (&(_, uav), (shadow, starts, ends)) in &inner.ends {
+        if !uav {
+            continue;
+        }
+        let (start, len) = shadow.range();
+        let (lo, hi) = (start as usize, (start + len) as usize);
+        let mut reach: Vec<(usize, usize)> = Vec::new();
+        let mut add = |from: u64, to: u64| {
+            let (from, to) = ((from as usize / page * page).max(lo), (to as usize).div_ceil(page).saturating_mul(page).min(hi));
+            if from >= to {
+                return;
+            }
+            match reach.last_mut() {
+                Some(last) if last.1 >= from => last.1 = last.1.max(to),
+                _ => reach.push((from, to)),
+            }
+        };
+        if starts.len() > UNION_MAX {
+            if let (Some(&from), Some(&to)) = (starts.keys().next(), ends.keys().next_back()) {
+                add(from, to);
+            }
+        } else {
+            crate::flights::union_of(starts, ends, &mut add);
+        }
+        if !reach.is_empty() {
+            each(shadow, reach);
+        }
+    }
+}
+
 /// Past this many unordered ranges in one copy, [`written_ranges`] gives
 /// their hull (the walk is done under the heap's lock, per submission).
 const UNION_MAX: usize = 4096;

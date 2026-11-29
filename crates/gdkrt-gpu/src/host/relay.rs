@@ -96,7 +96,18 @@ pub(crate) struct Plan {
     /// `verify2` only: what its lists declare and land, joined, without the
     /// copies the heaps' unordered views reach (`Host::relay_plan`).
     pub(crate) declared: Vec<(usize, usize)>,
+    /// mac (the first runs' settles, 29 November; counts only): which part
+    /// of the plan each range is ([`KIND_DECLARED`], [`KIND_MARKED`],
+    /// [`KIND_HEAPS`]), from, to; cleared at the look.
+    pub(crate) kinds: Vec<(usize, usize, u8)>,
 }
+
+/// [`Plan::kinds`]: a declared range or a land (the exact range).
+pub(crate) const KIND_DECLARED: u8 = 1;
+/// [`Plan::kinds`]: a whole copy for a marked declaration.
+pub(crate) const KIND_MARKED: u8 = 2;
+/// [`Plan::kinds`]: a whole copy the heaps' unordered views reach.
+pub(crate) const KIND_HEAPS: u8 = 3;
 
 struct Flight {
     seq: u64,
@@ -152,7 +163,7 @@ fn line() -> MutexGuard<'static, Line> {
 /// write (speculation candidates); refreshes where the title wrote under a
 /// flight's writes (byte-merge candidates); value waits met by a flight's
 /// bottom-of-pipe write.
-static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const GIVEN: usize = 0;
 const AIR_SUM: usize = 1;
 const LISTS_SUM: usize = 2;
@@ -166,6 +177,131 @@ const READ_ONLY: usize = 9;
 const MERGE: usize = 10;
 const MET: usize = 11;
 const GIVEN_AHEAD: usize = 12;
+/// Of [`MET`]: a bottom-of-pipe write of a value that meets the wait.
+const MET_KNOWN: usize = 13;
+/// Value waits nothing in the air writes (not settled, held as without
+/// flights).
+const NOTHING: usize = 14;
+/// Plans that took the heaps' unordered views, and their ns.
+const HEAPS: usize = 15;
+const HEAPS_NS: usize = 16;
+
+/// A plan took what the heaps' unordered views reach (since `started`).
+pub(crate) fn heaps_planned(started: Instant) {
+    STATS[HEAPS].fetch_add(1, Relaxed);
+    STATS[HEAPS_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// mac (the first runs' settles, 29 November; counts only): the settles
+/// of three gates (value waits, textures, title copies into what a flight
+/// may write), by what the access met in the last flight waited for: its
+/// look was done (its exact write set), title-memory programs (every
+/// copy), a declared range or land, a whole copy for a marked declaration,
+/// a whole copy through the heaps' unordered views only.
+static HITS: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+const G_VALUE: usize = 0;
+const G_TEXTURE: usize = 1;
+const G_COPY: usize = 2;
+/// Sample lines logged so far (the first few of each gate, and of value
+/// waits nothing in the air writes).
+static SAMPLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const SAMPLES_MOST: u64 = 8;
+
+/// Which part of flight `f`'s plan `[from, to)` meets (a [`HITS`] place).
+fn kind_of(f: &Flight, from: usize, to: usize) -> usize {
+    if f.looked {
+        return 0;
+    }
+    if f.everywhere {
+        return 1;
+    }
+    let met = |kind: u8| f.plan.kinds.iter().any(|&(a, b, k)| k == kind && a < to && from < b);
+    if met(KIND_DECLARED) {
+        2
+    } else if met(KIND_MARKED) {
+        3
+    } else if met(KIND_HEAPS) {
+        4
+    } else {
+        // Plans made without kinds (tests).
+        2
+    }
+}
+
+/// Counts a settle of `gate` for the last flight in the air that `ranges`
+/// meet (as `hit` finds it), and logs the first few.
+fn count_hit(gate: usize, ranges: &[(usize, usize)], hit: impl Fn(&Flight, usize, usize) -> bool) {
+    let l = line();
+    let Some(f) = l.flights.iter().rev().find(|f| ranges.iter().any(|&(a, b)| hit(f, a, b))) else { return };
+    let Some(&(from, to)) = ranges.iter().find(|&&(a, b)| hit(f, a, b)) else { return };
+    let kind = kind_of(f, from, to);
+    HITS[gate][kind].fetch_add(1, Relaxed);
+    if SAMPLES[gate].fetch_add(1, Relaxed) < SAMPLES_MOST {
+        let met: Vec<(usize, usize, u8)> =
+            f.plan.kinds.iter().copied().filter(|&(a, b, _)| a < to && from < b).take(4).collect();
+        let (seq, looked, everywhere, n) = (f.seq, f.looked, f.everywhere, l.flights.len());
+        drop(l);
+        let met: Vec<(String, usize, u8)> = met.iter().map(|&(a, b, k)| (format!("{a:#x}"), b - a, k)).collect();
+        tracing::info!(
+            gate = ["value wait", "texture", "title copy"][gate],
+            from = %format!("{from:#x}"),
+            bytes = to - from,
+            kind = ["looked (exact)", "title-memory programs", "declared or land", "whole copy (marked)", "heaps' unordered views"][kind],
+            seq,
+            looked,
+            everywhere,
+            in_air = n,
+            ?met,
+            "LANDER=2: a settle and what it met (sample)"
+        );
+    }
+}
+
+/// For a queue's head held at `waits` (none holds now) while flights are
+/// in the air: whether to settle. As notmytempo's `late_met` (base
+/// `host.rs`): a bottom-of-pipe write of a flight there holds the head
+/// until that flight lands (counted as met; of them, those whose value is
+/// known to meet it); else, where a flight may write it some other way
+/// (its shaders, a land, title-memory programs), everything settles; where
+/// nothing in the air writes it, nothing settles (the head is held as
+/// without flights: what writes it is not in the air).
+pub(crate) fn value_waits(waits: &[crate::hold::ValueWait]) -> bool {
+    let place = |w: &crate::hold::ValueWait| (w.address as usize, w.address as usize + usize::from(w.bytes));
+    {
+        let l = line();
+        let (mut written, mut known) = (false, false);
+        for w in waits {
+            let (from, to) = place(w);
+            for &(at, value, n) in l.flights.iter().flat_map(|f| f.plan.values.iter()) {
+                if at < to && from < at + n {
+                    written = true;
+                    known |= at == from && at + n >= to && value.is_some_and(|v| w.holds_for(v) == Some(true));
+                }
+            }
+        }
+        if written {
+            STATS[MET].fetch_add(1, Relaxed);
+            STATS[MET_KNOWN].fetch_add(u64::from(known), Relaxed);
+            return false;
+        }
+        let may = |f: &Flight, a: usize, b: usize| f.everywhere || touches(&f.written, a, b);
+        if !l.flights.iter().any(|f| waits.iter().any(|w| {
+            let (a, b) = place(w);
+            may(f, a, b)
+        })) {
+            STATS[NOTHING].fetch_add(1, Relaxed);
+            if SAMPLES[3].fetch_add(1, Relaxed) < SAMPLES_MOST {
+                let n = l.flights.len();
+                drop(l);
+                tracing::info!(?waits, in_air = n, "LANDER=2: a value wait nothing in the air writes (sample; not settled)");
+            }
+            return false;
+        }
+    }
+    let ranges: Vec<(usize, usize)> = waits.iter().map(place).collect();
+    count_hit(G_VALUE, &ranges, |f, a, b| f.everywhere || touches(&f.written, a, b));
+    true
+}
 
 /// Whether a flight is in the air (given and not landed).
 pub(crate) fn in_air() -> bool {
@@ -247,6 +383,7 @@ pub(crate) fn looked(seq: u64, set: lander::WriteSet, work: Box<dyn FnOnce() + S
         f.everywhere = false;
         // The GPU has run it: it reads nothing any more.
         f.plan.reads.clear();
+        f.plan.kinds = Vec::new();
         f.looked = true;
     }
     l.jobs.push_back((seq, work));
@@ -369,19 +506,6 @@ pub(crate) fn signal_behind(fence: usize, value: u64) -> bool {
     true
 }
 
-/// For a queue's held value wait: whether a flight in the air has a
-/// bottom-of-pipe write where it reads (`[address, address + bytes)`).
-pub(crate) fn writes_at(address: usize, bytes: usize) -> bool {
-    let l = line();
-    l.flights.iter().any(|f| f.plan.values.iter().any(|&(at, _, n)| at < address + bytes && address < at + n))
-}
-
-/// A value wait met by a flight's write: counted (the wait is held until
-/// that flight lands; the queues look again when it has).
-pub(crate) fn met() {
-    STATS[MET].fetch_add(1, Relaxed);
-}
-
 /// The last flight in the air for which `hit` holds.
 fn last(hit: impl Fn(&Flight) -> bool) -> Option<u64> {
     line().flights.iter().rev().find(|f| hit(f)).map(|f| f.seq)
@@ -446,6 +570,13 @@ fn wait_ran(why: Why, hit: impl Fn(&Flight) -> bool) -> bool {
     wait_upto(why, seq)
 }
 
+/// Waits until the GPU has run every flight in the air (their looks), not
+/// for their landings, on the submission lock's holder; elsewhere for
+/// their landings. Whether it waited.
+pub(crate) fn ran_all(why: Why) -> bool {
+    wait_ran(why, |_| true)
+}
+
 /// Title memory `[from, from + len)` read or written on the CPU: waits for
 /// the flights that may write it.
 pub(crate) fn range(why: Why, from: usize, len: usize) {
@@ -469,6 +600,9 @@ pub(crate) fn title_copy(dst: usize, src: usize, len: usize, fill: bool) {
     let (d, s) = ((dst, dst.saturating_add(len)), (src, src.saturating_add(len)));
     let writes = |f: &Flight, (a, b): (usize, usize)| f.everywhere || touches(&f.written, a, b);
     if !fill {
+        if last(|f| writes(f, d)).is_some() {
+            count_hit(G_COPY, &[d], |f, a, b| writes(f, (a, b)));
+        }
         wait_for(Why::Copy, |f| writes(f, d));
         // Only the GPU run: a look clears the flight's reads.
         wait_ran(Why::CopyRead, |f| touches(&f.plan.reads, d.0, d.1));
@@ -486,9 +620,12 @@ pub(crate) fn textures(ranges: impl Iterator<Item = (usize, usize)>) {
         return;
     }
     let ranges: Vec<(usize, usize)> = ranges.collect();
-    wait_for(Why::Texture, |f| {
-        f.everywhere || ranges.iter().any(|&(at, n)| touches(&f.written, at, at.saturating_add(n)))
-    });
+    let hit = |f: &Flight| f.everywhere || ranges.iter().any(|&(at, n)| touches(&f.written, at, at.saturating_add(n)));
+    if last(hit).is_some() {
+        let pairs: Vec<(usize, usize)> = ranges.iter().map(|&(at, n)| (at, at.saturating_add(n))).collect();
+        count_hit(G_TEXTURE, &pairs, |f, a, b| f.everywhere || touches(&f.written, a, b));
+    }
+    wait_for(Why::Texture, hit);
 }
 
 /// A write declared on `copy` (`Shadow::writing`): waits for a flight
@@ -650,7 +787,10 @@ pub(crate) fn line_part(frames: f64) -> String {
          {:.2} (peak {}), host lists held {:.1} (peak {}, cap {}), {:.1} looks in {:.1} ms, {:.1} landings in {:.1} ms \
          on its thread; not done (counted): {:.1} title copies or fills that only read what a flight may write, {:.1} \
          refreshes under a flight's writes where the title wrote (byte merge); {:.1} value waits met by a flight's \
-         write",
+         write ({:.1} by a value known to meet), {:.1} value waits nothing in the air writes (not settled); settles by \
+         what they met (its look done, title-memory programs, a declared range or land, a whole copy for a marked \
+         write, the heaps' unordered views only): value waits {}, texture {}, title copy {}; {:.1} plans took the \
+         heaps' unordered views in {:.2} ms",
         s[GIVEN] as f64 / f,
         s[GIVEN_AHEAD] as f64 / f,
         s[AIR_SUM] as f64 / given,
@@ -665,7 +805,19 @@ pub(crate) fn line_part(frames: f64) -> String {
         s[READ_ONLY] as f64 / f,
         s[MERGE] as f64 / f,
         s[MET] as f64 / f,
+        s[MET_KNOWN] as f64 / f,
+        s[NOTHING] as f64 / f,
+        hits(G_VALUE, f),
+        hits(G_TEXTURE, f),
+        hits(G_COPY, f),
+        s[HEAPS] as f64 / f,
+        s[HEAPS_NS] as f64 / 1e6 / f,
     )
+}
+
+/// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".
+fn hits(gate: usize, f: f64) -> String {
+    HITS[gate].iter().map(|h| format!("{:.1}", h.swap(0, Relaxed) as f64 / f)).collect::<Vec<_>>().join("/")
 }
 
 /// Tests: flight `seq` lands without a landing (a flight made by hand,

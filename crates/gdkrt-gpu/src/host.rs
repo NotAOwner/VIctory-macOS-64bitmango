@@ -1970,9 +1970,12 @@ impl Host {
             let lists: Vec<usize> = runs.iter().map(|l| std::ptr::from_ref::<HostList>(l) as usize).collect();
             relay::before_prepare(&lists);
             // A later part of a copy-order split starts once the part
-            // before it has run (`crate::alias::title_copy`).
+            // before it has run (`crate::alias::title_copy`): on the GPU
+            // (its look), not landed. Its copy changes what that part's
+            // shaders read; what that part writes, a copy reads or writes
+            // only through the title-copy gates, which wait for landings.
             if runs.iter().any(|l| l.deferred().after_copy) {
-                relay::settle(lander::Why::Split);
+                relay::ran_all(lander::Why::Split);
             }
             self.relay_looks(0);
             self.relay_lost(&mut submitted);
