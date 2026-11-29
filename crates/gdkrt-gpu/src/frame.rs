@@ -39,6 +39,15 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// mac: tests: held by [`tests`]' tick-timing test and by every D3D12 host
+/// test in `shadow::copy_back_bench` (two keep a title thread writing flat
+/// out), so none of them makes a wait miss its tick.
+#[cfg(test)]
+pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(any(feature = "diagnostics", test))]
 fn test_interval(requested: Duration, hz: Option<&str>) -> Duration {
     hz.and_then(|hz| hz.parse::<u32>().ok())
@@ -247,6 +256,7 @@ mod tests {
 
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
+        let _timing = timing_tests();
         let null = std::ptr::null();
         // 50 ms ticks: with 2 ms ticks a thread woken a few ms late finds the
         // next tick ready, and a wait with no time-out does not time out.
