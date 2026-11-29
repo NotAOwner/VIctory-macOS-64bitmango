@@ -1852,6 +1852,18 @@ pub(crate) fn evict_unused() {
     }
     // mac (`NMT_TEX`'s line): the pass's parts, by the clock.
     use crate::nmt_tex::{C, clock, since};
+    // mac (`NMT_TEX=evict`, from notmytempo's base VItoriaBr, whose
+    // sweep runs once a second): between full passes only the use stamps.
+    let paced = crate::nmt_tex::evict();
+    if paced {
+        let now = now_ms();
+        let last = Some(LAST_FULL.load(Relaxed)).filter(|&at| at != u64::MAX);
+        if !crate::nmt_tex::full_due(now, last, SHORT.load(Relaxed), crate::nmt_tex::evict_ms()) {
+            stamp_only(frame, now);
+            return;
+        }
+        LAST_FULL.store(now, Relaxed);
+    }
     let t = clock();
     if t.is_some() {
         crate::nmt_tex::add(C::EvictFull, 1);
@@ -1870,8 +1882,94 @@ pub(crate) fn evict_unused() {
     // Host copies of title memory take the same memory and textures give
     // back only part of it: the idle ones go too.
     let t = clock();
-    crate::shadow::release_idle(frame, ram);
+    let (released, _) = crate::shadow::release_idle(frame, ram);
     since(C::EvictIdleNs, t);
+    // mac (`evict`): short of memory, the next frame's pass is full too.
+    if paced {
+        SHORT.store(over > 0 || ram > 0 || released > 0, Relaxed);
+    }
+}
+
+/// mac (`NMT_TEX=evict`): when the last full pass of
+/// [`evict_unused`] ran (ms, `u64::MAX` for none), and whether it found the
+/// card's or the computer's memory short (the next pass is full then).
+#[cfg(windows)]
+static LAST_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(windows)]
+static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mac (`NMT_TEX=evict`): every made host texture of a title
+/// texture, by its raw pointer, as the last walk of the title textures
+/// ([`candidates_noting`]) found them: the use stamps between full passes.
+#[cfg(windows)]
+static STAMP_TABLE: std::sync::Mutex<Option<std::collections::HashMap<usize, std::sync::Weak<HostTexture>>>> =
+    std::sync::Mutex::new(None);
+
+/// mac (`NMT_TEX=evict`): [`evict_unused`] between full passes: the
+/// host textures shaders read through the heap since the last pass are
+/// stamped used, as [`evict_among`] stamps them (only those that may be
+/// given up), found through [`STAMP_TABLE`]; nothing is given up. A read
+/// texture the table does not hold (made since the last walk, or no title
+/// texture's) walks the title textures as the full pass does, and the
+/// table is made again.
+#[cfg(windows)]
+fn stamp_only(frame: u64, now: u64) {
+    use crate::nmt_tex::{C, clock, since};
+    use windows::core::Interface;
+    let t = clock();
+    if t.is_some() {
+        crate::nmt_tex::add(C::EvictStamped, 1);
+    }
+    let slots = crate::shadow::reads_since();
+    // mac: the slots read, for `PLACED_AT_ONCE=read`.
+    crate::placed_read::note_reads(&slots);
+    let read = crate::descriptor::read_textures(&slots);
+    let t = since(C::EvictReadsNs, t);
+    let found: Option<Vec<std::sync::Arc<HostTexture>>> = {
+        let table = STAMP_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        table.as_ref().and_then(|table| read.iter().map(|raw| table.get(raw)?.upgrade()).collect())
+    };
+    match found {
+        Some(found) => {
+            for texture in found.iter().filter(|texture| evictable(texture)) {
+                texture.stamp_at(frame, now);
+            }
+            since(C::EvictGiveNs, t);
+        }
+        None => {
+            if t.is_some() {
+                crate::nmt_tex::add(C::EvictMissed, 1);
+            }
+            for (texture, _) in candidates_noting() {
+                if read.contains(&(texture.texture.as_raw() as usize)) {
+                    texture.stamp_at(frame, now);
+                }
+            }
+            since(C::EvictWalkNs, t);
+        }
+    }
+}
+
+/// [`candidates`], and with `NMT_TEX=evict` [`STAMP_TABLE`] made
+/// again in the same walk.
+#[cfg(windows)]
+fn candidates_noting() -> Vec<Owned> {
+    use windows::core::Interface;
+    let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by: std::collections::HashMap<usize, Owned> = std::collections::HashMap::new();
+    let mut table = std::collections::HashMap::new();
+    for &r in at.values().flatten() {
+        let Some(t) = made(resource(r as This)) else {
+            continue;
+        };
+        table.insert(t.texture.as_raw() as usize, std::sync::Arc::downgrade(&t));
+        if evictable(&t) {
+            by.entry(std::sync::Arc::as_ptr(&t) as usize).or_insert_with(|| (t, Vec::new())).1.push(r);
+        }
+    }
+    drop(at);
+    *STAMP_TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(table);
+    by.into_values().collect()
 }
 
 /// Where the card's memory is the computer's own (unified: Apple silicon
@@ -2122,7 +2220,8 @@ fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
     crate::placed_read::note_reads(&slots);
     let read = crate::descriptor::read_textures(&slots);
     let t = since(C::EvictReadsNs, t);
-    let candidates = candidates();
+    // mac (`NMT_TEX=evict`): the use stamps' table made in the walk.
+    let candidates = if crate::nmt_tex::evict() { candidates_noting() } else { candidates() };
     let t = since(C::EvictWalkNs, t);
     let out = evict_among(&candidates, &read, frame, now, over);
     since(C::EvictGiveNs, t);

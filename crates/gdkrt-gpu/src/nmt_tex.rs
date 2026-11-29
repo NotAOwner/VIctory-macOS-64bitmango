@@ -21,6 +21,14 @@
 //! - `micro` (from notmytempo gdkrt-texture-microtiles.patch): whole
 //!   256-byte micro tiles are detiled one at a time
 //!   (`gdkrt_formats::texture::set_microtiles`).
+//! - `evict` (from notmytempo's base, VItoriaBr 51448180 `host.rs` `sweep`,
+//!   once a second): the eviction pass gives up textures and copies at most
+//!   every [`evict_ms`] (`NMT_EVICT_MS`, default 1000), and every
+//!   frame while the last full pass found the card or the computer short of
+//!   memory. The use stamps it takes from the heaps' read marks are still
+//!   taken every frame (the upload list brings up only textures read
+//!   lately), from a table of the host textures kept since the last full
+//!   pass; a read texture not in it walks the title textures as before.
 //! - `1` or `all`: all of them.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -34,7 +42,9 @@ const COUNT: u8 = 1;
 const COMPARE: u8 = 2;
 /// Micro tiles detiled whole.
 const MICRO: u8 = 4;
-const ALL: u8 = COUNT | COMPARE | MICRO;
+/// The eviction pass paced.
+const EVICT: u8 = 8;
+const ALL: u8 = COUNT | COMPARE | MICRO | EVICT;
 
 /// `NMT_TEX`'s rule: the parts it switches on. Words it does not
 /// know are left out.
@@ -45,6 +55,7 @@ fn rule(value: Option<&str>) -> u8 {
             "count" => COUNT,
             "compare" => COUNT | COMPARE,
             "micro" => COUNT | MICRO,
+            "evict" => COUNT | EVICT,
             "1" | "all" => ALL,
             _ => 0,
         };
@@ -59,7 +70,7 @@ fn name(mode: u8) -> String {
     if mode == ALL {
         return "1".into();
     }
-    let words: Vec<&str> = [(COMPARE, "compare"), (MICRO, "micro")]
+    let words: Vec<&str> = [(COMPARE, "compare"), (MICRO, "micro"), (EVICT, "evict")]
         .into_iter()
         .filter(|&(bit, _)| mode & bit != 0)
         .map(|(_, w)| w)
@@ -80,8 +91,10 @@ fn mode() -> u8 {
         if mode != 0 {
             tracing::info!(
                 mode = %name(mode),
-                "NMT_TEX: textures refreshed the notmytempo way, split on a line every 5 s (count: counted \
-                 only; compare: kept bytes compared instead of hashes; micro: whole micro tiles detiled)"
+                evict_ms = (mode & EVICT != 0).then(evict_ms),
+                "NMT_TEX: textures refreshed and the eviction pass paced the notmytempo way (count: counted \
+                 only; compare: kept bytes compared instead of hashes; micro: whole micro tiles detiled; evict: \
+                 textures and copies given up at most every evict_ms, use stamps every frame)"
             );
         }
         mode
@@ -102,6 +115,29 @@ pub(crate) fn counting() -> bool {
 /// Whether kept bytes are compared instead of hashes.
 pub(crate) fn compare() -> bool {
     mode() & COMPARE != 0
+}
+
+/// Whether the eviction pass is paced.
+pub(crate) fn evict() -> bool {
+    mode() & EVICT != 0
+}
+
+/// The longest the paced pass waits between two full passes, in ms
+/// (`NMT_EVICT_MS`, 0 to 60,000; 1,000 as notmytempo's sweep).
+pub(crate) fn evict_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| evict_ms_from(std::env::var("NMT_EVICT_MS").ok().as_deref()))
+}
+
+fn evict_ms_from(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(1000, |ms| ms.min(60_000))
+}
+
+/// Whether the paced pass does a full pass at `now` (ms): the period since
+/// the last one at `last` has gone by, or the last one found memory short
+/// (`pressed`), or none was made yet.
+pub(crate) fn full_due(now: u64, last: Option<u64>, pressed: bool, period: u64) -> bool {
+    pressed || last.is_none_or(|at| now.saturating_sub(at) >= period)
 }
 
 /// What is counted between two lines: nanoseconds and bytes in pairs for
@@ -350,10 +386,11 @@ pub(crate) mod tests {
         assert_eq!(rule(Some("count, compare")), COUNT | COMPARE);
         assert_eq!(rule(Some("micro")), COUNT | MICRO);
         assert_eq!(rule(Some("compare,micro")), COUNT | COMPARE | MICRO);
+        assert_eq!(rule(Some("evict")), COUNT | EVICT);
         assert_eq!(rule(Some("1")), ALL);
         assert_eq!(rule(Some("all")), ALL);
         assert_eq!(rule(Some("nonsense")), 0);
-        for v in ["count", "compare", "micro", "compare,micro", "1"] {
+        for v in ["count", "compare", "micro", "evict", "compare,micro", "1"] {
             assert_eq!(name(rule(Some(v))), v);
         }
         assert_eq!(name(0), "off");
@@ -362,12 +399,31 @@ pub(crate) mod tests {
     #[test]
     fn the_parts_follow_the_mode() {
         MODE.with(|m| m.set(Some(0)));
-        assert!(!counting() && !compare());
+        assert!(!counting() && !compare() && !evict());
         MODE.with(|m| m.set(Some(rule(Some("count")))));
-        assert!(counting() && !compare());
-        MODE.with(|m| m.set(Some(rule(Some("compare")))));
-        assert!(counting() && compare());
+        assert!(counting() && !compare() && !evict());
+        MODE.with(|m| m.set(Some(rule(Some("compare,evict")))));
+        assert!(counting() && compare() && evict());
         MODE.with(|m| m.set(None));
+    }
+
+    #[test]
+    fn the_period_reads_its_value() {
+        assert_eq!(evict_ms_from(None), 1000);
+        assert_eq!(evict_ms_from(Some("250")), 250);
+        assert_eq!(evict_ms_from(Some("0")), 0);
+        assert_eq!(evict_ms_from(Some("999999")), 60_000);
+        assert_eq!(evict_ms_from(Some("soon")), 1000);
+    }
+
+    #[test]
+    fn a_full_pass_is_due_after_the_period_or_while_memory_is_short() {
+        assert!(full_due(5, None, false, 1000), "the first pass is full");
+        assert!(!full_due(1500, Some(1000), false, 1000));
+        assert!(full_due(2000, Some(1000), false, 1000));
+        assert!(full_due(1001, Some(1000), true, 1000), "short of memory: every frame");
+        assert!(full_due(1000, Some(1000), false, 0), "period 0: every frame, as before");
+        assert!(!full_due(10, Some(1000), false, 1000), "a clock behind is not a period gone by");
     }
 
     #[test]
