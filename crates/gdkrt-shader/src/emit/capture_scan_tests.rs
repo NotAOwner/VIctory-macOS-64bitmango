@@ -184,3 +184,141 @@ fn scan_one(container: &[u8]) -> Option<One> {
         names,
     })
 }
+
+/// The translation options of a run with `shared/play.sh`'s defaults under
+/// Wine (D3DMetal, 32-lane waves), for [`halves_scan`]; `hash` names the
+/// container (its file name) for the per-program lists.
+fn run_options(hash: &str) -> crate::emit::Options {
+    const WHOLE_WAVE_LDS: [&str; 7] = [
+        "03e3e26783a5799b",
+        "fd8393c7f4e0e3da",
+        "7168dd781ca7efb9",
+        "d2b169b82f67ec5b",
+        "edb8e66237fc38e6",
+        "049459e0c78e0d50",
+        "11276d0c8bbe180a",
+    ];
+    crate::emit::Options {
+        view_marks: true,
+        atomic_locks: true,
+        atomic_lock_rounds: true,
+        bias_as_gradients: true,
+        host_wave32: true,
+        narrow_waves: true,
+        halves_local: true,
+        halves_shared_lds: true,
+        early_depth: true,
+        atomic_lock_helpers: true,
+        atomic_lock_keys: true,
+        halves_exchange: true,
+        uav_size_level0: hash == "07f451a14b13fecb",
+        halves_walk: true,
+        wide_loads: true,
+        lds_rounds: true,
+        descriptor_as_data: true,
+        halves_whole_wave: true,
+        halves_whole_wave_no_lds: !WHOLE_WAVE_LDS.contains(&hash),
+        ..Default::default()
+    }
+}
+
+/// How a translation with one switch on compares with the run's.
+fn compare(
+    base: &Result<crate::emit::HostShader, crate::ShaderError>,
+    with: &Result<crate::emit::HostShader, crate::ShaderError>,
+) -> &'static str {
+    match (base, with) {
+        (Ok(a), Ok(b)) if a.dxil == b.dxil => "same",
+        (Ok(_), Ok(_)) => "changed",
+        (Ok(_), Err(_)) => "now_refused",
+        (Err(_), Ok(_)) => "now_translated",
+        (Err(a), Err(b)) if a.to_string() == b.to_string() => "same",
+        (Err(_), Err(_)) => "refused_otherwise",
+    }
+}
+
+/// trustno1 #2389 (`Options::halves_uniform_strict`) and #2421
+/// (`lower::uav_order`) over the recorded wave64 compute programs: which
+/// translations the strict analysis changes, and which programs have the
+/// UAV order pattern (barriers that would order it, divergent sites no
+/// barrier can). One line per program with either to `CAPTURE_SCAN_OUT`.
+/// Usage as [`capture_scan`], with `capture_scan::halves_scan`.
+#[test]
+#[ignore]
+fn halves_scan() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::env::var("CAPTURE_SCAN_OUT").unwrap();
+    let mut per = std::fs::File::create(&out).unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    files.sort();
+    let mut tally = BTreeMap::<String, usize>::new();
+    let mut add = |what: String| *tally.entry(what).or_default() += 1;
+    for path in &files {
+        let hash = path.file_stem().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(path).unwrap();
+        let wave64_cs = || {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let native = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| {
+                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+            })?;
+            match native.io {
+                crate::native::StageIo::Cs(cs) if native.wave64 => {
+                    Some(cs.threads.iter().product::<u32>())
+                }
+                _ => None,
+            }
+        };
+        let Some(threads) = wave64_cs() else {
+            continue;
+        };
+        add(format!("wave64 compute, groups over 32: {}", threads > 32));
+        let run = run_options(&hash);
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let _ = crate::emit::halves_order_sites();
+            let base = crate::emit::translate_with(&bytes, run);
+            let order = crate::emit::halves_order_sites();
+            let strict = crate::emit::translate_with(
+                &bytes,
+                crate::emit::Options {
+                    halves_uniform_strict: true,
+                    ..run
+                },
+            );
+            (base.is_ok(), order, compare(&base, &strict))
+        }));
+        let Ok((translated, order, strict)) = r else {
+            add("panicked".into());
+            continue;
+        };
+        add(format!("translated: {translated}"));
+        add(format!("#2389 strict: {strict}"));
+        let mut line = Vec::new();
+        if strict != "same" {
+            line.push(format!("strict={strict}"));
+        }
+        if let Some([barriers, unordered]) = order {
+            add(format!("#2421 pattern (translated: {translated})"));
+            if barriers > 0 {
+                add("#2421 with barriers".into());
+            }
+            if unordered > 0 {
+                add("#2421 with unordered sites".into());
+            }
+            line.push(format!("order barriers={barriers} unordered={unordered}"));
+        }
+        if !line.is_empty() {
+            writeln!(per, "{hash} threads={threads} translated={translated} {}", line.join(" ")).unwrap();
+        }
+    }
+    println!("containers {}", files.len());
+    for (what, n) in &tally {
+        println!("{what}: {n}");
+    }
+}

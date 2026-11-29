@@ -37,6 +37,7 @@ mod mac;
 mod mesh;
 mod thread_counts;
 mod together;
+pub(crate) mod uav_order;
 mod wide;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
@@ -48,6 +49,7 @@ pub(crate) use f64_sum::count_f64_high;
 pub(crate) use mac::early_depth as early_depth_rule;
 pub(crate) use mac::take_uav_size_queries;
 pub(crate) use code_table::take_code_table_loads;
+pub(crate) use uav_order::take_halves_order;
 use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
 use mesh::prune_signature;
 
@@ -882,6 +884,13 @@ impl<'a> Lower<'a> {
             if needs_wave {
                 s.wave_size = Some(if halves { 32 } else { wave });
             }
+            // Mac: UAV accesses that lean on the console wave's lockstep
+            // across 32-lane host waves (`uav_order`; trustno1 #2421),
+            // counted for the log.
+            let order = uav_order::applies(x)
+                .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
+                .flatten();
+            uav_order::note(order.as_ref());
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {

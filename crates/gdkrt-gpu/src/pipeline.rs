@@ -243,8 +243,10 @@ impl Shader {
                         *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
                     }
                     let _ = gdkrt_shader::emit::code_table_loads();
+                    let _ = gdkrt_shader::emit::halves_order_sites();
                     let done = translate(&container, self.options);
                     note_code_table_loads(&self.hash, &done);
+                    note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
@@ -327,6 +329,27 @@ fn note_code_table_loads(
             read = crate::mac_switches::code_table_loads(),
             translated = done.0.is_ok(),
             "a buffer load through a descriptor around the code's constant table (CODE_TABLE_LOADS=1 reads it)"
+        );
+    }
+}
+
+/// Mac (trustno1 #2421, `gdkrt_shader::emit::halves_order_sites`): a
+/// wave64 compute program of more than 32 threads that loads a UAV after a
+/// UAV store with no group barrier between is named once, when it is
+/// translated (not when its translation comes from the cache): the
+/// console's lockstep orders that, 32-lane host waves do not. `barriers`:
+/// group barriers that order it (`HALVES_ORDER=1` places them);
+/// `unordered`: loads in divergent code no barrier can order. Addresses are
+/// not looked at, so it is an upper bound on the programs that race.
+#[cfg(windows)]
+fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
+    if let Some([barriers, unordered]) = gdkrt_shader::emit::halves_order_sites() {
+        tracing::info!(
+            hash = %hash,
+            barriers,
+            unordered,
+            translated = done.0.is_ok(),
+            "UAV order across 32-lane halves: a load after another lane's store with no barrier between"
         );
     }
 }

@@ -277,6 +277,8 @@ mod f64_tests;
 #[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
+mod halves_order_tests;
+#[cfg(test)]
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
@@ -1033,6 +1035,17 @@ pub fn uav_size_queries() -> [u32; 2] {
 /// counts twice: only none or some is meant.
 pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
+}
+
+/// Wave64 compute programs of more than 32 threads that load a UAV (or run
+/// an atomic on one) after a UAV store with no group barrier between, which
+/// the console's lockstep orders and 32-lane host waves do not
+/// (`lower::uav_order`; from trustno1-coder/gdkrt-NVIDIA #2421, mac): in
+/// the translation this thread made last, since the last call, the group
+/// barriers that would order it and the sites in divergent code no barrier
+/// can. `None`: no such program.
+pub fn halves_order_sites() -> Option<[u32; 2]> {
+    lower::take_halves_order()
 }
 
 /// [`emit`] made as `options` say.
