@@ -181,7 +181,7 @@ fn line() -> MutexGuard<'static, Line> {
 /// write (speculation candidates); refreshes where the title wrote under a
 /// flight's writes (byte-merge candidates); value waits met by a flight's
 /// bottom-of-pipe write.
-static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 const GIVEN: usize = 0;
 const AIR_SUM: usize = 1;
 const LISTS_SUM: usize = 2;
@@ -208,9 +208,33 @@ const HEAPS_NS: usize = 16;
 /// another value ([`check_ahead`]; must be 0).
 const AHEAD: usize = 17;
 const AHEAD_OTHERWISE: usize = 18;
+/// Table slots the plans looked up (`Step::Slot`), of them slots whose
+/// unordered view no list declared (the title wrote the slot again after
+/// the draw; [`slots_planned`]), and the lookups' ns.
+const SLOTS: usize = 19;
+const SLOTS_CHANGED: usize = 20;
+const SLOTS_NS: usize = 21;
+/// [`SLOTS_CHANGED`] over the run (tests).
+static SLOTS_CHANGED_ALL: AtomicU64 = AtomicU64::new(0);
 /// The same over the run (tests).
 static MET_AHEAD_ALL: AtomicU64 = AtomicU64::new(0);
 static MET_AHEAD_OTHERWISE_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// mac (the boat's pages outside the plan, 30 November): a plan looked up
+/// `looked` table slots (since `started`) and planned `changed` unordered
+/// views no list declared.
+pub(crate) fn slots_planned(looked: u64, changed: u64, started: Instant) {
+    STATS[SLOTS].fetch_add(looked, Relaxed);
+    STATS[SLOTS_CHANGED].fetch_add(changed, Relaxed);
+    STATS[SLOTS_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    SLOTS_CHANGED_ALL.fetch_add(changed, Relaxed);
+}
+
+/// [`slots_planned`]'s views no list declared, over the run (tests).
+#[cfg(test)]
+pub(crate) fn slots_changed() -> u64 {
+    SLOTS_CHANGED_ALL.load(Relaxed)
+}
 
 /// A plan took what the heaps' unordered views reach (since `started`).
 pub(crate) fn heaps_planned(started: Instant) {
@@ -912,7 +936,8 @@ pub(crate) fn line_part(frames: f64) -> String {
          found otherwise at its landing, must be 0), {:.1} value waits nothing in the air writes (not settled); settles by \
          what they met (its look done, title-memory programs, a declared range or land, a whole copy for a marked \
          write, the heaps' unordered views only): value waits {}, texture {}, title copy {}; {:.1} plans took the \
-         heaps' unordered views in {:.2} ms",
+         heaps' unordered views in {:.2} ms; table slots looked up {:.1} in {:.2} ms, of them unordered views no list \
+         declared (the title wrote the slot after the draw; planned) {:.2}",
         s[GIVEN] as f64 / f,
         s[GIVEN_AHEAD] as f64 / f,
         s[AIR_SUM] as f64 / given,
@@ -936,6 +961,9 @@ pub(crate) fn line_part(frames: f64) -> String {
         hits(G_COPY, f),
         s[HEAPS] as f64 / f,
         s[HEAPS_NS] as f64 / 1e6 / f,
+        s[SLOTS] as f64 / f,
+        s[SLOTS_NS] as f64 / 1e6 / f,
+        s[SLOTS_CHANGED] as f64 / f,
     )
 }
 
@@ -992,6 +1020,8 @@ struct Planned {
     /// Of it, what its lists declare and land (without the copies the
     /// heaps' unordered views reach).
     declared: Vec<(usize, usize)>,
+    /// Its ranges by kind ([`Plan::kinds`]; the detail lines).
+    kinds: Vec<(usize, usize, u8)>,
     /// It may write every copy until its look.
     everywhere: bool,
     /// It may set marks.
@@ -1087,7 +1117,7 @@ pub(crate) fn verify_give(value: u64, plan: &Plan) {
     let mut written = plan.lands.clone();
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let declared = plan.declared.clone();
-    verify().given.push_back(Planned { value, written, declared, everywhere: plan.memory, marks: plan.marks });
+    verify().given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, marks: plan.marks });
     VSTATS[V_GIVEN].fetch_add(1, Relaxed);
 }
 
@@ -1223,18 +1253,56 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
     if !planned.everywhere {
         let (mut outside, mut heaps) = (0u64, 0u64);
         let mut kinds = [0u64; 3];
+        // mac (the boat's pages outside the plan, 30 November): the first
+        // and last page outside, and in how many runs.
+        let (mut first, mut last, mut runs) = (usize::MAX, 0usize, 0u64);
+        let declared_by = &set.declared;
         let mut found = |x: usize, y: usize, kind: usize, copy: Option<&Arc<Shadow>>| {
             if !lander::covers(&planned.written, x, y) {
                 outside += 1;
                 kinds[kind] += 1;
+                runs += u64::from(x != last);
+                (first, last) = (first.min(x), y);
                 if V_DETAILS.fetch_add(1, Relaxed) < 8 {
                     let (start, len) = copy.map_or((0, 0), |c| c.range());
+                    // What it was tested against: the plan's ranges beside
+                    // it (the one below with its kinds), and the declared
+                    // range of the look on its copy reaching furthest from
+                    // at or below it, with how many the copy has.
+                    let at = planned.written.partition_point(|r| r.1 <= x);
+                    let below = at.checked_sub(1).map(|i| planned.written[i]);
+                    let above = planned.written.get(at).copied();
+                    let below_kinds: Vec<&str> = below.map_or(Vec::new(), |(a, b)| {
+                        let mut k: Vec<&str> = planned
+                            .kinds
+                            .iter()
+                            .filter(|r| r.0 < b && a < r.1)
+                            .map(|r| match r.2 {
+                                KIND_DECLARED => "declared or landed",
+                                KIND_MARKED => "a marked write's pages",
+                                KIND_HEAPS => "the heaps' unordered views",
+                                _ => "other",
+                            })
+                            .collect();
+                        k.sort_unstable();
+                        k.dedup();
+                        k
+                    });
+                    let declared = copy.and_then(|c| declared_by.get(&(Arc::as_ptr(c) as usize)));
+                    let near = declared.and_then(|l| l.iter().filter(|r| r.0 <= x).max_by_key(|r| r.1).copied());
+                    let range = |r: Option<(usize, usize)>| r.map_or("none".to_owned(), |(a, b)| format!("{a:#x}..{b:#x}"));
                     tracing::warn!(
                         value,
                         page = format_args!("{x:#x}..{y:#x}"),
                         kind = ["a marked page", "a declared range", "a landing"][kind],
                         copy = format_args!("{start:#x}+{len:#x}"),
                         marked_copy = copy.is_some_and(|c| c.marked()),
+                        aliased = copy.is_some_and(|c| c.is_aliased()),
+                        planned_below = %range(below),
+                        planned_below_kinds = ?below_kinds,
+                        planned_above = %range(above),
+                        declared_near = %range(near),
+                        declared_on_copy = declared.map_or(0, Vec::len),
                         "LANDER=verify2: a page written outside what the relay planned"
                     );
                 }
@@ -1272,6 +1340,9 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
                     value,
                     outside,
                     marks,
+                    first = format_args!("{first:#x}"),
+                    last = format_args!("{last:#x}"),
+                    runs,
                     "LANDER=verify2: a submission wrote outside what the relay planned for it"
                 );
             }
@@ -1335,7 +1406,9 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
          outside what the relay planned {:.2} ({:.1} pages: {:.1} marked, {:.1} declared, {:.1} landed; {:.2} \
          marked with no marks planned; must be 0), pages the plan covers only through the heaps' unordered copies \
          {:.1}; pages landed outside the write set {:.1} (must be 0); finishes not paired with a plan {:.2}; value \
-         waits the relay meets ahead by a pending value {:.1}, of them found otherwise after the finish {:.2} (must be 0)",
+         waits the relay meets ahead by a pending value {:.1}, of them found otherwise after the finish {:.2} (must be 0); \
+         table slots the plans looked up {:.1} in {:.2} ms, of them unordered views no list declared (the title wrote \
+         the slot after the draw; planned) {:.2}",
         s[V_GIVEN],
         s[V_LANDING_NS] / 1e6,
         s[V_WRITTEN],
@@ -1355,6 +1428,9 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
         s[V_UNPAIRED],
         s[V_AHEAD],
         s[V_AHEAD_OTHERWISE],
+        STATS[SLOTS].swap(0, Relaxed) as f64 / f,
+        STATS[SLOTS_NS].swap(0, Relaxed) as f64 / 1e6 / f,
+        STATS[SLOTS_CHANGED].swap(0, Relaxed) as f64 / f,
     )
 }
 

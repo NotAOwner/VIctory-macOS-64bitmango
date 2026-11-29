@@ -1326,38 +1326,49 @@ impl Host {
         };
         let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
         let mut marked_reach: super::relay::ByCopy = Vec::new();
+        // mac (the boat's pages outside the plan, 30 November): the table
+        // slots the lists' draws read, by heap, and what they declared.
+        let mut slots: Vec<(std::sync::Arc<crate::bindless::Viewed>, Vec<u32>)> = Vec::new();
+        let mut declared: Vec<(usize, usize)> = Vec::new();
+        // A write shaders may make: `[at, at + n)` of `copy`, marked or not.
+        let mut write = |plan: &mut super::relay::Plan, copy: &std::sync::Arc<crate::shadow::Shadow>, at: usize, n: usize, marked: bool| {
+            plan.marks |= marked;
+            // mac (the marked-write plan, 29 November): until the look reads
+            // the marks, what a marked write reaches: its view's range (a
+            // view's mark entry names the pages of the bytes written through
+            // it from its first byte, `Shadow::mark_entry`), in the whole
+            // pages the marks name, cut to the copy. The copy whole before:
+            // on the console textures and buffers share memory, and the
+            // texture and title-copy gates met it far from the write.
+            // verify2's (b) counts a marked page outside it.
+            if marked {
+                let (from, len) = copy.page_range(at as u64, n as u64);
+                let range = (from as usize, (from + len) as usize);
+                match marked_reach.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                    Some((_, list)) => list.push(range),
+                    None => marked_reach.push((copy.clone(), vec![range])),
+                }
+                return;
+            }
+            let range = (at, at + n);
+            plan.kinds.push((range.0, range.1, super::relay::KIND_DECLARED));
+            match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
+                Some((_, list)) => list.push(range),
+                None => plan.copies.push((copy.clone(), vec![range])),
+            }
+        };
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
                 match step {
                     Step::GpuWrite(copy, at, n, marked, _) => {
-                        plan.marks |= *marked;
-                        // mac (the marked-write plan, 29 November): until the
-                        // look reads the marks, what a marked write reaches:
-                        // its view's range (a view's mark entry names the
-                        // pages of the bytes written through it from its
-                        // first byte, `Shadow::mark_entry`), in the whole
-                        // pages the marks name, cut to the copy. The copy
-                        // whole before: on the console textures and buffers
-                        // share memory, and the texture and title-copy gates
-                        // met it far from the write. verify2's (b) counts a
-                        // marked page outside it.
-                        if *marked {
-                            let (from, len) = copy.page_range(*at as u64, *n as u64);
-                            let range = (from as usize, (from + len) as usize);
-                            match marked_reach.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                                Some((_, list)) => list.push(range),
-                                None => marked_reach.push((copy.clone(), vec![range])),
-                            }
-                            continue;
-                        }
-                        let range = (*at, at + n);
-                        plan.kinds.push((range.0, range.1, super::relay::KIND_DECLARED));
-                        match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                            Some((_, list)) => list.push(range),
-                            None => plan.copies.push((copy.clone(), vec![range])),
-                        }
+                        declared.push((*at, at + n));
+                        write(&mut plan, copy, *at, *n, *marked);
                     }
+                    Step::Slot(viewed, index) => match slots.iter_mut().find(|(v, _)| std::sync::Arc::ptr_eq(v, viewed)) {
+                        Some((_, list)) => list.push(*index),
+                        None => slots.push((viewed.clone(), vec![*index])),
+                    },
                     Step::Memory(_) => {
                         plan.memory = true;
                         plan.marks = true;
@@ -1384,6 +1395,34 @@ impl Host {
                 };
                 (at, value, n)
             }));
+        }
+        // mac (the boat's pages outside the plan, 30 November): a table
+        // slot's view now, where the title wrote the slot again after the
+        // draw that declared the view it read (the boat's verify2: 89 marked
+        // pages of an aliased region outside the plan, one submission):
+        // shaders write through the view now. Planned as the draw would have
+        // declared it (`crate::draw`'s `readable`; marked where its copy
+        // marks); views a list declares already add nothing.
+        if !slots.is_empty() {
+            let started = Instant::now();
+            super::lander::join(&mut declared, std::iter::empty());
+            let mut looked = 0u64;
+            let mut now = Vec::new();
+            for (viewed, indices) in &slots {
+                looked += indices.len() as u64;
+                crate::bindless::slot_writes(viewed, indices, |copy, at, n| {
+                    let n = n.min(copy.left(at)) as usize;
+                    let at = at as usize;
+                    if n > 0 && !super::lander::covers(&declared, at, at + n) {
+                        now.push((copy.clone(), at, n));
+                    }
+                });
+            }
+            let changed = now.len() as u64;
+            for (copy, at, n) in now {
+                write(&mut plan, &copy, at, n, copy.marked());
+            }
+            super::relay::slots_planned(looked, changed, started);
         }
         // Per copy: the marked writes' pages joined, their hull past
         // `MARKED_MOST` ranges (as `crate::bindless::written_reach`). A copy
@@ -3527,6 +3566,82 @@ mod tests {
         }
         drop(plan);
         drop(lists);
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (the boat's pages outside the plan, 30 November): a draw declares
+    /// the unordered view it read in a table slot (page 1); the title writes
+    /// the slot again before the submission (a view on page 3). Shaders
+    /// write through the view now and mark its page: the plan of the
+    /// declarations alone missed it (verify2's (b) counted it); the plan now
+    /// holds it, counted as a slot view no list declared, and verify2 finds
+    /// nothing outside. An unchanged slot adds nothing.
+    #[test]
+    fn relay_plans_a_table_slot_the_title_wrote_after_the_draw() {
+        use crate::bindless::{Seen, Viewed};
+        use crate::host::lander::WriteSet;
+        use crate::host::relay::{self, KIND_MARKED, Plan};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let marked = copy.marked();
+        let viewed = std::sync::Arc::new(Viewed::new(false));
+        // The draw: the view in slot 7 then, on page 1, declared.
+        viewed.set_seen(7, Some(Seen::Buffer(copy.clone(), (p + PAGE + 0x100) as u64, 0x200, true)));
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        list.defer_gpu_write(&copy, p + PAGE + 0x100, 0x200, marked);
+        list.defer_slot(&viewed, 7);
+        list.close();
+        let changed = relay::slots_changed();
+        let page1 = if marked { (p + PAGE, p + 2 * PAGE) } else { (p + PAGE + 0x100, p + PAGE + 0x300) };
+        let page3 = if marked { (p + 3 * PAGE, p + 4 * PAGE) } else { (p + 3 * PAGE + 0x40, p + 3 * PAGE + 0x140) };
+        let of_copy = |plan: &Plan| -> Vec<(usize, usize)> {
+            let mut l: Vec<(usize, usize)> = plan
+                .copies
+                .iter()
+                .filter(|(c, _)| std::sync::Arc::ptr_eq(c, &copy))
+                .flat_map(|(_, l)| l.iter().copied())
+                .collect();
+            l.sort_unstable();
+            l
+        };
+        // The slot as the draw read it: the declaration only.
+        let before = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        assert_eq!(of_copy(&before), vec![page1], "the declared view only");
+        assert_eq!(relay::slots_changed(), changed, "an unchanged slot adds nothing");
+        // The title writes the slot again: a view on page 3.
+        viewed.set_seen(7, Some(Seen::Buffer(copy.clone(), (p + 3 * PAGE + 0x40) as u64, 0x100, true)));
+        let plan = Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        assert_eq!(of_copy(&plan), vec![page1, page3], "the declared view and the view now in the slot");
+        assert_eq!(relay::slots_changed(), changed + 1, "counted as a view no list declared");
+        if marked {
+            assert!(plan.kinds.contains(&(page3.0, page3.1, KIND_MARKED)), "planned as a marked write: {:x?}", plan.kinds);
+            // verify2: the look has the declared range and the page the
+            // shaders marked through the view now.
+            let landed = || {
+                let mut set = WriteSet::default();
+                set.copy(&copy, p + PAGE + 0x100, 0x200, true);
+                set.marked_page(&copy, p + 3 * PAGE);
+                set
+            };
+            let found = relay::verify_found();
+            relay::verify_give(u64::MAX - 4, &before);
+            relay::verify_landed(u64::MAX - 4, landed(), Duration::ZERO);
+            assert_eq!(relay::verify_found().1, found.1 + 1, "the declarations' plan missed the page (verify2's (b))");
+            relay::verify_give(u64::MAX - 3, &plan);
+            relay::verify_landed(u64::MAX - 3, landed(), Duration::ZERO);
+            assert_eq!(relay::verify_found().1, found.1 + 1, "the plan now holds it: nothing outside");
+        }
+        viewed.set_seen(7, None);
+        drop((before, plan, list));
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);

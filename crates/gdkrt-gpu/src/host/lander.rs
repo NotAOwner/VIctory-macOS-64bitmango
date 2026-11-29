@@ -395,7 +395,11 @@ impl WriteSet {
     /// The page at `page` of `copy`, which its shaders marked as written.
     pub(crate) fn marked_page(&mut self, copy: &Arc<Shadow>, page: usize) {
         self.push(copy, page, crate::watch::PAGE, true);
-        if !copy.is_aliased() && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
+        // mac (the boat's pages outside the plan, 30 November): `verify2`
+        // keeps an aliased copy's too, so that its (b) tells a marked page
+        // from a declared range there (it called the boat's marked pages of
+        // an aliased region "a declared range").
+        if (!copy.is_aliased() || mode() == Mode::VerifyRelay) && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
             self.marked.entry(Arc::as_ptr(copy) as usize).or_default().push(page);
         }
     }
