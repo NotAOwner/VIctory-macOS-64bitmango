@@ -639,6 +639,17 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// mac (`MASK_COUNT`, `crate::mask_count`): the hash of `this`'s
+/// `stage` shader as the pipeline lines print it, as a number; `None` for a
+/// null pipeline or a stage it does not have.
+pub(crate) fn stage_hash(this: This, stage: &str) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let shader = pipeline(this).shaders.iter().find(|s| s.stage == stage)?;
+    u64::from_str_radix(&shader.hash, 16).ok()
+}
+
 /// The host pipeline of a title pipeline; `None` if it is skipped, one of its
 /// shaders does not translate, the host refuses it, or it is still being made
 /// (its first use starts that, see [`make`]).

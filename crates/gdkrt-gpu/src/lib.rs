@@ -68,6 +68,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// mac: `MASK_COUNT=1`, log only.
+mod mask_count;
 // mac: `EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
 #[cfg(windows)]
