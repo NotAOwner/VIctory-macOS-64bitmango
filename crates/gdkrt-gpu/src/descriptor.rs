@@ -248,6 +248,9 @@ pub(crate) fn sync_heaps() {
 #[cfg(windows)]
 pub(crate) fn sync_heaps_ahead(ran: &dyn Fn() -> bool) {
     let _round = ahead::Round::start();
+    // mac: the lock's holder is in a round, and its tail from the GPU's
+    // finish is timed (`crate::serial_clocks`), log only.
+    let _clock = crate::serial_clocks::round();
     sync(Some(ran));
 }
 
@@ -568,7 +571,7 @@ pub(crate) fn make_read(slots: &[u32]) {
     tests::while_making(slots);
     // Several at a time (each a committed texture; hundreds in a new shot,
     // 7 % of the submitting thread when made one by one, run evict5).
-    crate::texture::in_parallel(placed.len(), |i| {
+    crate::texture::in_parallel(crate::serial_clocks::Parallel::Slots, placed.len(), |i| {
         let _ = host::placed_texture(&placed[i]);
     });
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());

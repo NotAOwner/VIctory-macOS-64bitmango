@@ -53,11 +53,16 @@ pub(in crate::host) fn declared(copy: &crate::shadow::Shadow) {
     }
 }
 
-/// The submission lock, its wait counted for the thread.
-pub(super) fn lock_submitted(lock: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+/// The submission lock, its wait counted for the thread; mac: and by what
+/// the holder did as it began (`crate::serial_clocks`), `preparing`: the
+/// waiter prepares a submission next (`Host::run`), else it settles.
+pub(super) fn lock_submitted(lock: &Mutex<u64>, preparing: bool) -> std::sync::MutexGuard<'_, u64> {
+    let holder = crate::serial_clocks::holder();
     let at = Instant::now();
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    crate::flights::threads::add(crate::flights::threads::Spent::Lock, at.elapsed().as_micros() as u64);
+    let waited = at.elapsed();
+    crate::flights::threads::add(crate::flights::threads::Spent::Lock, waited.as_micros() as u64);
+    crate::serial_clocks::lock_wait(preparing, holder, waited);
     held
 }
 

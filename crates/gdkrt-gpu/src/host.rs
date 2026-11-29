@@ -1958,6 +1958,10 @@ impl Host {
         };
         let _holding = Holding::enter();
         let started = std::time::Instant::now();
+        // mac: the parts of this preparing (`crate::serial_clocks`), log only.
+        use crate::serial_clocks::{Part, lap};
+        let mut part = crate::serial_clocks::open(started);
+        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Preparing);
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
         #[cfg(feature = "diagnostics")]
@@ -1970,12 +1974,14 @@ impl Host {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Evict);
         }
         crate::resource::evict_unused();
+        lap(&mut part, Part::Evict);
         // The first shader writing through a heap may run in this
         // submission: unordered views left null are made again first.
         if crate::bindless::take_remake() {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Remake);
             crate::descriptor::remake_unordered();
         }
+        lap(&mut part, Part::Remake);
         // Descriptors the title copied into its heaps itself, before the
         // heaps' views are brought up to date below.
         #[cfg(feature = "diagnostics")]
@@ -1986,6 +1992,7 @@ impl Host {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Heaps);
         }
         crate::descriptor::sync_heaps();
+        lap(&mut part, Part::HeapSync);
         #[cfg(feature = "diagnostics")]
         drop(syncing);
         // Textures heap-indexing shaders may read, uploaded first by a list
@@ -2035,6 +2042,7 @@ impl Host {
                 })
             })
             .flatten();
+        lap(&mut part, Part::Uploads);
         // mac (E2b, E2c): once the one left is finished, for whatever
         // reason, the textures kept (E2c: and those its landing told) are
         // brought up at once (before any later step of this submission
@@ -2115,14 +2123,18 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::PreludeUs);
+            let preluding = crate::serial_clocks::now();
             if let Some((prelude, uav_to_srv)) = list.prelude(split_preludes) {
                 if uav_to_srv && !lists.is_empty() {
                     native_boundaries.push(lists.len());
                 }
                 lists.push(Some(prelude));
             }
+            crate::serial_clocks::since(preluding, Part::Preludes);
             lists.push(list.list.cast().ok());
         }
+        // (What lies between the lists' steps and preludes is not timed.)
+        part = crate::serial_clocks::now();
         // mac: with flights, while the submission left still runs, the
         // refreshes of copies it can neither write nor land in are made
         // early; then it is finished, and the others are made.
@@ -2138,9 +2150,11 @@ impl Host {
             }
         }
         batch.flush();
+        lap(&mut part, Part::Flush);
         batch.count_zero_copy();
         #[cfg(feature = "diagnostics")]
         batch.log_refreshes(*submitted + 1, runs.len());
+        lap(&mut part, Part::ZeroCopy);
         // mac: one submission on the host GPU at a time. (E5's counter,
         // log only: what this one had on it, if it still runs.)
         let two = unwaited::flights::two::before_give(&beside);
@@ -2151,6 +2165,8 @@ impl Host {
         // Time finishing it is not this one's preparing.
         let aside = beside.as_ref().map_or(Duration::ZERO, |b| b.finishing);
         let prepared = std::time::Instant::now();
+        crate::serial_clocks::commit(part, prepared, prepared - started, aside);
+        holder.set(crate::serial_clocks::Holder::Giving);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
         // Diagnostics: each list on its own, timed (`GPU_TIMING`).
@@ -2233,6 +2249,7 @@ impl Host {
         {
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
             let ran = Ran { gpu: Duration::ZERO, removed_in, batch, heaps, traced };
+            crate::serial_clocks::before_giving(prepared);
             self.leave(&mut submitted, groups[0], mark, title, ran, uploads.is_some());
             return true;
         }
@@ -2272,6 +2289,7 @@ impl Host {
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 match waited {
                     Ok(()) => {
+                        let _waiting = crate::serial_clocks::hold(crate::serial_clocks::Holder::GpuWait);
                         self.wait_for(*submitted);
                         true
                     }
@@ -2376,6 +2394,8 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(aside).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        // (The holder's mark back before `finish` gives the lock up.)
+        drop(holder);
         self.finish(Some(submitted), runs, Ran { gpu, removed_in, batch, heaps, traced });
         false
     }
@@ -2386,6 +2406,9 @@ impl Host {
     /// given up before a listed frame's dumps (diagnostics); none for a
     /// submission finished later ([`unwaited`]), whose finisher keeps it.
     fn finish(&self, submitted: Option<std::sync::MutexGuard<'_, u64>>, runs: &[&HostList], ran: Ran) {
+        // mac: before and after the copying back, timed (`crate::serial_clocks`).
+        let entered = crate::serial_clocks::now();
+        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
         let Ran { gpu, removed_in, batch, heaps, traced } = ran;
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
@@ -2426,6 +2449,7 @@ impl Host {
         // submission, however many dispatches declared it (the world's
         // passes declare the same big ranges dozens of times).
         let copying = std::time::Instant::now();
+        crate::serial_clocks::finish_head(entered, copying);
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
         // One list's lock at a time: a submission may name a list twice.
@@ -2603,7 +2627,7 @@ impl Host {
             }
             let shadow_ranges: Vec<(u64, u64)> = groups.iter().map(|(s, _)| s.range()).collect();
             if groups.len() >= 2 && crate::shadow::copy_back_ranges_disjoint(&shadow_ranges) {
-                crate::texture::in_parallel(groups.len(), |i| {
+                crate::texture::in_parallel(crate::serial_clocks::Parallel::CopyBack, groups.len(), |i| {
                     let (shadow, items) = &groups[i];
                     for &(address, len, goes_back) in items {
                         if goes_back {
@@ -2653,7 +2677,8 @@ impl Host {
                 work();
             }
         }
-        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let copied = std::time::Instant::now();
+        COPY_BACK[0].fetch_add((copied - copying).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsBack, crate::copystat::page_faults().saturating_sub(faults));
         for list in runs {
@@ -2667,6 +2692,9 @@ impl Host {
         release_retired();
         release_later(Box::new((batch, back, withheld, heaps)));
         self.log_messages();
+        crate::serial_clocks::finish_tail(copied);
+        // (The mark back before a listed frame's dumps give the lock up.)
+        drop(holder);
         // A listed frame: what this submission's lists drew, as it is now
         // (the dumps submit lists of their own).
         #[cfg(feature = "diagnostics")]
@@ -4244,11 +4272,27 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch, mut gate: Option<&mut dyn FnMut(&Step)>) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
+        // mac: each step timed by kind from its start to the next one's
+        // (`crate::serial_clocks`), log only.
+        let mut clock = crate::serial_clocks::Steps::new();
         for step in &self.deferred().copies {
             if let Some(gate) = gate.as_mut() {
                 gate(step);
             }
             let started = std::time::Instant::now();
+            clock.step(started, {
+                use crate::serial_clocks::Step as S;
+                match step {
+                    Step::Heap(_) => S::Heap,
+                    Step::Memory(_) => S::Memory,
+                    Step::Slot(..) => S::Slot,
+                    Step::Refresh(..) => S::Refresh,
+                    Step::Host(_) | Step::Own(..) => S::Host,
+                    Step::GpuWrite(..) => S::GpuWrite,
+                    Step::Copy(..) | Step::Move(..) | Step::Fill(..) => S::Copy,
+                    Step::Texture(..) => S::Texture,
+                }
+            });
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed(
                 started,
@@ -4353,6 +4397,7 @@ impl HostList {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        clock.end();
     }
 }
 
@@ -4838,7 +4883,7 @@ impl Batch {
             let results: Vec<Mutex<RefreshOut>> =
                 (0..work.len()).map(|_| Mutex::default()).collect();
             let early = self.early;
-            crate::texture::in_parallel(work.len(), |i| {
+            crate::texture::in_parallel(crate::serial_clocks::Parallel::Refresh, work.len(), |i| {
                 let (shadow, ranges) = &work[i];
                 let mut out = Vec::new();
                 for (from, to) in ranges.iter() {
@@ -5703,6 +5748,8 @@ impl Meter {
                  ab = crate::ab::label().map_or(String::new(), |side| format!("; ab={side}"))
             );
             unwaited::log(report_frames);
+            // mac: the serial path's parts and waits, always.
+            crate::serial_clocks::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

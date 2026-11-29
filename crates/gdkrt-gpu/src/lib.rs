@@ -136,6 +136,9 @@ mod copy_back_spans;
 #[cfg(any(windows, test))]
 mod snapshot_spans;
 pub mod signature;
+// mac: the serial path's clocks (`notes/serial-path-budget.md`), log only;
+// plain std, so its tests run everywhere.
+mod serial_clocks;
 mod mac_switches;
 mod switch;
 #[cfg(windows)]

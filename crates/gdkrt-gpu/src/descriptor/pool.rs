@@ -180,8 +180,13 @@ impl Drop for Closing<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state();
         state.job = None;
-        while state.inside > 0 {
-            state = self.0.left.wait(state).unwrap_or_else(|e| e.into_inner());
+        // mac: a wait for the workers is timed (`crate::serial_clocks`), log only.
+        if state.inside > 0 {
+            let waiting = crate::serial_clocks::now();
+            while state.inside > 0 {
+                state = self.0.left.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            crate::serial_clocks::pool_wait(waiting);
         }
     }
 }

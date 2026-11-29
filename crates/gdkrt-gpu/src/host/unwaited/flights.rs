@@ -738,7 +738,7 @@ impl Host {
         &self,
         next: &[&HostList],
     ) -> (std::sync::MutexGuard<'_, u64>, Option<Beside>) {
-        let mut submitted = super::lines::lock_submitted(&self.submitted);
+        let mut submitted = super::lines::lock_submitted(&self.submitted, true);
         // Not a list it runs too (a list submitted twice): its steps are
         // looked at under the list's lock, which finishing it takes.
         let running = (VALUE.load(Acquire) != 0)
