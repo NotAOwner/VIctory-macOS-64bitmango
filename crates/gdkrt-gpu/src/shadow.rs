@@ -2504,6 +2504,21 @@ pub(crate) fn has_aliased_overlap(start: u64, end: u64) -> bool {
     map.range(start..end).next().is_some()
 }
 
+/// mac (`NMT_PAGES`, the write-fault handler): [`has_aliased_overlap`]
+/// without waiting for the registry's lock: `None` if it is held for writing.
+pub(crate) fn try_aliased_overlap(start: u64, end: u64) -> Option<bool> {
+    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return Some(false);
+    }
+    let map = match ALIASED.try_read() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let lowest = start.saturating_sub(ALIASED_SPAN.load(Ordering::Relaxed));
+    Some(map.range(lowest..end).any(|(&s, sh)| s + sh.len > start))
+}
+
 pub(crate) fn register_aliased(shadow: Arc<Shadow>) {
     ALIASED_SPAN.fetch_max(shadow.len, Ordering::Relaxed);
     let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
