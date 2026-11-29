@@ -110,6 +110,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the program `ALPHA_LIGHT` works after
+                // (`crate::alpha_light`; nothing while it is off).
+                #[cfg(windows)]
+                crate::alpha_light::note_program(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -612,6 +616,10 @@ struct Pipeline {
     /// unless `AB` flips it: then what either side leaves out).
     #[cfg(windows)]
     ray_pass: u8,
+    /// mac: whether its program is the one `ALPHA_LIGHT` works
+    /// after ([`alpha_light`]; always false while it is off).
+    #[cfg(windows)]
+    alpha_light: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -751,6 +759,13 @@ pub(crate) fn ray_pass_is_left_out(this: This, b: bool) -> bool {
 #[cfg(windows)]
 pub(crate) fn ambient_role(this: This) -> u8 {
     if this.is_null() { 0 } else { pipeline(this).ambient }
+}
+
+/// mac: whether the title pipeline's program is the one
+/// `ALPHA_LIGHT` works after ([`crate::alpha_light`]).
+#[cfg(windows)]
+pub(crate) fn alpha_light(this: This) -> bool {
+    !this.is_null() && pipeline(this).alpha_light
 }
 
 /// A title DLL was mapped at `base`, `size` bytes (the acceleration-
@@ -961,6 +976,8 @@ fn hand_out(
     } else {
         0
     };
+    #[cfg(windows)]
+    let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -974,6 +991,8 @@ fn hand_out(
         ambient,
         #[cfg(windows)]
         ray_pass,
+        #[cfg(windows)]
+        alpha_light,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

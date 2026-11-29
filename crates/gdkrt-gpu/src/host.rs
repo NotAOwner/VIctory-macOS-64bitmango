@@ -401,6 +401,7 @@ fn create() -> windows::core::Result<Host> {
         crate::pipeline::no_depth_write::note();
         crate::ambient::announce();
         crate::ray_skip::announce();
+        crate::alpha_light::announce();
         crate::exposure_rate::announce();
         crate::texback::announce();
         // The console fuses its multiply-adds (`v_fma_f32`, `v_fmac_f32`,

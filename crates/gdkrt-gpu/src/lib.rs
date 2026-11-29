@@ -31,6 +31,12 @@ mod ambient_estimate_set;
 mod ambient_set;
 #[cfg(windows)]
 mod alias;
+// mac: `ALPHA_LIGHT=0|<scale>`, off by default.
+#[cfg(windows)]
+mod alpha_light;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod alpha_light_set;
 // mac: stage 2's GPU side (`ALIAS_PHYSICAL=gpu`).
 #[cfg(windows)]
 mod alias_physical;
