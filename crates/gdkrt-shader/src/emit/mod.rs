@@ -722,6 +722,15 @@ pub struct Options {
     /// `FAST_MATH` (ryriiiigh, `fork/gdkrt-shader-speed.patch`). The
     /// shader cache keys on it. Mac.
     pub fast_math: bool,
+    /// With [`Options::halves_whole_wave`]: a first-lane read under a
+    /// narrowed EXEC is handed over across the halves at one group barrier
+    /// (each half's ballot of EXEC and the value of its own first lane in
+    /// it, `lower::exchange`) instead of two (the ballot, then the chosen
+    /// lane's value), and with one dword a host wave instead of one a
+    /// thread. The same value. After notmytempo's `FAST_EXCHANGE`
+    /// (ryriiiigh, `fork/gdkrt-shader-speed.patch`: the fused pair
+    /// exchange). The shader cache keys on it. Mac.
+    pub halves_fast_first: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1262,6 +1271,7 @@ fn emit_form(
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
+            fast_first: options.halves_fast_first,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {

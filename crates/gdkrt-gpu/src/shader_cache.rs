@@ -543,6 +543,16 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And the first lane handed over at one barrier
+    // (`HALVES_FAST_FIRST=1`); off, nothing.
+    let key = if options.halves_fast_first {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves fast first");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -621,6 +631,7 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         halves_order: crate::mac_switches::halves_order(),
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
+        halves_fast_first: crate::mac_switches::fast_first(),
     }
 }
 
@@ -1088,6 +1099,19 @@ mod tests {
         let ordered = gdkrt_shader::emit::Options { halves_order: true, ..off };
         assert_ne!(translation_build(ordered), translation_build(gdkrt_shader::emit::Options { fast_math: true, ..ordered }));
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { fast_math: false, ..off }));
+    }
+
+    /// The first lane handed over at one barrier
+    /// (`Options::halves_fast_first`) changes translations, so the cache
+    /// keys on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_halves_fast_first() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { halves_fast_first: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let fast = gdkrt_shader::emit::Options { fast_math: true, ..off };
+        assert_ne!(translation_build(fast), translation_build(gdkrt_shader::emit::Options { halves_fast_first: true, ..fast }));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { halves_fast_first: false, ..off }));
     }
 
     fn shader() -> HostShader {

@@ -230,6 +230,12 @@ pub(crate) struct Mac {
     /// ([`super::fast_math`], `emit::Options::fast_math`; after
     /// notmytempo's `FAST_MATH`).
     pub fast_math: bool,
+    /// With [`Mac::whole_wave`]: a first-lane read under a narrowed EXEC
+    /// is handed over at one barrier, each half's ballot and its own first
+    /// lane's value together, instead of the ballot and then the lane
+    /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`;
+    /// after notmytempo's `FAST_EXCHANGE`).
+    pub fast_first: bool,
 }
 
 thread_local! {

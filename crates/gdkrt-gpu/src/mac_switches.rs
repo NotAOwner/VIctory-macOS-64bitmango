@@ -210,6 +210,25 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
+/// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/gdkrt-shader-speed.patch`,
+/// the fused pair exchange): whether, with `HALVES_WHOLE_WAVE=1`, a
+/// first-lane read under a narrowed EXEC is handed over across the 32-lane
+/// halves at one group barrier, each half's ballot and its own first lane's
+/// value together, instead of two (`gdkrt_shader::emit::Options::halves_fast_first`).
+/// Only with `HALVES_FAST_FIRST=1`. The same value.
+pub(crate) fn fast_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HALVES_FAST_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HALVES_FAST_FIRST=1: a first-lane read under a narrowed EXEC is handed over across the halves at one barrier"
+            );
+        }
+        on
+    })
+}
+
 /// From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254

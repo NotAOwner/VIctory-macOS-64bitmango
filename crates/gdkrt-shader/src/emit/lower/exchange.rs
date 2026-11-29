@@ -342,6 +342,9 @@ impl Lower<'_> {
         let b = self.cur_ir;
         let exec = inst.read(Reg::S(EXEC))?;
         let &m = self.x.st.masks.get(&exec)?;
+        if self.x.mac.fast_first {
+            return self.exchanged_first_once(b, m, x);
+        }
         // Both hand-overs, or neither.
         let lanes = self.exchange_in(b) || self.exchange_together(b);
         if !(lanes && self.exchange_halves_in(b)) {
@@ -366,6 +369,52 @@ impl Lower<'_> {
         let some_lo = self.s.m.cmp(c, pred::NE, lo, zero);
         let first = self.s.m.select(c, some_lo, flo, fhi);
         self.exchanged_lane(x, first)
+    }
+
+    /// Mac (`fast_first`, after notmytempo's `FAST_EXCHANGE`, which hands
+    /// the two over in one): [`Lower::exchanged_first`] with one hand-over
+    /// instead of two. Each half takes its own lanes' ballot of the
+    /// console's EXEC `m` and the value of `x` in its lowest lane in it
+    /// (lane 0 where it has none, by the host's lane read); both dwords go
+    /// over at one barrier ([`Lower::exchanged_halves_n`]). The console's
+    /// first lane is the lower half's where that half has a lane in EXEC,
+    /// else the upper half's where it has one, else lane 0, the lower
+    /// half's lane 0: the lower half's value unless only the upper half has
+    /// lanes. A console wave with no upper half reads no lanes for it.
+    ///
+    /// In the halves each host lane `n` is console lane `32h + n`
+    /// ([`Lower::relabelled_flat`]), so a half's ballot bit and its lane
+    /// read name the same console lane; every lane of the group runs the
+    /// block (as the two hand-overs need), so the host's lane read finds
+    /// that lane, and the ballot and the lane read are the same in every
+    /// lane of the host wave (the module notes, 5).
+    fn exchanged_first_once(&mut self, b: usize, m: Bool, x: V) -> Option<V> {
+        let per_set = self.exchange_slots()?;
+        let here = self.exchange_in(b) || self.exchange_together(b);
+        if !(here && self.exchange_takes(per_set / 4)) {
+            return None;
+        }
+        let c = self.cur;
+        let bit = self.boolean(m, c).ok()?;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let own = self.s.m.extract(c, r, 0);
+        let zero = self.s.m.i32(0);
+        let lowest = self.unary_bits(c, 32, own);
+        let none = self.s.m.cmp(c, pred::EQ, own, zero);
+        let lane = self.s.m.select(c, none, zero, lowest);
+        let value = self.read_lane(x, lane);
+        let got = self.exchanged_halves_n(c, &[own, value], &[zero, zero]);
+        let [(lo_bits, hi_bits), (lo, hi)] = got[..] else {
+            unreachable!("two dwords")
+        };
+        let c = self.cur;
+        let lower_has = self.s.m.cmp(c, pred::NE, lo_bits, zero);
+        let upper_none = self.s.m.cmp(c, pred::EQ, hi_bits, zero);
+        let lower = self.s.m.bin(c, Bin::Or, lower_has, upper_none);
+        Some(self.s.m.select(c, lower, lo, hi))
     }
 
     /// Whether the first-lane read `inst` (of the block being lowered) reads
@@ -491,6 +540,65 @@ impl Lower<'_> {
             self.exchange_barrier(at);
         }
         (lo, hi)
+    }
+
+    /// [`Lower::exchanged_halves`] of several dwords at one barrier: `xs[i]`
+    /// (the same in every lane of a host wave) as the lower and the upper
+    /// half of the reader's console wave hold it, `missing[i]` for an upper
+    /// half the group does not have. Slots of its own, `xs.len()` dwords a
+    /// host wave; the caller has taken their bytes. The module notes, 5.
+    pub(super) fn exchanged_halves_n(&mut self, at: usize, xs: &[V], missing: &[V]) -> Vec<(V, V)> {
+        let threads: u32 = self.s.threads.expect("compute").iter().product();
+        let waves = threads.div_ceil(64) * 2;
+        let n = xs.len() as u32;
+        let i32t = self.s.t.i32;
+        let arr = self.s.m.array(waves * n, i32t);
+        let name = format!("exchange{}", self.exchange.made);
+        let slots = self.s.m.global(&name, arr, 3);
+        self.exchange.made += 1;
+        let flat = self.relabelled_flat();
+        let (five, k, zero) = (self.s.m.i32(5), self.s.m.i32(waves), self.s.m.i32(0));
+        let wave = self.s.m.bin(at, Bin::LShr, flat, five);
+        let inside = self.s.m.cmp(at, pred::IULT, wave, k);
+        let wave = self.s.m.select(at, inside, wave, zero);
+        let (even, one, width) = (self.s.m.i32(!1), self.s.m.i32(1), self.s.m.i32(n));
+        let slot = |l: &mut Self, w: V, i: u32| {
+            let base = l.s.m.bin(at, Bin::Mul, w, width);
+            let i = l.s.m.i32(i);
+            let index = l.s.m.bin(at, Bin::Add, base, i);
+            l.s.m.element(at, slots, index)
+        };
+        for (i, &x) in (0..).zip(xs) {
+            let own = slot(self, wave, i);
+            self.s.m.store(at, own, x);
+        }
+        self.exchange_barrier(at);
+        let lower = self.s.m.bin(at, Bin::And, wave, even);
+        let upper = self.s.m.bin(at, Bin::Or, wave, one);
+        // The last console wave of a group that ends in its lower half.
+        let host_waves = threads.div_ceil(32);
+        let there = (host_waves % 2 == 1).then(|| {
+            let k = self.s.m.i32(host_waves);
+            self.s.m.cmp(at, pred::IULT, upper, k)
+        });
+        let mut out = Vec::new();
+        for (i, &gone) in (0..).zip(missing) {
+            let from = slot(self, lower, i);
+            let lo = self.s.m.load(at, from);
+            let from = slot(self, upper, i);
+            let hi = self.s.m.load(at, from);
+            let hi = match there {
+                Some(t) => self.s.m.select(at, t, hi, gone),
+                None => hi,
+            };
+            out.push((lo, hi));
+        }
+        // In a loop the next round stores to these slots again: no thread
+        // may get there while another still loads this round's.
+        if self.exchange_again(at) {
+            self.exchange_barrier(at);
+        }
+        out
     }
 
     /// The console wave's ballot from a half's 32 bits `lo`

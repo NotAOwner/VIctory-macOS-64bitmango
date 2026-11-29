@@ -267,6 +267,91 @@ fn whole_wave_code_in_an_if_is_walked_and_its_reads_handed_over() {
     }
 }
 
+fn fast_first() -> Mac {
+    Mac {
+        fast_first: true,
+        ..walking(true)
+    }
+}
+
+/// With `Options::halves_fast_first` (after notmytempo's `FAST_EXCHANGE`)
+/// the first lane is handed over at one barrier: the program translates the
+/// same way otherwise (half-local reads or not), with one exchange and at
+/// least one group barrier less, and a host of 64-lane waves is untouched.
+#[test]
+fn the_first_lane_goes_over_at_one_barrier_with_the_switch() {
+    for (what, words) in [("if", in_an_if()), ("loop", in_a_loop())] {
+        for threads in [64, 128] {
+            let halves = |reads, mac| translated(&words, threads, true, reads, mac);
+            let two = halves(false, walking(true)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let one = halves(false, fast_first()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(one.wave_size, Some(32), "{what}");
+            assert_eq!(one.exchanges + 1, two.exchanges, "{what}, {threads} threads");
+            assert_eq!(one.lane_exchanges, 0, "{what}, {threads} threads");
+            assert!(one.barriers < two.barriers, "{what}: {} against {}", one.barriers, two.barriers);
+            assert_ne!(one.dxil, two.dxil, "{what}");
+            let with_local = halves(true, fast_first()).expect("handed over");
+            assert_eq!(with_local.dxil, one.dxil, "{what}");
+        }
+        let whole = |mac| translated(&words, 64, false, false, mac).expect("one wave64").dxil;
+        assert_eq!(whole(fast_first()), whole(Mac::default()), "{what}");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil = translated(&words, 64, true, false, fast_first()).expect("one").dxil;
+            v.validate(&mut dxil)
+                .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e}"));
+        }
+    }
+}
+
+/// The rule of the one hand-over against the console's first lane: each
+/// half's ballot and the value of its own lowest lane in EXEC (lane 0 for
+/// none), and the lower half's value unless only the upper half has lanes;
+/// over many EXEC masks, groups whose last console wave ends in its lower
+/// half, and every console wave of a group.
+#[test]
+fn one_hand_over_picks_the_consoles_first_lane() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let value = |lane: u32| 1000 + lane;
+    let mut masks: Vec<u64> = vec![0, 1, 1 << 31, 1 << 32, 1 << 63, u64::MAX, 0xFFFF_FFFF, !0xFFFF_FFFF, 0x3_0000_0000];
+    masks.extend((0..2000).map(|_| next() & next()));
+    masks.extend((0..64).map(|b| 1u64 << b));
+    let mut checked = 0;
+    for threads in [33u32, 40, 64, 96, 100, 128, 160] {
+        for wave in 0..threads.div_ceil(64) {
+            let lanes = (threads - 64 * wave).min(64);
+            let present = if lanes == 64 { u64::MAX } else { (1u64 << lanes) - 1 };
+            for &m in &masks {
+                let exec = m & present;
+                let first = if exec == 0 { 0 } else { exec.trailing_zeros() };
+                let console = value(64 * wave + first);
+                // Each half, as the host's ballot and lane read give it.
+                let half = |h: u32| -> Option<(u32, u32)> {
+                    (32 * h < lanes).then(|| {
+                        let bits = (exec >> (32 * h)) as u32;
+                        let lane = if bits == 0 { 0 } else { bits.trailing_zeros() };
+                        (bits, value(64 * wave + 32 * h + lane))
+                    })
+                };
+                let (lo_bits, lo) = half(0).expect("every console wave has a lower half");
+                let (hi_bits, hi) = half(1).unwrap_or((0, 0));
+                let picked = if lo_bits != 0 || hi_bits == 0 { lo } else { hi };
+                assert_eq!(picked, console, "{threads} threads, wave {wave}, EXEC {exec:#x}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 10_000, "{checked}");
+}
+
 /// A VGPR the whole-wave code wrote is read after the `if`: a lane outside
 /// it would see what that code left, where on the console (whose wave went
 /// round the `if` when no lane was inside) it sees the old value. The walk
@@ -325,7 +410,11 @@ mod gpu {
     /// line per lane whose dword is not `want`'s.
     fn differences(what: &str, words: &[u32], threads: u32, want: &[u32]) -> Vec<String> {
         let l = translated(words, threads, true, false, walking(true)).expect("handed over");
-        run(what, l, threads, want)
+        let mut failed = run(what, l, threads, want);
+        // And at one barrier (`Options::halves_fast_first`).
+        let l = translated(words, threads, true, false, fast_first()).expect("handed over");
+        failed.extend(run(&format!("{what}, one barrier"), l, threads, want));
+        failed
     }
 
     /// Runs the translation `l` (one group of `threads`) on every hardware
