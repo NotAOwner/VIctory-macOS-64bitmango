@@ -114,6 +114,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]
                 crate::alpha_light::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: upscaler programs (`crate::render_size`; nothing
+                // while `RENDER_SIZE_LOG` is off).
+                #[cfg(windows)]
+                crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -769,6 +773,16 @@ pub(crate) fn ambient_role(this: This) -> u8 {
 #[cfg(windows)]
 pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
+}
+
+/// mac: the title pipeline's shader hashes, as logged
+/// (`crate::render_size`).
+#[cfg(windows)]
+pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
+    (!this.is_null())
+        .then(|| pipeline(this))
+        .into_iter()
+        .flat_map(|p: &'a Pipeline| p.shaders.iter().map(|s| s.hash.as_str()))
 }
 
 /// A title DLL was mapped at `base`, `size` bytes (the acceleration-

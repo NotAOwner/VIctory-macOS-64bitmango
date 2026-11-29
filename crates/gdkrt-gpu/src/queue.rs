@@ -768,6 +768,8 @@ extern "system" fn present(
     note_last_frame(frame, crate::draw::drawn());
     // mac: the auto-exposure's step (`EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // mac: `RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
+    crate::render_size::presented(frame);
     // mac: `AB` (`crate::ab`): the frame's lines name the side its
     // work ran on, and the side may flip here for the frames after.
     #[cfg(windows)]

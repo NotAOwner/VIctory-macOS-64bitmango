@@ -76,6 +76,9 @@ mod draw;
 pub mod dxgi;
 // mac: `MASK_COUNT=1`, log only.
 mod mask_count;
+// mac: `RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
+// everywhere.
+mod render_size;
 // mac: `EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
 #[cfg(windows)]
