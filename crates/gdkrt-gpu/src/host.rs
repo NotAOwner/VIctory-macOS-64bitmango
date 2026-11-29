@@ -6028,6 +6028,9 @@ impl Meter {
             crate::slot_steps::log(report_frames);
             // mac: the copies, thread and wall time (`NMT_COPIES`), always.
             crate::nmt_copies::log(report_frames, copy_ms, copy_mb);
+            // mac: the texture refreshes and the eviction pass split
+            // (`NMT_TEX`, nothing without it).
+            crate::nmt_tex::log(report_frames, texture_ms, texture_mb);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

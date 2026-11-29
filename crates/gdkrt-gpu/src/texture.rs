@@ -91,6 +91,9 @@ enum TrackedSubresource {
     /// Last successfully uploaded bytes were all zeros (including unmapped
     /// pages), so an all-unmapped or all-zero refresh needs no detile.
     AllZero,
+    /// mac (`NMT_TEX=compare`): last successfully uploaded bytes are
+    /// those kept in [`Last::kept`].
+    Kept,
 }
 
 /// What was last detiled. Memory not tracked keeps the bytes (compared to
@@ -115,10 +118,37 @@ struct Last {
     uploaded: bool,
     /// Tracked memory: per-subresource content state last detiled.
     states: Vec<TrackedSubresource>,
+    /// mac (`NMT_TEX=compare`): tracked memory, per subresource, the
+    /// bytes last read for it ([`TrackedSubresource::Kept`] while they are
+    /// those last detiled).
+    kept: Vec<Option<crate::nmt_tex::Kept>>,
     /// Tracked memory: 64 KiB page numbers known to be unmapped from earlier
     /// `take_split` calls, cleared when a later `take_split` reports them
     /// mapped.
     unmapped: std::collections::BTreeSet<usize>,
+}
+
+impl Last {
+    /// Whether subresource `i`'s `bytes`, just read, differ from those last
+    /// detiled for it, its state left saying what they are now: hashed, or
+    /// with `NMT_TEX=compare` (from notmytempo
+    /// gdkrt-texture-checks.patch) compared with the bytes kept from then
+    /// and kept, hashed as before where there is no room to keep them
+    /// ([`crate::nmt_tex::changed`]).
+    fn changed(&mut self, i: usize, bytes: &[u8]) -> bool {
+        if crate::nmt_tex::compare() {
+            if self.kept.len() < self.states.len() {
+                self.kept.resize_with(self.states.len(), || None);
+            }
+            let trusted = self.states[i] == TrackedSubresource::Kept;
+            if let Some(changed) = crate::nmt_tex::changed(&mut self.kept[i], trusted, bytes) {
+                self.states[i] = TrackedSubresource::Kept;
+                return changed;
+            }
+        }
+        let hash = crate::nmt_tex::timed(crate::nmt_tex::C::HashNs, bytes.len(), || blake3::hash(bytes));
+        std::mem::replace(&mut self.states[i], TrackedSubresource::Hashed(hash)) != TrackedSubresource::Hashed(hash)
+    }
 }
 
 /// Per subresource of `layout` (`mips` per array slice; a 3D texture's
@@ -829,6 +859,8 @@ impl Staging {
         last.valid = false;
         last.uploaded = false;
         last.states.clear();
+        // mac (`NMT_TEX=compare`): given back to the budget.
+        last.kept.clear();
         self.force_refresh
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -975,17 +1007,17 @@ impl Staging {
                             std::mem::replace(&mut last.states[i], TrackedSubresource::AllZero);
                         return forced || prev != TrackedSubresource::AllZero;
                     }
-                    let hash = blake3::hash(&read[a..b]);
-                    let prev =
-                        std::mem::replace(&mut last.states[i], TrackedSubresource::Hashed(hash));
-                    forced || prev != TrackedSubresource::Hashed(hash)
+                    let changed = last.changed(i, &read[a..b]);
+                    forced || changed
                 })
                 .map(|i| (i as u32, None))
                 .collect::<Vec<Sub>>();
             if fresh.is_empty() {
                 return WorkerRefresh::Unchanged;
             }
-            let buffer = self.detile_into(read, &fresh, alloc);
+            let buffer = crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || {
+                self.detile_into(read, &fresh, alloc)
+            });
             let Some((b, at)) = buffer else {
                 for &(i, _) in &fresh {
                     last.states[i as usize] = TrackedSubresource::Unknown;
@@ -1205,6 +1237,8 @@ impl Staging {
             let mut bytes = 0;
             let mut zeroed_bytes = 0;
             let mut done: Vec<(usize, usize)> = Vec::new();
+            // mac (`NMT_TEX`): the read, by the clock, when counting.
+            let reading = crate::nmt_tex::clock();
             for (i, band) in &plan {
                 let (a, b) = match band {
                     Some((rows, _)) if rows.is_empty() => continue,
@@ -1232,6 +1266,9 @@ impl Staging {
                     done.push((a, b));
                 }
             }
+            if crate::nmt_tex::since(crate::nmt_tex::C::ReadNs, reading).is_some() {
+                crate::nmt_tex::add(crate::nmt_tex::C::ReadBytes, bytes as u64);
+            }
             #[cfg(feature = "diagnostics")]
             if zeroed_bytes > 0 {
                 crate::copystat::add(crate::copystat::C::Unmapped, zeroed_bytes as u64);
@@ -1254,22 +1291,23 @@ impl Staging {
                     None => {
                         let (a, b) = span(i);
                         let (a0, b0) = (start + a, start + b);
-                        let state = if split
+                        let changed = if split
                             && (all_pages_unmapped(&last.unmapped, a0, b0) || read[a..b].iter().all(|&x| x == 0))
                         {
-                            TrackedSubresource::AllZero
+                            let state = TrackedSubresource::AllZero;
+                            std::mem::replace(&mut last.states[i], state) != state
                         } else {
-                            TrackedSubresource::Hashed(blake3::hash(&read[a..b]))
+                            last.changed(i, &read[a..b])
                         };
-                        let prev = std::mem::replace(&mut last.states[i], state);
-                        (prev != state).then_some((i as u32, None))
+                        changed.then_some((i as u32, None))
                     }
                 })
                 .collect();
             if fresh.is_empty() {
                 return (bytes, None);
             }
-            let buffer = detile(self, read, &fresh);
+            let buffer =
+                crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || detile(self, read, &fresh));
             if buffer.is_none() {
                 // mac: with `DIRTY_ROWS=1` only (#416).
                 if rows_on {
@@ -1306,6 +1344,8 @@ impl Staging {
         // compares at about 14 GB/s under Wine on Rosetta, so a 90 MiB
         // texture held a refresh 6.5 ms on one worker, 2.8 ms on three.
         let runs;
+        // mac (`NMT_TEX`): the read and compare, by the clock.
+        let comparing = crate::nmt_tex::clock();
         (guard, runs) = if guard.valid
             && size > COMPARE_PART
             && let Some(pool) = workers()
@@ -1318,6 +1358,9 @@ impl Staging {
             });
             (guard, runs)
         };
+        if crate::nmt_tex::since(crate::nmt_tex::C::UntrackedNs, comparing).is_some() {
+            crate::nmt_tex::add(crate::nmt_tex::C::UntrackedBytes, size as u64);
+        }
         let last = &mut *guard;
         let Some(runs) = runs else {
             #[cfg(feature = "diagnostics")]
@@ -1359,7 +1402,9 @@ impl Staging {
         let buffer = if fresh.is_empty() {
             None
         } else {
-            detile(self, &last.read, &fresh)
+            crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || {
+                detile(self, &last.read, &fresh)
+            })
         };
         if buffer.is_some() {
             self.uploaded_once
@@ -1373,6 +1418,19 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         (size, buffer.map(|(b, at)| (b, at, fresh)))
+    }
+
+    /// mac (`NMT_TEX`'s line): the bytes of title memory
+    /// `subresources` lie in, those a detile of them reads.
+    fn detiled_bytes(&self, subresources: &[Sub]) -> usize {
+        let size = self.layout.size as usize;
+        subresources
+            .iter()
+            .map(|&(i, _)| {
+                let (a, b) = self.spans.get(i as usize).copied().unwrap_or((0, size));
+                b.saturating_sub(a)
+            })
+            .sum()
     }
 
     /// Detiles `subresources` of `tiled` (the texture's memory) into a
@@ -1390,6 +1448,8 @@ impl Staging {
         subresources: &[Sub],
         alloc: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, u64, *mut u8)>,
     ) -> Option<(ID3D12Resource, u64)> {
+        // mac: `NMT_TEX` read before the first detile.
+        crate::nmt_tex::init();
         let (buffer, at, data) = alloc(self.size)?;
         #[cfg(feature = "diagnostics")]
         // Scanned only when its message is wanted: a pass over every

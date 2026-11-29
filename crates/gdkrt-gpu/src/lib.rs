@@ -153,6 +153,11 @@ mod slot_steps;
 // run everywhere.
 #[cfg(any(windows, test))]
 mod nmt_copies;
+// from notmytempo: the texture refreshes and the eviction pass, split and
+// paced (`NMT_TEX`, `notes/prep-nmt-tex.md`); plain std, so its
+// tests run everywhere.
+#[cfg(any(windows, test))]
+mod nmt_tex;
 mod mac_switches;
 mod memory_kinds;
 mod sync_census;

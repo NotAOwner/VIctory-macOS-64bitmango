@@ -872,6 +872,8 @@ pub(crate) fn uploads_after(
     // submission prepared while the one before still runs takes the list
     // and staging that one is not using (`crate::texture::upload_slot`).
     static LISTS: [Mutex<Holder>; 2] = [const { Mutex::new(Holder(None)) }; 2];
+    // mac (`NMT_TEX`'s line): gathering and recording, by the clock.
+    let gathering = crate::nmt_tex::clock();
     let slot = crate::texture::upload_slot();
     let mut guard = LISTS[slot].lock().unwrap_or_else(|e| e.into_inner());
     crate::texture::recycle_in(slot);
@@ -945,6 +947,7 @@ pub(crate) fn uploads_after(
     // ([`Uploads::land_late`]): the list notes their states now, for its
     // prelude, and records their copies then.
     let mut late = Late::default();
+    crate::nmt_tex::since(crate::nmt_tex::C::GatherNs, gathering);
     // (E2c: the state each texture read beside it was in, for after.)
     let mut now_states = Vec::new();
     let later = |item: (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>), late: &mut Late| {
@@ -1011,7 +1014,9 @@ pub(crate) fn uploads_after(
     let mut recorded = !late.work.is_empty() || !late.again.is_empty();
     // The textures copied into stay alive in `work` until recorded.
     let mut readable = Vec::new();
-    for ((staging, copy), upload) in work.iter().zip(crate::texture::refresh_all(&work)) {
+    let refreshed = crate::texture::refresh_all(&work);
+    let recording = crate::nmt_tex::clock();
+    for ((staging, copy), upload) in work.iter().zip(refreshed) {
         if let Some(upload) = upload {
             readable.extend(crate::texture::record_upload(list, copy, staging, &upload));
             recorded = true;
@@ -1087,6 +1092,7 @@ pub(crate) fn uploads_after(
     if !pending {
         list.close();
     }
+    crate::nmt_tex::since(crate::nmt_tex::C::RecordNs, recording);
     // A list recording nothing is not run (its reset next time is fine).
     recorded.then(|| {
         crate::texture::slot_given(slot);
