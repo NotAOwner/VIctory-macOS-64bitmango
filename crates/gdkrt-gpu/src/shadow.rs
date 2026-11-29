@@ -861,6 +861,22 @@ impl Shadow {
             .insert((address, address + len));
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
+            // mac (`NMT_PAGES=copies|views`): a page its take left open
+            // (unguarded, still changed) is taken again now that it is
+            // armed: guarded, and copied as it is now. Left so, the
+            // copy-back would find it changed with nothing saved and keep
+            // The title's bytes over the shaders' (`prepare_marked`); and a
+            // refresh of the range made before this arming may already be
+            // done (refreshes go in batches). `lander::declare` waited for
+            // a landing of this copy just before (with `LANDER=2`,
+            // for every flight that writes it). What a landing or a flight
+            // may still write there through another copy is waited for
+            // first, as a refresh at the flush would (`lander::at_flush`):
+            // the retake reads title memory, so those writes must be in it.
+            if crate::nmt_pages::keeps_open() && !t.unchanged(address, address + len) {
+                crate::host::lander::range(crate::host::lander::Why::Refresh, address, len);
+                self.update(address, len);
+            }
             return;
         }
         let (from, to) = self.inside(address, len);
@@ -2502,6 +2518,21 @@ pub(crate) fn has_aliased_overlap(start: u64, end: u64) -> bool {
         return true;
     }
     map.range(start..end).next().is_some()
+}
+
+/// mac (`NMT_PAGES`, the write-fault handler): [`has_aliased_overlap`]
+/// without waiting for the registry's lock: `None` if it is held for writing.
+pub(crate) fn try_aliased_overlap(start: u64, end: u64) -> Option<bool> {
+    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return Some(false);
+    }
+    let map = match ALIASED.try_read() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let lowest = start.saturating_sub(ALIASED_SPAN.load(Ordering::Relaxed));
+    Some(map.range(lowest..end).any(|(&s, sh)| s + sh.len > start))
 }
 
 pub(crate) fn register_aliased(shadow: Arc<Shadow>) {

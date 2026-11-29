@@ -161,6 +161,11 @@ mod nmt_copies;
 // tests run everywhere.
 #[cfg(any(windows, test))]
 mod nmt_tex;
+// from notmytempo: fewer guarded pages, and the title's write faults
+// counted by what holds the page (`NMT_PAGES`,
+// `notes/prep-nmt-pages.md`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod nmt_pages;
 mod mac_switches;
 mod memory_kinds;
 mod sync_census;
