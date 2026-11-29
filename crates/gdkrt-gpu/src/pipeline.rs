@@ -611,9 +611,10 @@ struct Pipeline {
     /// bits, 0 for nothing (always while the stand-in is off).
     #[cfg(windows)]
     ambient: u8,
-    /// Which ray pass `RAY_SKIP` leaves out it is
-    /// ([`ray_pass_left_out`]): bits, 0 for none (always while it is off,
-    /// unless `AB` flips it: then what either side leaves out).
+    /// Which ray passes `RAY_SKIP` leaves out it is, by bits
+    /// ([`ray_pass_left_out`]): 0 for none (always while it is off, unless
+    /// `AB` flips it: then what either side leaves out; and for the
+    /// programs the ambient stand-in works after).
     #[cfg(windows)]
     ray_pass: u8,
     /// mac: whether its program is the one `ALPHA_LIGHT` works
@@ -720,7 +721,8 @@ pub(crate) fn held_back(this: This) -> bool {
 }
 
 /// Whether a dispatch with the title pipeline is left out: it is one of
-/// the ray passes `RAY_SKIP` names (`crate::ray_skip`), and the
+/// the ray passes `RAY_SKIP` leaves out (`crate::ray_skip`: by
+/// default the activation and the shadow rays), and the
 /// acceleration-structure builder does not run this frame
 /// ([`builder::runs`]), so there is nothing to trace against. Counted
 /// there when it is.
