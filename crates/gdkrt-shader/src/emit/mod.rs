@@ -292,6 +292,8 @@ mod lds_order_tests;
 mod lds_rounds_tests;
 mod lower;
 #[cfg(test)]
+mod clean_tests;
+#[cfg(test)]
 mod mac_tests;
 #[cfg(test)]
 mod mark_tests;
