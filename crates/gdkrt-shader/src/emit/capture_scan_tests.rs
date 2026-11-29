@@ -634,3 +634,136 @@ fn translation_hashes() {
     }
     println!("containers {} wave64 compute {programs} refused {refused}", files.len());
 }
+
+/// Our translations of chosen recorded programs, written out for a
+/// comparison with another translator's (`notes/shader-compare.md`): for
+/// each container named in `COMPARE_LIST` (one hash a line; `CAPTURE_SCAN_EVERY=n`
+/// with no list takes every n-th file), the run's translation
+/// ([`run_options`]) as `<hash>.dxil` in `COMPARE_OUT` (outside the
+/// repository: game-derived), and one line to `COMPARE_OUT/ours.tsv`: hash,
+/// stage, console wave64, VGPRs, console instructions, DXIL bytes or the
+/// refusal. `COMPARE_NO_MARKS=1` leaves out the write and read marks
+/// (`Options::view_marks`). Usage as [`capture_scan`], with
+/// `capture_scan::compare_dump`.
+#[test]
+#[ignore]
+fn compare_dump() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let hashes: Vec<String> = match std::env::var("COMPARE_LIST") {
+        Ok(list) => std::fs::read_to_string(list)
+            .unwrap()
+            .lines()
+            .map(|l| l.split_whitespace().next().unwrap_or("").to_string())
+            .filter(|h| h.len() == 16)
+            .collect(),
+        Err(_) => {
+            let every: usize =
+                std::env::var("CAPTURE_SCAN_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+                .map(|p| p.file_stem().unwrap().to_string_lossy().to_string())
+                .collect();
+            files.sort();
+            files.into_iter().step_by(every.max(1)).collect()
+        }
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let lines = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(hash) = hashes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+                        lines.lock().unwrap().push(format!("{hash}\t-\t-\t-\t-\tmissing"));
+                        continue;
+                    };
+                    let native = catch_unwind(AssertUnwindSafe(|| {
+                        let c = crate::dxbc::Container::parse(&bytes).ok()?;
+                        let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+                        let n = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| {
+                            matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+                        })?;
+                        let insts = crate::range::build(&n.patched_code(), n.wave64, n.vgprs)
+                            .ok()
+                            .map(|(p, _)| p.blocks.iter().map(|b| b.insts.len()).sum::<usize>());
+                        Some((format!("{:?}", n.stage), n.wave64, n.vgprs, insts))
+                    }))
+                    .ok()
+                    .flatten();
+                    let mut run = run_options(hash);
+                    // COMPARE_NO_MARKS=1: the same without write and read marks (what they cost in code).
+                    if std::env::var("COMPARE_NO_MARKS").is_ok_and(|v| v == "1") {
+                        run.view_marks = false;
+                    }
+                    let made = catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, run)));
+                    let (stage, w64, vgprs, insts) = native
+                        .map(|(s, w, v, i)| (s, w.to_string(), v.to_string(), i.map_or("-".into(), |i| i.to_string())))
+                        .unwrap_or(("-".into(), "-".into(), "-".into(), "-".into()));
+                    let what = match made {
+                        Ok(Ok(h)) => {
+                            std::fs::write(out.join(format!("{hash}.dxil")), &h.dxil).unwrap();
+                            h.dxil.len().to_string()
+                        }
+                        Ok(Err(e)) => format!("refused: {e}").replace(['\t', '\n'], " "),
+                        Err(_) => "panicked".into(),
+                    };
+                    lines.lock().unwrap().push(format!("{hash}\t{stage}\t{w64}\t{vgprs}\t{insts}\t{what}"));
+                }
+            });
+        }
+    });
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    let mut f = std::fs::File::create(out.join("ours.tsv")).unwrap();
+    for l in &lines {
+        writeln!(f, "{l}").unwrap();
+    }
+    println!("programs {}", lines.len());
+}
+
+/// The console instructions of the programs in `COMPARE_LIST`, by name: one
+/// line a program and name to `COMPARE_OUT/ops.tsv` (hash, name, count).
+/// Usage as [`compare_dump`], with `capture_scan::compare_ops`.
+#[test]
+#[ignore]
+fn compare_ops() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let list = std::fs::read_to_string(std::env::var("COMPARE_LIST").unwrap()).unwrap();
+    let mut f = std::fs::File::create(out.join("ops.tsv")).unwrap();
+    for hash in list.lines().filter_map(|l| l.split_whitespace().next()).filter(|h| h.len() == 16) {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+            continue;
+        };
+        let names = catch_unwind(AssertUnwindSafe(|| {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let n = crate::native_programs(dxil.data)
+                .ok()?
+                .into_iter()
+                .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))?;
+            let (p, _) = crate::range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+            let mut m = BTreeMap::<&'static str, usize>::new();
+            for b in &p.blocks {
+                for i in &b.insts {
+                    *m.entry(i.name()).or_default() += 1;
+                }
+            }
+            Some(m)
+        }))
+        .ok()
+        .flatten();
+        for (name, n) in names.unwrap_or_default() {
+            writeln!(f, "{hash}\t{name}\t{n}").unwrap();
+        }
+    }
+}
