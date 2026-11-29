@@ -1192,6 +1192,8 @@ impl Host {
                     let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
                     host.finish_land(&runs, look, false);
                 }
+                // Verify: what the copy-back left, before the title is told.
+                super::lander::verify_at_end();
                 // Title memory holds what N wrote: now the title is told.
                 super::lander::tell(signals, |fence, value, since| {
                     crate::fence::set(fence as crate::object::This, value);
