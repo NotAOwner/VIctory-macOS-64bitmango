@@ -29,6 +29,7 @@ mod pages;
 mod exchange;
 mod f64_cvt;
 mod f64_sum;
+mod fast_math;
 mod halves;
 mod known;
 pub(crate) mod lds_order;
@@ -348,6 +349,9 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// Float constants and values from integers the lowering made
+    /// ([`Mac::fast_math`]).
+    known: fast_math::Known,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -966,6 +970,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            known: Default::default(),
             low16: Map::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -2616,7 +2621,9 @@ impl<'a> Lower<'a> {
     }
 
     fn as_float(&mut self, x: V) -> V {
-        self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32)
+        let f = self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32);
+        self.note_float_const(x, f);
+        f
     }
 
     fn as_int(&mut self, f: V) -> V {
@@ -2821,6 +2828,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(r) = self.max_min_known(max, a, b) {
+            return r;
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
         self.max_min_flushed(max, a, b)
     }
@@ -3159,6 +3169,9 @@ impl<'a> Lower<'a> {
     /// as zero, so the test is on the exponent bits rather than a float
     /// compare (whose result would depend on the host's denormal mode).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(r) = self.legacy_mul_known(a, b) {
+            return r;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let exp = self.s.m.i32(0x7F80_0000);
@@ -6917,7 +6930,9 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let a = f(self, 0)?;
+                // Mac (`fast_math`): one operand twice is one value.
+                let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -6936,7 +6951,8 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let a = f(self, 0)?;
+                let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
                 };
@@ -6962,7 +6978,9 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let a = f(self, 0)?;
+                let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
+                let cc = f(self, 2)?;
                 let m = if name == "v_mad_legacy_f32" {
                     self.legacy_mul(a, bb)
                 } else {
@@ -7069,6 +7087,7 @@ impl<'a> Lower<'a> {
                 let lo = self.s.m.cast(c, Cast::SiToFp, lo, self.s.t.f32);
                 let scale = self.s.m.f32(65_536.0f32.to_bits());
                 let r = self.fmad(hi, scale, lo);
+                self.note_from_int(r);
                 float(self, r)
             }
             "v_cvt_f32_i32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
@@ -7086,6 +7105,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                self.note_from_int(r);
                 float(self, r)
             }
             "v_cvt_off_f32_i4" => {

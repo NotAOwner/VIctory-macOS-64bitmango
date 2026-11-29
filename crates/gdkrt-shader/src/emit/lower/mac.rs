@@ -224,6 +224,12 @@ pub(crate) struct Mac {
     /// every lane of the group runs together ([`super::uav_order`],
     /// `emit::Options::halves_order`; from trustno1 #2421).
     pub halves_order: bool,
+    /// Exact shortcuts in the float lowering where an operand is known: a
+    /// minimum or maximum without the signed-zero fix-up (and the flush)
+    /// that cannot change it, a legacy multiply without the zero tests
+    /// ([`super::fast_math`], `emit::Options::fast_math`; after
+    /// notmytempo's `FAST_MATH`).
+    pub fast_math: bool,
 }
 
 thread_local! {
