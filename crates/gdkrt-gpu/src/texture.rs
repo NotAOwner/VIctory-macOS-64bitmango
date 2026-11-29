@@ -749,11 +749,17 @@ fn workers() -> Option<&'static rayon::ThreadPool> {
 /// of the CPUs, four at most, or the count `TEXTURE_WORKERS` asks
 /// for; the title's own threads need the rest). Reuse the workers and their
 /// thread-local scratch across submissions.
-pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
+///
+/// mac: the caller's wait for the workers is timed as `by`'s
+/// (`crate::serial_clocks`), log only: a caller outside the workers sleeps
+/// in `install` until they are done; a worker works on it itself.
+pub(crate) fn in_parallel(by: crate::serial_clocks::Parallel, n: usize, f: impl Fn(usize) + Sync) {
     if n > 1
         && let Some(pool) = workers()
     {
+        let waiting = pool.current_thread_index().is_none().then(crate::serial_clocks::now).flatten();
         pool.install(|| (0..n).into_par_iter().for_each(&f));
+        crate::serial_clocks::asleep(by, waiting);
     } else {
         (0..n).for_each(f);
     }
@@ -763,17 +769,20 @@ pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
 /// changed on several threads at once (reading title memory and detiling
 /// cost ~6 ms of frame a MB on one thread in a new shot, run evict5).
 pub(crate) fn refresh_all(work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)]) -> Vec<Option<Upload>> {
+    // mac: its wall time on the thread that prepares (`crate::serial_clocks`).
+    let started = (!work.is_empty()).then(crate::serial_clocks::now).flatten();
     // Most find nothing changed (their trackers' clean bits say so): those
     // are not handed to threads.
     let changed: Vec<usize> = (0..work.len()).filter(|&i| work[i].0.maybe_changed()).collect();
     let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
-    in_parallel(changed.len(), |k| {
+    in_parallel(crate::serial_clocks::Parallel::Textures, changed.len(), |k| {
         *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
     });
     let mut out: Vec<Option<Upload>> = vec![None; work.len()];
     for (k, r) in results.into_iter().enumerate() {
         out[changed[k]] = r.into_inner().unwrap_or_else(|e| e.into_inner());
     }
+    crate::serial_clocks::textures(started);
     out
 }
 
@@ -2047,7 +2056,7 @@ pub(crate) mod tests {
         let workers = Mutex::new(HashSet::new());
         let visits = [const { AtomicUsize::new(0) }; 16];
         for pass in 1..=8 {
-            in_parallel(visits.len(), |i| {
+            in_parallel(crate::serial_clocks::Parallel::Textures, visits.len(), |i| {
                 let _ = workers.lock().unwrap().insert(std::thread::current().id());
                 visits[i].fetch_add(1, Relaxed);
             });

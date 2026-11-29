@@ -1176,7 +1176,7 @@ impl Shadow {
             let parts = pages.len().div_ceil(SPLIT_MIN_PAGES / 2).min(SPLIT_PARTS);
             let each = pages.len().div_ceil(parts);
             let done: Vec<Mutex<(crate::watch::Runs, Vec<usize>)>> = (0..parts).map(|_| Mutex::default()).collect();
-            crate::texture::in_parallel(parts, |k| {
+            crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
                 let part = &pages[(k * each).min(pages.len())..((k + 1) * each).min(pages.len())];
                 *done[k].lock().unwrap_or_else(|e| e.into_inner()) = self.marked_pages(t, part, start, end, looks.as_ref());
             });
@@ -1215,7 +1215,7 @@ impl Shadow {
             let parts = writes.len().min(SPLIT_PARTS);
             let each = writes.len().div_ceil(parts);
             let total = std::sync::atomic::AtomicUsize::new(0);
-            crate::texture::in_parallel(parts, |k| {
+            crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
                 let part = &writes[(k * each).min(writes.len())..((k + 1) * each).min(writes.len())];
                 let n: usize = part.iter().map(|&run| write(run)).sum();
                 total.fetch_add(n, Ordering::Relaxed);
@@ -2240,7 +2240,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
     if parallel {
         let total_pages: usize = by_copy.iter().map(|(_, list)| list.len()).sum();
         let total_written = std::sync::atomic::AtomicUsize::new(0);
-        crate::texture::in_parallel(by_copy.len(), |i| {
+        crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, by_copy.len(), |i| {
             let (copy, list) = &by_copy[i];
             let written = copy.copy_back_marked(list);
             total_written.fetch_add(written, Ordering::Relaxed);

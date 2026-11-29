@@ -453,7 +453,22 @@ fn guards() -> Held {
             let started = std::time::Instant::now();
             let guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
             let k = usize::from(!IN_FAULT.with(|f| f.get()));
-            TIMES[k].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            let waited = started.elapsed().as_micros() as u64;
+            TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+            // mac: and by thread (`crate::serial_clocks`), log only.
+            {
+                use crate::serial_clocks::Role;
+                let role = if k == 0 {
+                    Role::Fault
+                } else if rayon::current_thread_index().is_some() {
+                    Role::Worker
+                } else if crate::host::holds_submissions() {
+                    Role::Holder
+                } else {
+                    Role::Other
+                };
+                crate::serial_clocks::guard_wait(role, waited);
+            }
             guard
         }
     };

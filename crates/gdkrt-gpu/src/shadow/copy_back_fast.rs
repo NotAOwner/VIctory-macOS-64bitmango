@@ -173,7 +173,7 @@ impl Shadow {
         let (writes, mut taken, blocks_compared) = if parts >= 2 {
             let each = planned.len().div_ceil(parts);
             let done: Vec<Mutex<ScanOut>> = (0..parts).map(|_| Mutex::default()).collect();
-            crate::texture::in_parallel(parts, |k| {
+            crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
                 let lo = (k * each).min(planned.len());
                 let hi = ((k + 1) * each).min(planned.len());
                 *done[k].lock().unwrap_or_else(|e| e.into_inner()) =
@@ -331,7 +331,7 @@ impl Shadow {
                 let parts = chunks.len().min(SPLIT_PARTS);
                 let each = chunks.len().div_ceil(parts);
                 let total = std::sync::atomic::AtomicUsize::new(0);
-                crate::texture::in_parallel(parts, |k| {
+                crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
                     let lo = (k * each).min(chunks.len());
                     let hi = ((k + 1) * each).min(chunks.len());
                     let n: usize = chunks[lo..hi].iter().map(write_one).sum();

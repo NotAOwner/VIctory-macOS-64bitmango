@@ -637,7 +637,7 @@ impl Host {
     /// any) is finished: the holder prepares or submits with none running.
     /// `next`: the lists that run next, if known ([`Host::prewarm`]).
     pub(super) fn submissions(&self, by: By, next: &[&HostList]) -> std::sync::MutexGuard<'_, u64> {
-        let mut submitted = lines::lock_submitted(&self.submitted);
+        let mut submitted = lines::lock_submitted(&self.submitted, matches!(by, By::Next | By::Ours));
         self.settle_held(&mut submitted, by, next);
         submitted
     }
@@ -830,11 +830,20 @@ impl Host {
     /// (`crate::descriptor::ahead`), the first at once.
     fn wait_left(&self, value: u64, working: bool) -> Duration {
         let started = Instant::now();
+        // mac: what the lock's holder does, and a round's tail from the
+        // GPU's finish (`crate::serial_clocks`), log only.
+        let _holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::GpuWait);
         let mut seconds = 1;
         let pause = crate::descriptor::ahead::pause().filter(|_| working);
         let mut round = pause.map(|_| started);
-        // SAFETY: a plain query of our fence.
-        let ran = || unsafe { self.fence.GetCompletedValue() } >= value;
+        let ran = || {
+            // SAFETY: a plain query of our fence.
+            let ran = unsafe { self.fence.GetCompletedValue() } >= value;
+            if ran {
+                crate::serial_clocks::gpu_ran();
+            }
+            ran
+        };
         // SAFETY: our fence and event.
         while unsafe { self.fence.GetCompletedValue() } < value {
             if round.is_some_and(|at| Instant::now() >= at) {
@@ -879,6 +888,10 @@ impl Host {
         let ran = || {
             // SAFETY: a plain query of our fence.
             let completed = unsafe { self.fence.GetCompletedValue() };
+            // mac: a round's tail from the GPU's finish (`crate::serial_clocks`).
+            if completed >= value {
+                crate::serial_clocks::gpu_ran();
+            }
             completed >= value || started.elapsed() >= Duration::from_millis(4)
         };
         crate::descriptor::sync_heaps_ahead(&ran);
@@ -945,6 +958,8 @@ impl Host {
     /// staging buffers are reused by the next), the heaps' descriptor sync
     /// and the title-memory tables (the running shaders read both).
     fn prewarm(&self, next: &[&HostList]) {
+        // mac: what the lock's holder does (`crate::serial_clocks`), log only.
+        let _holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Prewarm);
         let left = {
             let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
             let Some(left) = left.as_ref().filter(|l| l.signalled && !l.stood) else {
