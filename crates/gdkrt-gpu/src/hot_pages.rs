@@ -9,6 +9,12 @@
 //! (protection calls and later faults saved), those that found them
 //! unchanged (64 KiB copies added), and the write faults on hot pages.
 //! Nothing acts on it.
+//!
+//! Known flaw: the unchanged takes count only the first take after a
+//! streak ends (that take ends the page's streak), not every later take a
+//! page left open would be copied at. In the prison cell it predicted
+//! about 11 MB of copies added a frame; `HOT_OPEN=4` added 80 to
+//! 125 MB, its pages taken about 55 times a frame.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeMap;
