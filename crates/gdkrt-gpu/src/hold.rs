@@ -152,6 +152,10 @@ pub(crate) struct World<'a, S> {
     pub(crate) owed: &'a mut dyn FnMut(&[ValueWait], &[&S]) -> bool,
     /// Whether `owed` wants to know what runs next.
     pub(crate) ahead: bool,
+    /// mac (`LANDER=2`, `crate::host::relay::met_ahead`): whether a
+    /// wait memory does not meet is met by what work in the air will leave
+    /// there: the segment then goes to the GPU behind that work.
+    pub(crate) met_ahead: &'a dyn Fn(&ValueWait) -> bool,
     /// mac: pieces joined across queues (`COALESCE_PIECES=1`, from
     /// gdkrt-macOS #419), else `None`: each queue's piece runs alone.
     pub(crate) joining: Option<Joining<'a, S>>,
@@ -219,6 +223,7 @@ impl<S> Held<S> {
                             for wait in waits.iter() {
                                 match wait.holds(w.read) {
                                     Some(true) => {}
+                                    Some(false) if (w.met_ahead)(wait) => {}
                                     Some(false) => ok = false,
                                     None => done.unknown += 1,
                                 }
@@ -237,7 +242,7 @@ impl<S> Held<S> {
                                     Vec::new()
                                 };
                                 if (w.owed)(waits.as_slice(), &next) {
-                                    ok = waits.iter().all(|wait| wait.holds(w.read) != Some(false));
+                                    ok = waits.iter().all(|wait| wait.holds(w.read) != Some(false) || (w.met_ahead)(wait));
                                 }
                             }
                             if !ok {
@@ -392,7 +397,16 @@ mod tests {
             f.fences.insert(fence, value);
             f.log.push(format!("signal {fence} {value}"));
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal, owed: &mut owed, ahead: true, joining: None })
+        held.pump(&mut World {
+            read: &read,
+            fence: &fence,
+            run: &mut run,
+            signal: &mut signal,
+            owed: &mut owed,
+            ahead: true,
+            met_ahead: &|_| false,
+            joining: None,
+        })
     }
 
     #[test]

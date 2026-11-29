@@ -405,26 +405,35 @@ pub(crate) fn settle_waits(
     }
     if VALUE.load(Acquire) != 0 {
         let flights = flights::on();
+        // mac (`verify2`): the waits the relay would meet ahead, read back
+        // after the finish (`relay::verify_ahead`).
+        let mut ahead = Vec::new();
         let owed = match LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             // mac: with flights, not for a value its writes are known to
             // leave there: the pump read that already ([`pending_value`]),
             // and finishing it first would not change what the wait sees.
-            Some(left) => left.writes.iter().any(|&(at, n)| {
-                waits.iter().any(|w| {
-                    w.reads(at, n)
-                        && !(flights
-                            && matches!(
-                                crate::flights::after_writes(&left.values, w.address as usize, usize::from(w.bytes)),
-                                Some(Some(_))
-                            ))
+            Some(left) => {
+                if super::relay::verifying() {
+                    ahead = super::relay::verify_ahead(waits, &left.values);
+                }
+                left.writes.iter().any(|&(at, n)| {
+                    waits.iter().any(|w| {
+                        w.reads(at, n)
+                            && !(flights
+                                && matches!(
+                                    crate::flights::after_writes(&left.values, w.address as usize, usize::from(w.bytes)),
+                                    Some(Some(_))
+                                ))
+                    })
                 })
-            }),
+            }
             // Being finished right now: `settle` waits for that.
             None => true,
         };
         if owed || (all() && !flights) {
             let next: Vec<&HostList> = next.iter().map(|l| &***l).collect();
             settle_before(By::Wait, &next);
+            super::relay::verify_ahead_found(&ahead);
         } else {
             SPARED[1].fetch_add(1, Relaxed);
         }
@@ -835,16 +844,21 @@ impl Host {
             });
         // mac: what flights need to know of it (`flights::Footprint`).
         let (mut declared, mut values) = (Vec::new(), Vec::new());
-        if flights::on() {
+        // mac (`verify2`): the bottom-of-pipe values too, for the waits the
+        // relay would meet ahead (`relay::verify_ahead`).
+        let verifying = super::relay::verifying();
+        if flights::on() || verifying {
             for l in title {
                 let deferred = l.deferred();
-                for step in &deferred.copies {
-                    if let &Step::GpuWrite(_, at, n, _, _) = step {
-                        declared.push((at, at + n));
+                if flights::on() {
+                    for step in &deferred.copies {
+                        if let &Step::GpuWrite(_, at, n, _, _) = step {
+                            declared.push((at, at + n));
+                        }
                     }
+                    declared.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
+                    declared.extend(deferred.texture_backs.iter().map(|b| b.lands()));
                 }
-                declared.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
-                declared.extend(deferred.texture_backs.iter().map(|b| b.lands()));
                 values.extend(deferred.writes.iter().map(|&(at, what, n)| {
                     let value = match what {
                         crate::queue::Written::Value(v) => Some(v),
@@ -3065,6 +3079,91 @@ mod tests {
         relay::land_by_hand(seq);
         assert!(quick && stays && waits(Why::Value) == before, "a wait nothing in the air writes does not settle");
         drop((mem, word));
+    }
+
+    /// mac (`LANDER=2`, from notmytempo's `late_met`): a queue's head
+    /// waiting for the value a flight's bottom-of-pipe write will leave goes
+    /// to the GPU behind that flight while it is in the air (counted); the
+    /// title's own read of the word sees the value only after the landing,
+    /// which finds it there (none found otherwise). A pending write of a value
+    /// that does not meet the wait holds the head as before, without a
+    /// settle. With `verify2` (the plain finish) the same wait is counted as
+    /// one the relay meets ahead, and the finish leaves that value.
+    #[test]
+    fn relay_a_value_wait_met_by_a_pending_write_goes_behind_its_flight() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay;
+        let (a, b) = (vec![0u8; 4096], vec![0u8; 4096]);
+        let words = [0; 3].map(|_| Box::new(AtomicU64::new(0)));
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let wait = |word: &AtomicU64, reference: u64| crate::hold::ValueWait {
+            address: word.as_ptr() as u64,
+            bytes: 8,
+            comparison: 3, // equal
+            reference,
+            mask: u64::MAX,
+        };
+        let q = crate::queue::test_queue();
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let (ahead, (met, otherwise), settles) = (relay::ahead(), relay::met_ahead_counts(), waits(Why::Value));
+        // The flight: its landing (after 150 ms) writes `a`, then 7 at the word.
+        let first = relay_list(host, a.as_ptr() as usize, vec![1; 4096], Some(&words[0]), 150, &order, 1);
+        first.close();
+        let back = host.execute_title(1, vec![first]);
+        let second = relay_list(host, b.as_ptr() as usize, vec![2; 4096], None, 0, &order, 2);
+        second.close();
+        let started = Instant::now();
+        let held = crate::queue::hold_and_pump(q, second, vec![wait(&words[0], 7)]);
+        let (quick, in_air, seen) = (started.elapsed() < Duration::from_millis(60), relay::in_air(), words[0].load(Acquire));
+        assert!(!held, "the head met ahead went");
+        assert!(quick && in_air, "while the flight it waits for was in the air");
+        assert!(relay::ahead() > ahead, "given with another in the air");
+        assert_eq!(seen, 0, "the title's read of the word sees the value only after the landing");
+        assert!(relay::met_ahead_counts().0 > met, "met ahead, counted");
+        settle(By::Signal);
+        assert_eq!(words[0].load(Acquire), 7, "the landing wrote it");
+        assert_eq!(*order.lock().unwrap(), vec![1, 2], "landed behind the flight it waited for");
+        assert_eq!(relay::met_ahead_counts().1, otherwise, "the landing found the value it was met by");
+        assert_eq!(waits(Why::Value), settles, "no settle");
+        // A pending write of a value that does not meet the wait: held, no
+        // settle, and still held once it has landed.
+        let third = relay_list(host, a.as_ptr() as usize, vec![3; 4096], Some(&words[1]), 150, &order, 3);
+        third.close();
+        let back3 = host.execute_title(1, vec![third]);
+        let fourth = relay_list(host, b.as_ptr() as usize, vec![4; 4096], None, 0, &order, 4);
+        fourth.close();
+        let started = Instant::now();
+        let held = crate::queue::hold_and_pump(q, fourth, vec![wait(&words[1], 8)]);
+        let (quick, in_air) = (started.elapsed() < Duration::from_millis(60), relay::in_air());
+        assert!(held && quick && in_air, "held without a settle");
+        settle(By::Signal);
+        assert!(crate::queue::holds(q), "7 does not meet it: held after the landing");
+        words[1].store(8, Release);
+        crate::queue::pump_held(crate::queue::Why::Timer);
+        assert!(!crate::queue::holds(q), "it went once memory met it");
+        settle(By::Signal);
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(waits(Why::Value), settles, "no settle");
+        // verify2: the plain finish; the wait counted as one met ahead.
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let _ = relay::verify_ahead_count();
+        let fifth = relay_list(host, a.as_ptr() as usize, vec![5; 4096], Some(&words[2]), 100, &order, 5);
+        fifth.close();
+        let back5 = host.execute_title(1, vec![fifth]);
+        let sixth = relay_list(host, b.as_ptr() as usize, vec![6; 4096], None, 0, &order, 6);
+        sixth.close();
+        let held = crate::queue::hold_and_pump(q, sixth, vec![wait(&words[2], 7)]);
+        settle(By::Signal);
+        assert!(!held, "verify2: it went after the finish");
+        assert_eq!(relay::verify_ahead_count(), 1, "verify2: counted as met ahead");
+        assert_eq!(relay::met_ahead_counts().1, otherwise, "verify2: the finish left that value");
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        drop((back, back3, back5));
+        drop(take_done());
     }
 
     /// mac (`LANDER=2`), with real submissions: a write declared on

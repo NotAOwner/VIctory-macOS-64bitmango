@@ -124,7 +124,24 @@ struct Flight {
     looked: bool,
     /// The title's Signals behind it; `None` once they are told.
     signals: Option<Vec<(usize, u64, Instant)>>,
+    /// mac: the value waits met ahead by what its landing will leave
+    /// ([`met_ahead`]), read back at its landing ([`check_ahead`]).
+    ahead: Vec<Ahead>,
 }
+
+/// mac: a value wait met ahead by a flight's bottom-of-pipe write.
+struct Ahead {
+    at: usize,
+    bytes: usize,
+    /// What the `bytes` at `at` hold once the flight has landed.
+    value: u64,
+    /// The write is a fence word of a Signal behind the flight (set when
+    /// the Signals are told, after its bottom-of-pipe writes).
+    by_signal: bool,
+}
+
+/// [`Flight::ahead`]: at most this many per flight are read back.
+const AHEAD_MOST: usize = 64;
 
 struct Line {
     flights: VecDeque<Flight>,
@@ -163,7 +180,7 @@ fn line() -> MutexGuard<'static, Line> {
 /// write (speculation candidates); refreshes where the title wrote under a
 /// flight's writes (byte-merge candidates); value waits met by a flight's
 /// bottom-of-pipe write.
-static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const GIVEN: usize = 0;
 const AIR_SUM: usize = 1;
 const LISTS_SUM: usize = 2;
@@ -185,6 +202,14 @@ const NOTHING: usize = 14;
 /// Plans that took the heaps' unordered views, and their ns.
 const HEAPS: usize = 15;
 const HEAPS_NS: usize = 16;
+/// Value waits met ahead by a flight's pending value ([`met_ahead`]; by
+/// flight, word and value), and of them, words its landing found holding
+/// another value ([`check_ahead`]; must be 0).
+const AHEAD: usize = 17;
+const AHEAD_OTHERWISE: usize = 18;
+/// The same over the run (tests).
+static MET_AHEAD_ALL: AtomicU64 = AtomicU64::new(0);
+static MET_AHEAD_OTHERWISE_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// A plan took what the heaps' unordered views reach (since `started`).
 pub(crate) fn heaps_planned(started: Instant) {
@@ -204,7 +229,7 @@ const G_TEXTURE: usize = 1;
 const G_COPY: usize = 2;
 /// Sample lines logged so far (the first few of each gate, and of value
 /// waits nothing in the air writes).
-static SAMPLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SAMPLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const SAMPLES_MOST: u64 = 8;
 
 /// Which part of flight `f`'s plan `[from, to)` meets (a [`HITS`] place).
@@ -303,6 +328,97 @@ pub(crate) fn value_waits(waits: &[crate::hold::ValueWait]) -> bool {
     true
 }
 
+/// A queue's head at `wait`, which memory does not meet now: whether a
+/// flight in the air leaves a value that meets it once it has landed (its
+/// last bottom-of-pipe write there stores all the bytes, a known value:
+/// `crate::flights::after_writes` over that flight's writes, the first such
+/// flight in send order). Then the work behind the wait goes to the GPU
+/// behind that flight, which is the order the wait asks for (from
+/// notmytempo's `late_met`, base `host.rs`). Only our queues' decision uses
+/// it: memory is not written early, the title is told by the landing.
+/// Counted, and noted on the flight, whose landing reads the word back
+/// ([`check_ahead`]). Flights whose Signals are told have landed (memory
+/// says).
+pub(crate) fn met_ahead(wait: &crate::hold::ValueWait) -> bool {
+    if !in_air() {
+        return false;
+    }
+    let (at, bytes) = (wait.address as usize, usize::from(wait.bytes));
+    let mut l = line();
+    let Some(fresh) = l.flights.iter_mut().find_map(|f| {
+        let signals = f.signals.as_ref()?;
+        let value = crate::flights::after_writes(&f.plan.values, at, bytes)??;
+        if wait.holds_for(value) != Some(true) {
+            return None;
+        }
+        let by_signal =
+            signals.iter().any(|&(fence, ..)| crate::fence::address(fence as crate::object::This) as usize == at);
+        let fresh = !f.ahead.iter().any(|a| a.at == at && a.bytes == bytes && a.value == value);
+        if fresh && f.ahead.len() < AHEAD_MOST {
+            f.ahead.push(Ahead { at, bytes, value, by_signal });
+        }
+        Some(fresh)
+    }) else {
+        return false;
+    };
+    drop(l);
+    if fresh {
+        STATS[AHEAD].fetch_add(1, Relaxed);
+        MET_AHEAD_ALL.fetch_add(1, Relaxed);
+    }
+    true
+}
+
+/// The `bytes` (1 to 8) of title memory at `at`, if they can be read.
+fn read_word(at: usize, bytes: usize) -> Option<u64> {
+    let mut word = [0u8; 8];
+    crate::host::read_into(at as *const u8, &mut word[..bytes.min(8)]).then(|| u64::from_le_bytes(word))
+}
+
+/// Flight `seq`'s waits met ahead ([`met_ahead`]), read back at its landing:
+/// with `signals` those its Signals' fence words hold (once they are set),
+/// else those of its bottom-of-pipe writes (before the Signals are told, so
+/// The title has not acted on them). Counted where memory holds another
+/// value (must be none), the first few logged.
+fn check_ahead(seq: u64, signals: bool) {
+    let taken: Vec<Ahead> = {
+        let mut l = line();
+        let Some(f) = l.flights.iter_mut().find(|f| f.seq == seq) else { return };
+        if f.ahead.is_empty() {
+            return;
+        }
+        let (taken, kept) = std::mem::take(&mut f.ahead).into_iter().partition(|a| a.by_signal == signals);
+        f.ahead = kept;
+        taken
+    };
+    for a in taken {
+        let found = read_word(a.at, a.bytes);
+        if found == Some(a.value) {
+            continue;
+        }
+        STATS[AHEAD_OTHERWISE].fetch_add(1, Relaxed);
+        MET_AHEAD_OTHERWISE_ALL.fetch_add(1, Relaxed);
+        if SAMPLES[4].fetch_add(1, Relaxed) < SAMPLES_MOST {
+            tracing::warn!(
+                at = %format!("{:#x}", a.at),
+                bytes = a.bytes,
+                value = %format!("{:#x}", a.value),
+                found = ?found.map(|v| format!("{v:#x}")),
+                seq,
+                by_signal = a.by_signal,
+                "LANDER=2: a value wait met ahead found another value at the landing"
+            );
+        }
+    }
+}
+
+/// Tests: value waits met ahead, and words their landing found otherwise,
+/// over the run.
+#[cfg(test)]
+pub(crate) fn met_ahead_counts() -> (u64, u64) {
+    (MET_AHEAD_ALL.load(Relaxed), MET_AHEAD_OTHERWISE_ALL.load(Relaxed))
+}
+
 /// Whether a flight is in the air (given and not landed).
 pub(crate) fn in_air() -> bool {
     AIR.load(Acquire)
@@ -339,6 +455,7 @@ pub(crate) fn fly(value: u64, mut plan: Plan) -> u64 {
         everywhere,
         looked: false,
         signals: Some(Vec::new()),
+        ahead: Vec::new(),
     });
     let (n, lists) = (l.flights.len() as u64, l.lists as u64);
     AIR.store(true, Release);
@@ -470,17 +587,19 @@ fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
 /// On our thread, after flight `seq`'s copy-back and bottom-of-pipe
 /// writes: the Signals that stood behind it are set, in order, also those
 /// put behind it meanwhile; from then on a Signal goes behind a later
-/// flight or is set at once.
+/// flight or is set at once. The value waits met ahead by its writes are
+/// read back before and after ([`check_ahead`]).
 pub(crate) fn tell(seq: u64, mut set: impl FnMut(usize, u64, Instant)) {
+    check_ahead(seq, false);
     loop {
         let more = {
             let mut l = line();
-            let Some(f) = l.flights.iter_mut().find(|f| f.seq == seq) else { return };
+            let Some(f) = l.flights.iter_mut().find(|f| f.seq == seq) else { break };
             match f.signals.as_mut().map(std::mem::take) {
                 Some(more) if !more.is_empty() => more,
                 _ => {
                     f.signals = None;
-                    return;
+                    break;
                 }
             }
         };
@@ -488,6 +607,7 @@ pub(crate) fn tell(seq: u64, mut set: impl FnMut(usize, u64, Instant)) {
             set(fence, value, since);
         }
     }
+    check_ahead(seq, true);
 }
 
 /// A title Signal: put behind the last flight in the air whose Signals are
@@ -787,7 +907,8 @@ pub(crate) fn line_part(frames: f64) -> String {
          {:.2} (peak {}), host lists held {:.1} (peak {}, cap {}), {:.1} looks in {:.1} ms, {:.1} landings in {:.1} ms \
          on its thread; not done (counted): {:.1} title copies or fills that only read what a flight may write, {:.1} \
          refreshes under a flight's writes where the title wrote (byte merge); {:.1} value waits met by a flight's \
-         write ({:.1} by a value known to meet), {:.1} value waits nothing in the air writes (not settled); settles by \
+         write ({:.1} by a value known to meet), {:.1} met ahead by a flight's pending value (gone behind it; {} \
+         found otherwise at its landing, must be 0), {:.1} value waits nothing in the air writes (not settled); settles by \
          what they met (its look done, title-memory programs, a declared range or land, a whole copy for a marked \
          write, the heaps' unordered views only): value waits {}, texture {}, title copy {}; {:.1} plans took the \
          heaps' unordered views in {:.2} ms",
@@ -806,6 +927,8 @@ pub(crate) fn line_part(frames: f64) -> String {
         s[MERGE] as f64 / f,
         s[MET] as f64 / f,
         s[MET_KNOWN] as f64 / f,
+        s[AHEAD] as f64 / f,
+        s[AHEAD_OTHERWISE],
         s[NOTHING] as f64 / f,
         hits(G_VALUE, f),
         hits(G_TEXTURE, f),
@@ -914,7 +1037,7 @@ fn verify() -> MutexGuard<'static, Verify> {
 }
 
 /// Since the last line (`verify2`).
-static VSTATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static VSTATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const V_GIVEN: usize = 0;
 /// Pages watched, and those the title wrote before the next hand-over.
 const V_WATCHED: usize = 1;
@@ -942,6 +1065,10 @@ const V_WRITTEN_GPU: usize = 12;
 const V_UNKEPT: usize = 13;
 const V_OVERLAP: usize = 14;
 const V_OVERLAP_BYTES: usize = 15;
+/// Value waits the relay would meet ahead ([`verify_ahead`]), and of them,
+/// words the plain finish left holding another value (must be 0).
+const V_AHEAD: usize = 16;
+const V_AHEAD_OTHERWISE: usize = 17;
 /// Over the run (tests and the warnings).
 static V_WRITTEN_ALL: AtomicU64 = AtomicU64::new(0);
 static V_MISSED_ALL: AtomicU64 = AtomicU64::new(0);
@@ -1206,7 +1333,8 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
          GPU bytes no declared range keeps {:.2} (the relay's landing would drop them); (b) submissions that wrote \
          outside what the relay planned {:.2} ({:.1} pages: {:.1} marked, {:.1} declared, {:.1} landed; {:.2} \
          marked with no marks planned; must be 0), pages the plan covers only through the heaps' unordered copies \
-         {:.1}; pages landed outside the write set {:.1} (must be 0); finishes not paired with a plan {:.2}",
+         {:.1}; pages landed outside the write set {:.1} (must be 0); finishes not paired with a plan {:.2}; value \
+         waits the relay meets ahead by a pending value {:.1}, of them found otherwise after the finish {:.2} (must be 0)",
         s[V_GIVEN],
         s[V_LANDING_NS] / 1e6,
         s[V_WRITTEN],
@@ -1224,5 +1352,54 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
         s[V_HEAPS],
         outside,
         s[V_UNPAIRED],
+        s[V_AHEAD],
+        s[V_AHEAD_OTHERWISE],
     )
+}
+
+/// `verify2`: of `waits` (a queue's head held while the submission left
+/// owes the bottom-of-pipe writes `values`), those memory does not meet now
+/// that the relay would meet ahead ([`met_ahead`]): place, bytes, the value
+/// the finish leaves. Counted.
+pub(crate) fn verify_ahead(waits: &[crate::hold::ValueWait], values: &[(usize, Option<u64>, usize)]) -> Vec<(usize, usize, u64)> {
+    let mut ahead = Vec::new();
+    for w in waits {
+        let (at, bytes) = (w.address as usize, usize::from(w.bytes));
+        let Some(Some(value)) = crate::flights::after_writes(values, at, bytes) else { continue };
+        if w.holds_for(value) == Some(true) && read_word(at, bytes).is_some_and(|m| w.holds_for(m) == Some(false)) {
+            ahead.push((at, bytes, value));
+        }
+    }
+    VSTATS[V_AHEAD].fetch_add(ahead.len() as u64, Relaxed);
+    ahead
+}
+
+/// `verify2`: after the plain finish of the submission left, the words of
+/// [`verify_ahead`] read back; counted where memory holds another value,
+/// the first few logged.
+pub(crate) fn verify_ahead_found(ahead: &[(usize, usize, u64)]) {
+    for &(at, bytes, value) in ahead {
+        let found = read_word(at, bytes);
+        if found == Some(value) {
+            continue;
+        }
+        VSTATS[V_AHEAD_OTHERWISE].fetch_add(1, Relaxed);
+        MET_AHEAD_OTHERWISE_ALL.fetch_add(1, Relaxed);
+        if SAMPLES[4].fetch_add(1, Relaxed) < SAMPLES_MOST {
+            tracing::warn!(
+                at = %format!("{at:#x}"),
+                bytes,
+                value = %format!("{value:#x}"),
+                found = ?found.map(|v| format!("{v:#x}")),
+                "LANDER=verify2: a value wait the relay meets ahead found another value after the finish"
+            );
+        }
+    }
+}
+
+/// `verify2`, tests: value waits the relay would meet ahead, since the last
+/// line (taken).
+#[cfg(test)]
+pub(crate) fn verify_ahead_count() -> u64 {
+    VSTATS[V_AHEAD].swap(0, Relaxed)
 }
