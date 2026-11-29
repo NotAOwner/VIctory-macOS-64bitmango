@@ -146,9 +146,9 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 Run `./setup.sh` again to add controller support to an older install, then reconnect the controller and restart the game. Setup builds checksum-verified x86_64 SDL2 2.32.10 (controller, joystick and haptic support, without audio, video or rendering) and rebuilds Wine's HID bus. No game files or saves need to change.
 
-Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS; support for each model and transport still needs testing. The keyboard stand-in above remains available when no pad is connected.
+Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
 
-This ports [gdkrt-macOS #466](https://github.com/pragyaangaur/gdkrt-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. That is upstream evidence, not a hardware test on this branch; PlayStation and Bluetooth pads are not verified here. The launcher's existing `PAD_RUMBLE=0` setting still disables rumble in play.
+This ports [gdkrt-macOS #466](https://github.com/pragyaangaur/gdkrt-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. PlayStation pads remain unverified here. The launcher's existing `PAD_RUMBLE=0` setting still disables rumble in play.
 
 The build stamp includes SDL2 so setup upgrades existing installs once. Wine configure must find SDL2 or the build stops. The shared library is installed with `install` rather than overwritten in place, so Rosetta does not retain an old cached code signature.
 
