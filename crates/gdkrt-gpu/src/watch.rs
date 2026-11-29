@@ -907,6 +907,28 @@ fn open_run(g: &mut Guards, first: usize, last: usize) {
     crate::copystat::add(crate::copystat::C::OpenPages, (last - first) as u64);
 }
 
+/// mac (`NMT_COPIES=count`): of the pages a take guarded (page
+/// numbers, in order), those in aliased memory, counted by runs of
+/// consecutive pages (asked outside the guard lock: the aliased copies'
+/// registry has a lock of its own).
+fn count_aliased(taken: &[usize]) {
+    let mut i = 0;
+    while i < taken.len() {
+        let mut j = i + 1;
+        while j < taken.len() && taken[j] == taken[j - 1] + 1 {
+            j += 1;
+        }
+        let (first, last) = (taken[i], taken[j - 1] + 1);
+        if crate::shadow::has_aliased_overlap((first * PAGE) as u64, (last * PAGE) as u64) {
+            let n = (first..last)
+                .filter(|&p| crate::shadow::has_aliased_overlap((p * PAGE) as u64, ((p + 1) * PAGE) as u64))
+                .count();
+            crate::nmt_copies::add(crate::nmt_copies::C::AliasedPages, n as u64);
+        }
+        i = j;
+    }
+}
+
 impl Tracked {
     /// Takes the changed pages of `[from, to)`: guards them (writes from
     /// now on mark them again) and returns the byte ranges to copy, cut to
@@ -969,7 +991,15 @@ impl Tracked {
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
         let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
+        // mac: counted, and with `NMT_COPIES` timed (`crate::nmt_copies`).
+        let counting = crate::nmt_copies::counting();
+        crate::nmt_copies::add(crate::nmt_copies::C::WriteTakes, 1);
+        let asked_at = counting.then(std::time::Instant::now);
         let mut g = guards();
+        let held_at = asked_at.map(|at| {
+            crate::nmt_copies::add(crate::nmt_copies::C::WaitedUs, at.elapsed().as_micros() as u64);
+            std::time::Instant::now()
+        });
         let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         drop(waited);
@@ -983,7 +1013,8 @@ impl Tracked {
         // mac: `HOT_OPEN`: pages kept open stay changed, unguarded.
         let opening = if hot_open().is_some() { keep_open(&mut g, &mut whole, &hot) } else { Vec::new() };
         let mut unmapped = Vec::new();
-        for page in protect_noting(&mut g, &whole, &mut unmapped) {
+        let taken = protect_noting(&mut g, &whole, &mut unmapped);
+        for &page in &taken {
             changed.remove(&page);
             self.changed.taken(page);
         }
@@ -996,6 +1027,10 @@ impl Tracked {
             mark_changed(&mut g, p, p + 1, false);
         }
         drop(g);
+        if let Some(at) = held_at {
+            crate::nmt_copies::add(crate::nmt_copies::C::HeldUs, at.elapsed().as_micros() as u64);
+            count_aliased(&taken);
+        }
         let (mut copy, mut zero): (Runs, Runs) = (Vec::new(), Vec::new());
         for p in pages {
             let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
