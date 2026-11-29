@@ -61,9 +61,12 @@ pub(crate) enum Mode {
     /// On, and each landing's written pages compared with title memory at
     /// the next hand-over ([`verify_at_give`]).
     Verify,
+    /// mac (`LANDER=2`, `super::relay`): several submissions in
+    /// the air, landed in send order.
+    Relay,
 }
 
-/// Tests: 0 the environment, 1 off, 2 on, 3 verify.
+/// Tests: 0 the environment, 1 off, 2 on, 3 verify, 4 the relay.
 #[cfg(test)]
 pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -76,6 +79,7 @@ pub(crate) fn mode() -> Mode {
         1 => return Mode::Off,
         2 => return Mode::On,
         3 => return Mode::Verify,
+        4 => return Mode::Relay,
         // A test that forces flights on (asked each time: the switch below
         // is read once, with whatever test came first).
         _ if super::unwaited::flights::on() => return Mode::Off,
@@ -86,6 +90,7 @@ pub(crate) fn mode() -> Mode {
         let asked = match std::env::var("LANDER").as_deref() {
             Ok("1") => Mode::On,
             Ok("verify") => Mode::Verify,
+            Ok("2") => Mode::Relay,
             _ => Mode::Off,
         };
         if asked == Mode::Off {
@@ -94,6 +99,19 @@ pub(crate) fn mode() -> Mode {
         if !super::unwaited::on() || super::unwaited::flights::on() {
             tracing::warn!("LANDER: needs ASYNC_SUBMIT=1 and no FLIGHTS; off");
             return Mode::Off;
+        }
+        // mac (R2): the relay frees lock words and changes tiles only with
+        // nothing in the air, which these switches do after every submission.
+        if asked == Mode::Relay && (super::free_locks::on() || crate::alias_physical::on()) {
+            tracing::warn!("LANDER=2: not with FREE_LOCKS or ALIAS_PHYSICAL=gpu; off");
+            return Mode::Off;
+        }
+        if asked == Mode::Relay {
+            tracing::info!(
+                "LANDER=2: several submissions on the host GPU at once, landed in send order by a thread \
+                 of their own; the title is told after each landing"
+            );
+            return asked;
         }
         tracing::info!(
             verify = asked == Mode::Verify,
@@ -120,9 +138,33 @@ pub(crate) enum Why {
     Present,
     Declare,
     Other,
+    // mac (R2, `super::relay`): settles of the relay only.
+    /// A title copy into what a flight's shaders read.
+    CopyRead,
+    /// A title copy or fill that only reads what a flight may write.
+    ReadOnly,
+    /// A title list given again while in the air.
+    List,
+    /// The shared written-pages bitmaps (a look before the hand-over).
+    Marks,
+    /// The cap on lists in the air.
+    Cap,
+    /// Texture uploads (one upload list and staging pool).
+    Uploads,
+    /// Title-memory tables rewritten in place.
+    Memory,
+    /// The eviction pass, or unordered views made again.
+    Evict,
+    /// A queue's value wait no flight's bottom-of-pipe write meets.
+    Value,
+    /// A later part of a copy-order split (it starts once the part before
+    /// it has run).
+    Split,
 }
 
-const WHYS: usize = 9;
+const WHYS: usize = 19;
+/// The reasons R1 has (the line without the relay names only these).
+const R1_WHYS: usize = 9;
 const NAMES: [&str; WHYS] = [
     "refresh",
     "title copy or fill",
@@ -133,6 +175,16 @@ const NAMES: [&str; WHYS] = [
     "a present",
     "a write declared on a copy it writes",
     "other",
+    "a title copy into what a flight reads",
+    "a title copy or fill that only reads what a flight may write",
+    "a title list still in the air",
+    "a look for the shared marks",
+    "the cap on lists in the air",
+    "texture uploads",
+    "title-memory tables",
+    "eviction or views made again",
+    "a value wait no flight's write meets",
+    "a copy-order split's later part",
 ];
 
 /// Since the last line: waits and their nanoseconds, by [`Why`].
@@ -261,7 +313,7 @@ pub(crate) fn join(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Ite
 }
 
 /// Whether `ranges` (in order, joined) cover all of `[from, to)`.
-fn covers(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+pub(crate) fn covers(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     let at = ranges.partition_point(|r| r.1 <= from);
     ranges.get(at).is_some_and(|r| r.0 <= from && to <= r.1)
 }
@@ -314,6 +366,11 @@ impl WriteSet {
     /// programs using title memory, its declared ranges.
     pub(crate) fn kind(&mut self, lists: usize, memory: bool, declared: usize) {
         self.kind = (lists, memory, declared);
+    }
+
+    /// mac (R2): the copies' ranges and the rest (`super::relay::looked`).
+    pub(crate) fn into_parts(self) -> (ByCopy, Vec<(usize, usize)>) {
+        (self.copies, self.extra)
     }
 }
 
@@ -448,6 +505,9 @@ pub(crate) fn tell(behind: Vec<(usize, u64, Instant)>, mut set: impl FnMut(usize
 /// A title Signal while N lands and its Signals are not told yet: put
 /// behind it (true), the fence held by the caller. False: set it at once.
 pub(crate) fn signal_behind(fence: usize, value: u64) -> bool {
+    if mode() == Mode::Relay {
+        return super::relay::signal_behind(fence, value);
+    }
     if !LANDING.load(Acquire) {
         return false;
     }
@@ -463,12 +523,40 @@ pub(crate) fn signal_behind(fence: usize, value: u64) -> bool {
 
 /// Whether a landing is in progress.
 pub(crate) fn landing() -> bool {
+    if mode() == Mode::Relay {
+        return super::relay::in_air();
+    }
     LANDING.load(Acquire)
+}
+
+/// mac (R2): a wait for `why` since `started`, counted.
+pub(crate) fn count(why: Why, started: Instant) {
+    WAITS[why as usize].fetch_add(1, Relaxed);
+    WAITED_NS[why as usize].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// mac (R2): a refresh cut around what flights write, counted.
+pub(crate) fn count_cut() {
+    STATS[CUT].fetch_add(1, Relaxed);
+}
+
+/// The wait a batch's refresh asked for ([`Refresh::Later`]), at its
+/// flush: the landing (R1), or the flights it concerned (R2).
+pub(crate) fn wait_refresh() {
+    if mode() == Mode::Relay {
+        super::relay::wait_upto(Why::Refresh, super::relay::take_refresh_upto());
+        return;
+    }
+    wait(Why::Refresh);
 }
 
 /// Waits until no landing is in progress, counted for `why`. Whether it
 /// waited. Never on the lander's thread.
 pub(crate) fn wait(why: Why) -> bool {
+    // mac (R2): everything in the air (a settle).
+    if mode() == Mode::Relay {
+        return super::relay::settle(why);
+    }
     if !LANDING.load(Acquire) || IS_LANDER.with(std::cell::Cell::get) {
         return false;
     }
@@ -490,6 +578,9 @@ pub(crate) fn wait(why: Why) -> bool {
 /// Title memory `[from, from + len)` read or written on the CPU (for
 /// `why`): waits if N's write set touches it.
 pub(crate) fn range(why: Why, from: usize, len: usize) {
+    if mode() == Mode::Relay {
+        return super::relay::range(why, from, len);
+    }
     if len == 0 || !LANDING.load(Acquire) {
         return;
     }
@@ -502,6 +593,9 @@ pub(crate) fn range(why: Why, from: usize, len: usize) {
 /// Textures about to be brought up to date (title memory start, bytes):
 /// waits if N's write set touches any of them.
 pub(crate) fn textures(mut ranges: impl Iterator<Item = (usize, usize)>) {
+    if mode() == Mode::Relay {
+        return super::relay::textures(ranges);
+    }
     if !LANDING.load(Acquire) {
         return;
     }
@@ -516,6 +610,9 @@ pub(crate) fn textures(mut ranges: impl Iterator<Item = (usize, usize)>) {
 
 /// A write declared on `copy` (`Shadow::writing`): waits if N writes it.
 pub(crate) fn declare(copy: &Arc<Shadow>) {
+    if mode() == Mode::Relay {
+        return super::relay::declare(copy);
+    }
     if !LANDING.load(Acquire) {
         return;
     }
@@ -541,6 +638,9 @@ pub(crate) enum Refresh {
 /// wrote no page of it since the copy took it (the copy holds what N
 /// wrote, title memory not yet). Anything else of N's there: later.
 pub(crate) fn refresh(copy: &Arc<Shadow>, address: usize, len: usize) -> Refresh {
+    if mode() == Mode::Relay {
+        return super::relay::refresh(copy, address, len);
+    }
     if !LANDING.load(Acquire) {
         return Refresh::All;
     }
@@ -876,7 +976,8 @@ fn line(frames: f64) -> String {
     let stats: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
     let mut waits = String::new();
     let (mut n_all, mut ns_all) = (0, 0);
-    for (i, name) in NAMES.iter().enumerate() {
+    let relay = mode() == Mode::Relay;
+    for (i, name) in NAMES.iter().enumerate().take(if relay { WHYS } else { R1_WHYS }) {
         let (n, ns) = (take(&WAITS[i]), take(&WAITED_NS[i]));
         n_all += n;
         ns_all += ns;
@@ -904,6 +1005,7 @@ fn line(frames: f64) -> String {
     } else {
         String::new()
     };
+    let verify = if relay { verify + &super::relay::line_part(frames) } else { verify };
     format!(
         "lander (LANDER) per frame: {:.1} landings, landing {:.1} ms on its thread, the look {:.1} ms \
          on the finishing thread, {:.1} refreshes cut around a landing, {:.1} landed inline, {:.1} pages landed \
@@ -950,7 +1052,7 @@ mod tests {
     #[test]
     fn the_line_names_every_reason() {
         let line = line(1.0);
-        for name in NAMES {
+        for name in &NAMES[..R1_WHYS] {
             assert!(line.contains(name), "{line}");
         }
     }
