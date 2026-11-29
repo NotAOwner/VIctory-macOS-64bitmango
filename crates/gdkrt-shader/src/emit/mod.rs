@@ -255,6 +255,8 @@
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
+#[cfg(test)]
+mod capture_scan_tests;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 mod container;

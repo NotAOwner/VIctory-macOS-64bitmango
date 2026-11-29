@@ -30,6 +30,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod halves;
+mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
@@ -215,6 +216,15 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`lower_pruned`] makes a fresh [`exchange::Kept`] for each
+    /// retry, as each did before they were kept.
+    pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the retries [`lower_pruned`] made on this thread.
+    pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_pruned(parts, None)
 }
@@ -224,10 +234,19 @@ pub(crate) fn lower_pruned(
     keep: Option<&KeptOutputs>,
 ) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    // What every retry would work out again from the program alone.
+    let kept = exchange::Kept::default();
     loop {
-        match Lower::new(parts, &bad, keep).run() {
+        // Tests: a fresh one for each retry, as before it was kept.
+        #[cfg(test)]
+        let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
+        #[cfg(test)]
+        let kept = fresh.as_ref().unwrap_or(&kept);
+        match Lower::new(parts, &bad, keep, &kept).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
+                #[cfg(test)]
+                RETRIES.set(RETRIES.get() + 1);
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -322,6 +341,8 @@ struct Lower<'a> {
     keep: Option<&'a KeptOutputs>,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    /// What the exchanges ask of `x` alone, kept across retries.
+    kept: &'a exchange::Kept,
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
@@ -740,7 +761,12 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, keep: Option<&'a KeptOutputs>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        keep: Option<&'a KeptOutputs>,
+        kept: &'a exchange::Kept,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = Map::default();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -918,6 +944,7 @@ impl<'a> Lower<'a> {
             keep,
             x,
             bad,
+            kept,
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
@@ -10933,30 +10960,7 @@ impl<'a> Lower<'a> {
     /// (the loop redefines their conditions). Fewer conditions are weaker,
     /// so keeping only the last few stays sound.
     fn live_edges(&self) -> Set<(Value, usize)> {
-        const MAX_KNOWN: usize = 4;
-        /// What is known of the lanes along a path: the last few branch
-        /// conditions taken, in order (a value, not a heap allocation:
-        /// shaders with control flow push thousands of them).
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        struct Known {
-            conditions: [(Bool, bool); MAX_KNOWN],
-            len: usize,
-        }
-        impl Known {
-            fn get(&self) -> &[(Bool, bool)] {
-                &self.conditions[..self.len]
-            }
-            /// With `c` after the others, the oldest dropped past the limit.
-            fn and(mut self, c: (Bool, bool)) -> Known {
-                if self.len == MAX_KNOWN {
-                    self.conditions.copy_within(1.., 0);
-                    self.len -= 1;
-                }
-                self.conditions[self.len] = c;
-                self.len += 1;
-                self
-            }
-        }
+        use self::known::{Known, MAX_KNOWN};
         let none = Known {
             conditions: [(Bool::FALSE, false); MAX_KNOWN],
             len: 0,
@@ -10964,7 +10968,8 @@ impl<'a> Lower<'a> {
         let (p, st) = (self.x.p, &self.x.st);
         let mut work: Vec<(Value, Known)> = self.read_phis.iter().map(|&v| (v, none)).collect();
         let mut live = Set::default();
-        let mut seen = Map::<Value, Vec<Known>>::default();
+        // Per phi, the sets of conditions it was followed with.
+        let mut seen = Map::<Value, Set<Known>>::default();
         // Whether some lane meets each set of conditions: paths into a join
         // ask again for the same sets.
         let mut meets = Map::<Known, bool>::default();
@@ -10973,14 +10978,16 @@ impl<'a> Lower<'a> {
                 continue;
             };
             let done = seen.entry(v).or_default();
-            // Known of fewer lanes than before: nothing new is live.
-            if done
-                .iter()
-                .any(|d| d.get().iter().all(|c| known.get().contains(c)))
-            {
+            // Known of fewer lanes than before (every condition of an
+            // earlier path among these): nothing new is live. Looked up by
+            // the subsets of this path's conditions, not by a pass over the
+            // earlier paths: one sun-shadow program's phis gathered
+            // thousands each, 5.9 billion comparisons a lowering.
+            let set = known.set();
+            if set.covered(done) {
                 continue;
             }
-            done.push(known);
+            done.insert(set);
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
