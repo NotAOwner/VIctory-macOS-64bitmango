@@ -1449,10 +1449,19 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
+        // From notmytempo gdkrt-buffer-tracking.patch (`buffer_only`,
+        // `TRACK_BUFFER_ONLY`; ours `NMT_PAGES=heaps`): no
+        // tracker, so no guard and no write fault on the heap's pages, and
+        // `sync_heaps` passes the heap by: the descriptors the title copies
+        // in as bytes are not mirrored. A picture risk (see `crate::nmt_pages`).
+        written: (placed && visible && !crate::nmt_pages::heaps())
             .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
     });
+    #[cfg(windows)]
+    if placed && visible && crate::nmt_pages::heaps() {
+        crate::nmt_pages::heap_untracked();
+    }
     // mac: the title's own stores tell this heap's slots
     // (`HEAP_REPORTS`; nothing without it).
     #[cfg(windows)]

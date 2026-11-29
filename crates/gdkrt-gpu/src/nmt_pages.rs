@@ -141,6 +141,20 @@ pub(crate) fn keeps_open() -> bool {
     mode() & (COPIES | VIEWS) != 0
 }
 
+/// Whether the title's shader-visible descriptor heaps go untracked
+/// (picture risk).
+pub(crate) fn heaps() -> bool {
+    mode() & HEAPS != 0
+}
+
+/// Heaps left untracked since the start (the line shows the total).
+static HEAPS_UNTRACKED: AtomicU64 = AtomicU64::new(0);
+
+/// A shader-visible heap in title memory was made with no tracker (`heaps`).
+pub(crate) fn heap_untracked() {
+    HEAPS_UNTRACKED.fetch_add(1, Relaxed);
+}
+
 /// What kind of tracker holds a page (`crate::watch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -291,7 +305,8 @@ pub(crate) fn log(frames: f64) {
     if mode == 0 {
         return;
     }
-    let n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let mut n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    n[C::HeapsUntracked as usize] = HEAPS_UNTRACKED.load(Relaxed);
     tracing::info!("{}", line(mode, &n, crate::watch::guarded_now(), frames));
 }
 
@@ -340,7 +355,9 @@ pub(crate) mod tests {
         set(Some("views"));
         assert!(counting() && !copies() && views());
         set(Some("1"));
-        assert!(counting() && copies() && views());
+        assert!(counting() && copies() && views() && !heaps(), "1 never untracks heaps");
+        set(Some("heaps"));
+        assert!(counting() && !copies() && !views() && heaps());
         set(None);
     }
 
