@@ -484,7 +484,8 @@ struct Physical {
     /// Once numbers are given again: the free ones from [`FIRST_PAGE`] to
     /// [`PAGE_LIMIT`], as runs (start to end, apart and not touching),
     /// kept up as pages are given and freed so that giving one never sorts
-    /// every live number under this lock. `None` until then.
+    /// every live number under this lock. `None` until then; from then on
+    /// they hold [`Physical::next_page`]'s numbers too, so it gives none.
     free: Option<BTreeMap<usize, usize>>,
 }
 
@@ -506,15 +507,17 @@ impl Physical {
             self.next_page = end;
             return Some(first);
         }
-        let pages = &self.pages;
-        let free = self.free.get_or_insert_with(|| {
+        if self.free.is_none() {
             tracing::info!("page numbers reach the title's 21 bits: freed ones are given again");
             // Once: the live numbers sorted, for the runs between them.
-            let mut used: Vec<usize> = pages.keys().copied().collect();
+            let mut used: Vec<usize> = self.pages.keys().copied().collect();
             used.sort_unstable();
-            free_runs(used)
-        });
-        take_run(free, len)
+            self.free = Some(free_runs(used));
+            // The runs hold every number now, the top ones too: giving any
+            // out here as well gave the same numbers twice.
+            self.next_page = PAGE_LIMIT;
+        }
+        take_run(self.free.as_mut()?, len)
     }
 
     /// Forgets page `number`; once numbers are given again, it is free.
@@ -1570,6 +1573,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Once the free runs are built they hold the top too: the bump and the
+    /// runs once named the same numbers near [`PAGE_LIMIT`] twice.
+    #[test]
+    fn the_top_is_given_once_when_the_free_runs_hold_it() {
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        let total = (PAGE_LIMIT - FIRST_PAGE) / FRAMES;
+        let mut table = Physical {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            ..Default::default()
+        };
+        // Pages in use at the bottom; the runs are what is left of the rest.
+        let mut given = vec![false; total];
+        for k in 0..1024 {
+            table.pages.insert(f(k), dummy_slice());
+            given[k] = true;
+        }
+        // Every number given, marked: none may come out twice.
+        let mut give = |table: &mut Physical, n: usize| {
+            let Some(first) = table.take(n) else { return };
+            for k in 0..n {
+                let number = first + k * FRAMES;
+                let index = (number - FIRST_PAGE) / FRAMES;
+                assert!(!given[index], "page number {number:#x} given twice");
+                given[index] = true;
+            }
+        };
+        give(&mut table, 3); // builds the runs
+        give(&mut table, 2); // the last two that fit the title's 21 bits
+        give(&mut table, total - 1024 - 5); // the rest of the runs
+        give(&mut table, 2); // at the top, where the old code gave them again
+        assert!(given.iter().all(|&given| given));
     }
 
     /// A slice of no section, for tests that only count page numbers.
