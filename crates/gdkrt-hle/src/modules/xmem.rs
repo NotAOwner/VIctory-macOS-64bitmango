@@ -481,6 +481,11 @@ struct Physical {
     /// follows writes through one view to the others,
     /// `gdkrt_gpu::title_memory_aliased`).
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// Once numbers are given again: the free ones from [`FIRST_PAGE`] to
+    /// [`PAGE_LIMIT`], as runs (start to end, apart and not touching),
+    /// kept up as pages are given and freed so that giving one never sorts
+    /// every live number under this lock. `None` until then.
+    free: Option<BTreeMap<usize, usize>>,
 }
 
 /// The first page number given out; 0 stays unused.
@@ -501,19 +506,75 @@ impl Physical {
             self.next_page = end;
             return Some(first);
         }
-        static REUSING: std::sync::Once = std::sync::Once::new();
-        REUSING.call_once(|| {
+        let pages = &self.pages;
+        let free = self.free.get_or_insert_with(|| {
             tracing::info!("page numbers reach the title's 21 bits: freed ones are given again");
+            // Once: the live numbers sorted, for the runs between them.
+            let mut used: Vec<usize> = pages.keys().copied().collect();
+            used.sort_unstable();
+            free_runs(used)
         });
-        let mut used: Vec<usize> = self.pages.keys().copied().collect();
-        used.sort_unstable();
-        free_run(used, len)
+        take_run(free, len)
     }
+
+    /// Forgets page `number`; once numbers are given again, it is free.
+    fn free(&mut self, number: usize) {
+        if self.pages.remove(&number).is_some()
+            && let Some(free) = &mut self.free
+        {
+            free_number(free, number);
+        }
+    }
+}
+
+/// The runs (start to end) from [`FIRST_PAGE`] to [`PAGE_LIMIT`] with no
+/// number in `used` (sorted, multiples of [`FRAMES`] apart).
+fn free_runs(used: impl IntoIterator<Item = usize>) -> BTreeMap<usize, usize> {
+    let mut runs = BTreeMap::new();
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at > start {
+            runs.insert(start, at);
+        }
+        start = start.max(at.saturating_add(FRAMES));
+    }
+    runs
+}
+
+/// The lowest run of `len` (a multiple of [`FRAMES`]) free numbers, taken
+/// out of `free`: the start of the first run that long.
+fn take_run(free: &mut BTreeMap<usize, usize>, len: usize) -> Option<usize> {
+    let (&start, &end) = free.iter().find(|(start, end)| *end - *start >= len)?;
+    free.remove(&start);
+    if end - start > len {
+        free.insert(start + len, end);
+    }
+    Some(start)
+}
+
+/// Puts `number` back into `free`, joined with the runs it touches.
+fn free_number(free: &mut BTreeMap<usize, usize>, number: usize) {
+    let (mut start, mut end) = (number, number + FRAMES);
+    if let Some((&s, &e)) = free.range(..=number).next_back()
+        && e >= number
+    {
+        if e >= end {
+            return; // already free
+        }
+        free.remove(&s);
+        start = s;
+    }
+    if let Some(e) = free.remove(&end) {
+        end = e;
+    }
+    free.insert(start, end);
 }
 
 /// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
 /// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
-/// (sorted).
+/// (sorted): what [`Physical::take`] did before keeping [`Physical::free`],
+/// the tests' reference.
+#[cfg(test)]
 fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
     let mut start = FIRST_PAGE;
     for at in used.into_iter().chain([PAGE_LIMIT]) {
@@ -696,7 +757,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        physical.free(unsafe { *pages.add(i) });
     }
     1
 }
@@ -1449,6 +1510,83 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
+    /// The free runs kept as pages are given and freed give the same
+    /// numbers as sorting every live one each time (`free_run`).
+    #[test]
+    fn kept_free_runs_give_what_sorting_the_live_numbers_gave() {
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        let mut runs = free_runs([f(0), f(1), f(3)]);
+        assert_eq!(runs.iter().next(), Some((&f(2), &f(3))));
+        assert_eq!(take_run(&mut runs.clone(), FRAMES), Some(f(2)));
+        assert_eq!(take_run(&mut runs, 2 * FRAMES), Some(f(4)));
+        free_number(&mut runs, f(3));
+        free_number(&mut runs, f(3)); // twice: no change
+        free_number(&mut runs, f(1));
+        assert_eq!(runs.iter().next(), Some((&f(1), &f(4))));
+        assert_eq!(
+            free_runs([]).into_iter().collect::<Vec<_>>(),
+            [(FIRST_PAGE, PAGE_LIMIT)]
+        );
+
+        // Numbers given and freed at random once they are given again.
+        let mut table = Physical {
+            next_page: PAGE_LIMIT,
+            ..Default::default()
+        };
+        let mut live: Vec<usize> = Vec::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m) as usize
+        };
+        // The low numbers mostly in use, so runs there are short and
+        // scattered; one long run after them.
+        for k in 0..20_000 {
+            if k % 7 != 3 {
+                table.pages.insert(f(k), dummy_slice());
+                live.push(f(k));
+            }
+        }
+        for round in 0..4000 {
+            if round % 3 != 2 && !live.is_empty() {
+                let number = live.swap_remove(next(live.len() as u64));
+                table.free(number);
+                // An unknown number freed changes nothing.
+                table.free(PAGE_LIMIT + FRAMES);
+            } else {
+                let n = 1 + next(12);
+                let mut used: Vec<usize> = table.pages.keys().copied().collect();
+                used.sort_unstable();
+                let want = free_run(used, n * FRAMES);
+                assert_eq!(table.take(n), want, "round {round}, {n} pages");
+                for k in 0..want.map_or(0, |_| n) {
+                    let number = want.unwrap() + k * FRAMES;
+                    table.pages.insert(number, dummy_slice());
+                    live.push(number);
+                }
+            }
+        }
+    }
+
+    /// A slice of no section, for tests that only count page numbers.
+    fn dummy_slice() -> Slice {
+        // Never dropped: no handle is closed.
+        static NONE: LazyLock<Arc<Section>> = LazyLock::new(|| {
+            Arc::new(Section {
+                handle: std::ptr::null_mut(),
+                size: 0,
+                shared: None,
+                whole: OnceLock::new(),
+            })
+        });
+        Slice {
+            section: Arc::clone(&NONE),
+            index: 0,
+        }
     }
 
     fn query(address: *const c_void) -> BasicInformation {
