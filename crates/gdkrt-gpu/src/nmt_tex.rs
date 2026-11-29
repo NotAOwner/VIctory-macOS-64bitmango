@@ -18,6 +18,9 @@
 //!   (BLAKE3 under Rosetta: about 0.45 GB/s; a compare runs at memory
 //!   speed). At most [`KEPT_BUDGET`] kept in all, [`KEPT_MOST`] per
 //!   subresource; past that, hashed as before.
+//! - `micro` (from notmytempo gdkrt-texture-microtiles.patch): whole
+//!   256-byte micro tiles are detiled one at a time
+//!   (`gdkrt_formats::texture::set_microtiles`).
 //! - `1` or `all`: all of them.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -29,7 +32,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 const COUNT: u8 = 1;
 /// Kept bytes compared instead of hashes.
 const COMPARE: u8 = 2;
-const ALL: u8 = COUNT | COMPARE;
+/// Micro tiles detiled whole.
+const MICRO: u8 = 4;
+const ALL: u8 = COUNT | COMPARE | MICRO;
 
 /// `NMT_TEX`'s rule: the parts it switches on. Words it does not
 /// know are left out.
@@ -39,6 +44,7 @@ fn rule(value: Option<&str>) -> u8 {
         mode |= match word {
             "count" => COUNT,
             "compare" => COUNT | COMPARE,
+            "micro" => COUNT | MICRO,
             "1" | "all" => ALL,
             _ => 0,
         };
@@ -53,7 +59,7 @@ fn name(mode: u8) -> String {
     if mode == ALL {
         return "1".into();
     }
-    let words: Vec<&str> = [(COMPARE, "compare")]
+    let words: Vec<&str> = [(COMPARE, "compare"), (MICRO, "micro")]
         .into_iter()
         .filter(|&(bit, _)| mode & bit != 0)
         .map(|(_, w)| w)
@@ -69,18 +75,21 @@ fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = rule(std::env::var("NMT_TEX").ok().as_deref());
+        #[cfg(windows)]
+        gdkrt_formats::texture::set_microtiles(mode & MICRO != 0);
         if mode != 0 {
             tracing::info!(
                 mode = %name(mode),
                 "NMT_TEX: textures refreshed the notmytempo way, split on a line every 5 s (count: counted \
-                 only; compare: kept bytes compared instead of hashes)"
+                 only; compare: kept bytes compared instead of hashes; micro: whole micro tiles detiled)"
             );
         }
         mode
     })
 }
 
-/// Reads the switch once, before the first texture is detiled.
+/// Reads the switch once, so that the detiler knows `micro` before the
+/// first texture is detiled.
 pub(crate) fn init() {
     let _ = mode();
 }
@@ -242,6 +251,19 @@ pub(crate) fn changed(kept: &mut Option<Kept>, trusted: bool, bytes: &[u8]) -> O
     Some(true)
 }
 
+/// Subresources detiled by whole micro tiles since the last line
+/// (`micro`), from the detiler's count.
+fn micro_detiles() -> u64 {
+    #[cfg(windows)]
+    {
+        gdkrt_formats::texture::take_microtile_count()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// The line: `texture_ms` and `texture_mb` are the frame line's textures
 /// (thread time and bytes read per frame), `n` the counts since the last
 /// line over `frames` frames, `kept` the bytes kept now, `micro` the
@@ -305,7 +327,8 @@ pub(crate) fn log(frames: f64, texture_ms: f64, texture_mb: f64) {
         return;
     }
     let n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    tracing::info!("{}", line(mode, texture_ms, texture_mb, &n, KEPT_BYTES.load(Relaxed), 0, frames));
+    let micro = micro_detiles();
+    tracing::info!("{}", line(mode, texture_ms, texture_mb, &n, KEPT_BYTES.load(Relaxed), micro, frames));
 }
 
 #[cfg(test)]
@@ -325,10 +348,12 @@ pub(crate) mod tests {
         assert_eq!(rule(Some("count")), COUNT);
         assert_eq!(rule(Some("compare")), COUNT | COMPARE);
         assert_eq!(rule(Some("count, compare")), COUNT | COMPARE);
+        assert_eq!(rule(Some("micro")), COUNT | MICRO);
+        assert_eq!(rule(Some("compare,micro")), COUNT | COMPARE | MICRO);
         assert_eq!(rule(Some("1")), ALL);
         assert_eq!(rule(Some("all")), ALL);
         assert_eq!(rule(Some("nonsense")), 0);
-        for v in ["count", "compare", "1"] {
+        for v in ["count", "compare", "micro", "compare,micro", "1"] {
             assert_eq!(name(rule(Some(v))), v);
         }
         assert_eq!(name(0), "off");

@@ -31,6 +31,40 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+/// mac (from notmytempo gdkrt-texture-microtiles.patch; the GPU layer's
+/// `NMT_TEX=micro`): whole 256-byte micro tiles of a subresource
+/// are detiled one at a time ([`Layout::detile_microtiles`]). Off unless
+/// turned on.
+static MICROTILES: AtomicBool = AtomicBool::new(false);
+/// Subresources detiled that way since [`take_microtile_count`] last asked.
+static MICROTILE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Detile whole micro tiles where a subresource is made of them (`on`), or
+/// walk rows as before.
+pub fn set_microtiles(on: bool) {
+    MICROTILES.store(on, Relaxed);
+}
+
+/// Subresources detiled by whole micro tiles since the last call.
+pub fn take_microtile_count() -> u64 {
+    MICROTILE_COUNT.swap(0, Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's detiles with whole micro tiles or without.
+    static TEST_MICROTILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn microtiles() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MICROTILES.get() {
+        return on;
+    }
+    MICROTILES.load(Relaxed)
+}
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -842,6 +876,15 @@ impl Layout {
             }
             return Ok(());
         }
+        // mac (`set_microtiles`): a whole subresource of whole micro tiles.
+        if microtiles()
+            && row_range == (0..m.height)
+            && let Buffers::Detile { tiled, linear } = &mut copy
+            && self.detile_microtiles(tiled, linear, m, first, row_pitch)
+        {
+            MICROTILE_COUNT.fetch_add(1, Relaxed);
+            return Ok(());
+        }
 
         // The low contiguous x bits repeat in every block. Tail origins are
         // micro-tile aligned, so only the last run of a row can be short.
@@ -859,6 +902,72 @@ impl Layout {
             _ => unreachable!("GFX10 contiguous run width"),
         }
         Ok(())
+    }
+
+    /// From notmytempo gdkrt-texture-microtiles.patch: copies each
+    /// complete 256-byte micro tile of mip `m` of array slice `slice` from
+    /// `src` (tiled) into `dst` (rows `pitch` bytes apart) while its cache
+    /// lines are hot. False, nothing written, for what is not whole micro
+    /// tiles: thick or deep layouts, mips in the tail, mips whose size is not
+    /// a multiple of the micro tile's. Bounds are the caller's
+    /// ([`Layout::walk`]'s checks).
+    fn detile_microtiles(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, pitch: usize) -> bool {
+        if self.thick || m.depth != 1 || m.tail.is_some() {
+            return false;
+        }
+        match (self.desc.swizzle.display(), self.desc.element_bytes) {
+            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch),
+            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch),
+            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch),
+            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch),
+            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch),
+            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch),
+            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch),
+            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch),
+            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch),
+            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch),
+            _ => false,
+        }
+    }
+
+    /// [`Layout::detile_microtiles`] for micro tiles of `ROWS` rows whose
+    /// rows are made of `CHUNK`-byte runs (`KIND` and `ELEMENT_LOG2` as in
+    /// [`MICRO`]).
+    fn micro_rows<const KIND: usize, const ELEMENT_LOG2: usize, const ROWS: usize, const CHUNK: usize>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+    ) -> bool {
+        let row_bytes = 256 / ROWS;
+        let width = row_bytes >> ELEMENT_LOG2;
+        if !(m.width as usize).is_multiple_of(width) || !(m.height as usize).is_multiple_of(ROWS) {
+            return false;
+        }
+        let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
+        // Ours: the slice through `split`, as the row walk takes it (thin:
+        // the slice itself).
+        let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
+        let block_width = self.block[0] as usize;
+        let shift = self.alignment.trailing_zeros();
+        for y in (0..m.height as usize).step_by(ROWS) {
+            let row = base + self.row(m, y as u32, 0) as usize;
+            for x in (0..m.width as usize).step_by(width) {
+                let at = row + ((x >> block_width.trailing_zeros()) << shift) + self.pattern[0][x & (block_width - 1)] as usize;
+                let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
+                let left = (x << ELEMENT_LOG2) + y * pitch;
+                for dy in 0..ROWS {
+                    let first = left + dy * pitch;
+                    let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
+                    for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
+                        *chunk = tile[order[dy * (row_bytes / CHUNK) + dx] as usize];
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn walk_runs<const N: usize>(
@@ -909,6 +1018,34 @@ impl Layout {
             }
         }
     }
+}
+
+/// From notmytempo gdkrt-texture-microtiles.patch: for each `chunk`-byte
+/// piece of a complete 2D micro tile's linear rows (`rows` rows), the piece
+/// of the tile it comes from. The low eight address bits are the same for
+/// every block size.
+const fn micro_order(kind: usize, element_log2: usize, rows: usize, chunk: usize) -> [u8; 32] {
+    let pattern = MICRO[kind][element_log2];
+    let row_bytes = 256 / rows;
+    let mut order = [0; 32];
+    let mut i = 0;
+    while i < 256 / chunk {
+        let x = (i * chunk % row_bytes) >> element_log2;
+        let y = i * chunk / row_bytes;
+        let mut address = 0;
+        let mut bit = 0;
+        while bit < 8 {
+            let axis = pattern[2 * bit];
+            if axis == b'x' || axis == b'y' {
+                let coordinate = if axis == b'x' { x } else { y };
+                address |= ((coordinate >> (pattern[2 * bit + 1] - b'0')) & 1) << bit;
+            }
+            bit += 1;
+        }
+        order[i] = (address / chunk) as u8;
+        i += 1;
+    }
+    order
 }
 
 /// The runs of bytes that differ between `kept`, the bytes a texture's
@@ -2274,5 +2411,53 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    /// mac (`set_microtiles`, from notmytempo gdkrt-texture-microtiles.patch):
+    /// whole micro tiles detile every subresource as the row walk does, byte
+    /// for byte, in every thin mode, element size, mip (tail ones walked)
+    /// and array slice; and they take the mips made of whole micro tiles.
+    #[test]
+    fn whole_micro_tiles_detile_as_the_row_walk_does() {
+        let swizzles = [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        for (width, height) in [(128, 96), (64, 64), (73, 39), (512, 32)] {
+            for swizzle in swizzles {
+                for n in [1, 2, 4, 8, 16] {
+                    let l = Layout::new(&Desc { depth: 2, ..desc(width, height, 7, n, swizzle) }).unwrap();
+                    let tiled: Vec<u8> =
+                        (0..l.size as usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+                    let n = n as usize;
+                    let mut whole = 0;
+                    for slice in 0..2 {
+                        for mip in 0..l.mips.len() as u32 {
+                            let m = &l.mips[mip as usize];
+                            let pitch = m.width as usize * n + 3;
+                            let len = pitch * m.height as usize;
+                            let detiled = |micro: bool| {
+                                TEST_MICROTILES.set(Some(micro));
+                                let mut linear = vec![0xa5u8; len];
+                                l.detile(&tiled, mip, slice, &mut linear, pitch, len).unwrap();
+                                TEST_MICROTILES.set(None);
+                                linear
+                            };
+                            let (walked, tiles) = (detiled(false), detiled(true));
+                            assert!(walked == tiles, "{width}x{height} {swizzle:?} {n} B mip {mip} slice {slice}");
+                            let mut scratch = vec![0u8; len];
+                            whole += usize::from(l.detile_microtiles(&tiled, &mut scratch, m, slice, pitch));
+                        }
+                    }
+                    if width % 16 == 0 && height % 16 == 0 && l.mips[0].tail.is_none() {
+                        assert!(whole >= 2, "{width}x{height} {swizzle:?} {n} B: mip 0 of each slice by whole tiles");
+                    }
+                }
+            }
+        }
     }
 }
