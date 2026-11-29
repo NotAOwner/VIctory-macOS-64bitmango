@@ -284,7 +284,11 @@ struct Guards {
     written_before: BTreeSet<usize>,
 }
 
-static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+/// From notmytempo gdkrt-recording-and-guards.patch: a reader-writer
+/// lock, taken shared by lookups that change nothing where
+/// `NMT_COPIES` asks for it ([`guards_read`]); everything else, and
+/// everything without the switch, takes it for writing ([`guards`]).
+static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
     protected: BTreeSet::new(),
     holders: BTreeMap::new(),
     busy: Vec::new(),
@@ -443,40 +447,44 @@ fn open_under_lock(page: usize) {
 /// The guard lock, held while this lives. With diagnostics, timed for the
 /// line that took it ([`held_times`]).
 struct Held {
-    guard: Option<std::sync::MutexGuard<'static, Guards>>,
+    guard: Option<std::sync::RwLockWriteGuard<'static, Guards>>,
     #[cfg(feature = "diagnostics")]
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
     line: u32,
 }
 
+/// A contended wait for the guard lock that began at `started`, timed
+/// ([`TIMES`]) and by thread (`crate::serial_clocks`).
+fn waited_for_guards(started: std::time::Instant) {
+    let k = usize::from(!IN_FAULT.with(|f| f.get()));
+    let waited = started.elapsed().as_micros() as u64;
+    TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+    // mac: and by thread (`crate::serial_clocks`), log only.
+    use crate::serial_clocks::Role;
+    let role = if k == 0 {
+        Role::Fault
+    } else if rayon::current_thread_index().is_some() {
+        Role::Worker
+    } else if crate::host::holds_submissions() {
+        Role::Holder
+    } else {
+        Role::Other
+    };
+    crate::serial_clocks::guard_wait(role, waited);
+}
+
 #[track_caller]
 fn guards() -> Held {
     use std::sync::atomic::Ordering::AcqRel;
     // mac: a wait for the lock is timed ([`TIMES`]).
-    let guard = match GUARDS.try_lock() {
+    let guard = match GUARDS.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
-            let k = usize::from(!IN_FAULT.with(|f| f.get()));
-            let waited = started.elapsed().as_micros() as u64;
-            TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
-            // mac: and by thread (`crate::serial_clocks`), log only.
-            {
-                use crate::serial_clocks::Role;
-                let role = if k == 0 {
-                    Role::Fault
-                } else if rayon::current_thread_index().is_some() {
-                    Role::Worker
-                } else if crate::host::holds_submissions() {
-                    Role::Holder
-                } else {
-                    Role::Other
-                };
-                crate::serial_clocks::guard_wait(role, waited);
-            }
+            let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+            waited_for_guards(started);
             guard
         }
     };
@@ -497,6 +505,66 @@ fn guards() -> Held {
         }
     }
     held
+}
+
+/// The guard lock held shared ([`guards_read`]).
+struct Shared(Option<std::sync::RwLockReadGuard<'static, Guards>>);
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        HOLDING.with(|h| h.set(false));
+    }
+}
+
+/// The guard lock held for a lookup: shared, or for writing without
+/// `NMT_COPIES=locks` (as before).
+enum Look {
+    Shared(Shared),
+    Sole(Held),
+}
+
+impl std::ops::Deref for Look {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        match self {
+            Look::Shared(s) => s.0.as_ref().expect("held until dropped"),
+            Look::Sole(h) => h,
+        }
+    }
+}
+
+/// From notmytempo gdkrt-recording-and-guards.patch (`guards_read`): the
+/// guard lock for a lookup that changes nothing in it, shared with other
+/// lookups where `NMT_COPIES` asks for it (`crate::nmt_copies::
+/// locks`), else taken for writing as before. The trackers' own sets have
+/// their own locks, which are taken after this one either way.
+///
+/// Ours: a holder counts as holding the lock ([`HOLDING`]), so a fault of
+/// its own on a guarded block is opened and left for the next writer to
+/// mark ([`open_under_lock`]), as under the lock for writing; the blocks
+/// opened so that wait there ([`OPENED`]) until then. A shared holder takes
+/// only the trackers' locks after it, which no thread holds while it waits
+/// for the guard lock, so writers waiting cannot hang it; and it never takes
+/// the guard lock again before letting go (a writer waiting in between
+/// would hang them both).
+#[track_caller]
+fn guards_read() -> Look {
+    if !crate::nmt_copies::locks() {
+        return Look::Sole(guards());
+    }
+    let guard = match GUARDS.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+            waited_for_guards(started);
+            guard
+        }
+    };
+    HOLDING.with(|h| h.set(true));
+    Look::Shared(Shared(Some(guard)))
 }
 
 impl std::ops::Deref for Held {
@@ -1553,10 +1621,16 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
         return 0;
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // From notmytempo (`NMT_COPIES=locks`): nothing held there is
+    // found with the lock shared; held is marked with it held for writing.
+    let held = |g: &Guards| {
+        g.holders.range(first..last).next().is_some() || g.alias_of.range(first..last).next().is_some()
+    };
+    if crate::nmt_copies::locks() && !held(&*guards_read()) {
+        return 0;
+    }
     let mut g = guards();
-    if g.holders.range(first..last).next().is_none()
-        && g.alias_of.range(first..last).next().is_none()
-    {
+    if !held(&*g) {
         return 0;
     }
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
@@ -1579,7 +1653,8 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
 /// were uploaded again for nothing: 19 % of the uploads, run evict3).
 pub(crate) fn retake(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    let g = guards();
+    // Marks only the trackers' own sets, under their own locks.
+    let g = guards_read();
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     mark_copies(&g, first, last);
     for page in others {
@@ -1641,7 +1716,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 /// guard lock for one lookup and allocates nothing under it.
 pub(crate) fn aliased(at: usize, len: usize) -> bool {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards().alias_of.range(first..last).next().is_some()
+    guards_read().alias_of.range(first..last).next().is_some()
 }
 
 /// mac: links between addresses made so far ([`title_memory_aliased`]):
@@ -1671,7 +1746,7 @@ pub(crate) fn links_gone() -> u64 {
 /// page of a range. One take of the guard lock (`crate::host::unwaited::
 /// flights`, for the submission left to the GPU).
 pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out: &mut Vec<usize>) {
-    let g = guards();
+    let g = guards_read();
     if g.alias_of.is_empty() {
         return;
     }
