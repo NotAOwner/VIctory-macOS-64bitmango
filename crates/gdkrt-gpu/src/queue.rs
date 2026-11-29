@@ -986,15 +986,19 @@ extern "system" fn copy_page_mappings(
     #[cfg(windows)]
     {
         // mac: the flags, and the settle's time (`SYNC_CENSUS`).
-        let held = crate::sync_census::on() && held().holds_work(this as usize);
-        let started = std::time::Instant::now();
+        // The clock is read only with the census on.
+        let census = crate::sync_census::on();
+        let held = census && held().holds_work(this as usize);
+        let started = census.then(std::time::Instant::now);
         unwaited::settle(unwaited::By::Mapping);
-        crate::sync_census::note_us(
-            crate::sync_census::Site::PageMappings,
-            flags,
-            held.into(),
-            started.elapsed().as_micros() as u64,
-        );
+        if let Some(started) = started {
+            crate::sync_census::note_us(
+                crate::sync_census::Site::PageMappings,
+                flags,
+                held.into(),
+                started.elapsed().as_micros() as u64,
+            );
+        }
     }
     #[cfg(not(windows))]
     let _ = this;
