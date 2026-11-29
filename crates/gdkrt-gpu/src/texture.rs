@@ -975,7 +975,8 @@ impl Staging {
                             std::mem::replace(&mut last.states[i], TrackedSubresource::AllZero);
                         return forced || prev != TrackedSubresource::AllZero;
                     }
-                    let hash = blake3::hash(&read[a..b]);
+                    let bytes = &read[a..b];
+                    let hash = crate::nmt_tex::timed(crate::nmt_tex::C::HashNs, bytes.len(), || blake3::hash(bytes));
                     let prev =
                         std::mem::replace(&mut last.states[i], TrackedSubresource::Hashed(hash));
                     forced || prev != TrackedSubresource::Hashed(hash)
@@ -985,7 +986,9 @@ impl Staging {
             if fresh.is_empty() {
                 return WorkerRefresh::Unchanged;
             }
-            let buffer = self.detile_into(read, &fresh, alloc);
+            let buffer = crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || {
+                self.detile_into(read, &fresh, alloc)
+            });
             let Some((b, at)) = buffer else {
                 for &(i, _) in &fresh {
                     last.states[i as usize] = TrackedSubresource::Unknown;
@@ -1205,6 +1208,8 @@ impl Staging {
             let mut bytes = 0;
             let mut zeroed_bytes = 0;
             let mut done: Vec<(usize, usize)> = Vec::new();
+            // mac (`NMT_TEX`): the read, by the clock, when counting.
+            let reading = crate::nmt_tex::clock();
             for (i, band) in &plan {
                 let (a, b) = match band {
                     Some((rows, _)) if rows.is_empty() => continue,
@@ -1231,6 +1236,9 @@ impl Staging {
                     zeroed_bytes += zeroed;
                     done.push((a, b));
                 }
+            }
+            if crate::nmt_tex::since(crate::nmt_tex::C::ReadNs, reading).is_some() {
+                crate::nmt_tex::add(crate::nmt_tex::C::ReadBytes, bytes as u64);
             }
             #[cfg(feature = "diagnostics")]
             if zeroed_bytes > 0 {
@@ -1259,7 +1267,12 @@ impl Staging {
                         {
                             TrackedSubresource::AllZero
                         } else {
-                            TrackedSubresource::Hashed(blake3::hash(&read[a..b]))
+                            let bytes = &read[a..b];
+                            TrackedSubresource::Hashed(crate::nmt_tex::timed(
+                                crate::nmt_tex::C::HashNs,
+                                bytes.len(),
+                                || blake3::hash(bytes),
+                            ))
                         };
                         let prev = std::mem::replace(&mut last.states[i], state);
                         (prev != state).then_some((i as u32, None))
@@ -1269,7 +1282,8 @@ impl Staging {
             if fresh.is_empty() {
                 return (bytes, None);
             }
-            let buffer = detile(self, read, &fresh);
+            let buffer =
+                crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || detile(self, read, &fresh));
             if buffer.is_none() {
                 // mac: with `DIRTY_ROWS=1` only (#416).
                 if rows_on {
@@ -1306,6 +1320,8 @@ impl Staging {
         // compares at about 14 GB/s under Wine on Rosetta, so a 90 MiB
         // texture held a refresh 6.5 ms on one worker, 2.8 ms on three.
         let runs;
+        // mac (`NMT_TEX`): the read and compare, by the clock.
+        let comparing = crate::nmt_tex::clock();
         (guard, runs) = if guard.valid
             && size > COMPARE_PART
             && let Some(pool) = workers()
@@ -1318,6 +1334,9 @@ impl Staging {
             });
             (guard, runs)
         };
+        if crate::nmt_tex::since(crate::nmt_tex::C::UntrackedNs, comparing).is_some() {
+            crate::nmt_tex::add(crate::nmt_tex::C::UntrackedBytes, size as u64);
+        }
         let last = &mut *guard;
         let Some(runs) = runs else {
             #[cfg(feature = "diagnostics")]
@@ -1359,7 +1378,9 @@ impl Staging {
         let buffer = if fresh.is_empty() {
             None
         } else {
-            detile(self, &last.read, &fresh)
+            crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || {
+                detile(self, &last.read, &fresh)
+            })
         };
         if buffer.is_some() {
             self.uploaded_once
@@ -1373,6 +1394,19 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         (size, buffer.map(|(b, at)| (b, at, fresh)))
+    }
+
+    /// mac (`NMT_TEX`'s line): the bytes of title memory
+    /// `subresources` lie in, those a detile of them reads.
+    fn detiled_bytes(&self, subresources: &[Sub]) -> usize {
+        let size = self.layout.size as usize;
+        subresources
+            .iter()
+            .map(|&(i, _)| {
+                let (a, b) = self.spans.get(i as usize).copied().unwrap_or((0, size));
+                b.saturating_sub(a)
+            })
+            .sum()
     }
 
     /// Detiles `subresources` of `tiled` (the texture's memory) into a
@@ -1390,6 +1424,8 @@ impl Staging {
         subresources: &[Sub],
         alloc: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, u64, *mut u8)>,
     ) -> Option<(ID3D12Resource, u64)> {
+        // mac: `NMT_TEX` read before the first detile.
+        crate::nmt_tex::init();
         let (buffer, at, data) = alloc(self.size)?;
         #[cfg(feature = "diagnostics")]
         // Scanned only when its message is wanted: a pass over every

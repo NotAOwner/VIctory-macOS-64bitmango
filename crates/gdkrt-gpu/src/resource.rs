@@ -1850,6 +1850,12 @@ pub(crate) fn evict_unused() {
     if EVICTED_IN.swap(frame, Relaxed) == frame {
         return;
     }
+    // mac (`NMT_TEX`'s line): the pass's parts, by the clock.
+    use crate::nmt_tex::{C, clock, since};
+    let t = clock();
+    if t.is_some() {
+        crate::nmt_tex::add(C::EvictFull, 1);
+    }
     let over = crate::host::video_memory().map_or(0, |[(used, budget), _]| {
         let budget = budget_mb(budget);
         // Free space in the heaps of textures takes the card's memory but
@@ -1857,11 +1863,15 @@ pub(crate) fn evict_unused() {
         let used = used - crate::placement::free_bytes() as f64 / 1e6;
         if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
     });
+    let t = since(C::EvictVideoNs, t);
     let ram = ram_over();
+    since(C::EvictRamNs, t);
     evict(frame, now_ms(), over.max(ram));
     // Host copies of title memory take the same memory and textures give
     // back only part of it: the idle ones go too.
+    let t = clock();
     crate::shadow::release_idle(frame, ram);
+    since(C::EvictIdleNs, t);
 }
 
 /// Where the card's memory is the computer's own (unified: Apple silicon
@@ -2104,11 +2114,19 @@ fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
     // Read through the heap since the last pass: used (a slot's read mark is
     // reported as new only once, so its first read alone stamped it; run
     // evict1 gave up and made again hundreds of textures a frame).
+    // mac (`NMT_TEX`'s line): its parts, by the clock.
+    use crate::nmt_tex::{C, clock, since};
+    let t = clock();
     let slots = crate::shadow::reads_since();
     // mac: the slots read, for `PLACED_AT_ONCE=read`.
     crate::placed_read::note_reads(&slots);
     let read = crate::descriptor::read_textures(&slots);
-    evict_among(&candidates(), &read, frame, now, over)
+    let t = since(C::EvictReadsNs, t);
+    let candidates = candidates();
+    let t = since(C::EvictWalkNs, t);
+    let out = evict_among(&candidates, &read, frame, now, over);
+    since(C::EvictGiveNs, t);
+    out
 }
 
 /// [`evict`] among `candidates`, with `read` (raw pointers) the host
