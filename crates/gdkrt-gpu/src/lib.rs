@@ -166,6 +166,10 @@ mod nmt_tex;
 // `notes/prep-nmt-pages.md`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod nmt_pages;
+// mac: three cuts of the preparing at the cell (`PREP_FLUSH`,
+// `PREP_NULLS`, `PREP_GATHER`, `notes/prep-cut.md`), and
+// their line; plain std, so its tests run everywhere.
+mod prep_cut;
 mod mac_switches;
 mod memory_kinds;
 mod sync_census;

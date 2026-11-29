@@ -300,9 +300,16 @@ impl Inner {
             }
             Seen::Texture(r) => {
                 let n = self.textures.entry(*r).or_insert(0);
+                let was = *n;
                 step(n);
-                if *n == 0 {
+                let now = *n;
+                if now == 0 {
                     self.textures.remove(r);
+                }
+                // mac (`PREP_GATHER`, `crate::prep_cut`): the heap
+                // gained or lost a texture.
+                if (was == 0) != (now == 0) {
+                    crate::prep_cut::textures_changed();
                 }
             }
             Seen::Left(_) => {}
@@ -363,9 +370,16 @@ fn count_fields(
         }
         Seen::Texture(r) => {
             let n = textures.entry(*r).or_insert(0);
+            let was = *n;
             step(n);
-            if *n == 0 {
+            let now = *n;
+            if now == 0 {
                 textures.remove(r);
+            }
+            // mac (`PREP_GATHER`, `crate::prep_cut`): the heap gained
+            // or lost a texture.
+            if (was == 0) != (now == 0) {
+                crate::prep_cut::textures_changed();
             }
         }
         Seen::Left(_) => {}
@@ -848,6 +862,147 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
     }
 }
 
+/// The textures the heaps `heaps` view that shaders read lately and the
+/// host did not write, with their staging, each once (`staged` holds the
+/// stagings in `work` already), in the order the heaps' census lists them:
+/// what [`uploads_after`] brings up of the heaps. Walked under each heap's
+/// census lock.
+fn walk_heap_textures(
+    heaps: &[Arc<Viewed>],
+    staged: &mut std::collections::HashSet<*const crate::texture::Staging>,
+    work: &mut Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>,
+) {
+    // (No clock read without the switch.)
+    let walking = (crate::prep_cut::gather() != crate::prep_cut::Mode::Off).then(std::time::Instant::now);
+    let mut done = std::collections::HashSet::new();
+    for viewed in heaps {
+        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &r in inner.textures.keys() {
+            if !done.insert(r) {
+                continue;
+            }
+            // Not made (given up, or never read): nothing to bring up.
+            let Some(texture) = crate::resource::made_copy(r as This) else {
+                continue;
+            };
+            // Only what shaders read lately (the eviction pass's stamps):
+            // the heaps view thousands of textures a frame never reads, and
+            // bringing each up whenever its pages change re-uploaded about
+            // 4 GB in 30-46 world frames (runs evict2, noevict1).
+            // shortcut: a texture read again after a gap is brought up after
+            // the submission that read it, which can see bytes one refresh
+            // old (a slot the title rewrites is made fresh anyway); upload on
+            // the mark itself if that shows.
+            if !texture.used_recently() {
+                continue;
+            }
+            // Its contents are the host's since a host copy wrote it.
+            if texture.host_written.load(Relaxed) {
+                continue;
+            }
+            if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
+                && staged.insert(Arc::as_ptr(&staging))
+            {
+                work.push((staging, texture));
+            }
+        }
+    }
+    if let Some(walking) = walking {
+        crate::prep_cut::add(crate::prep_cut::C::Walks, 1);
+        crate::prep_cut::since(crate::prep_cut::C::WalkNs, walking);
+    }
+}
+
+/// mac (`PREP_GATHER`): per heap, the textures a walk found made
+/// and read lately (title resource, host texture, its staging once asked),
+/// in census order, as of [`crate::prep_cut::textures_generation`].
+struct Recent {
+    heap: std::sync::Weak<Viewed>,
+    generation: u64,
+    textures: Vec<(usize, Arc<crate::resource::HostTexture>, Option<Arc<crate::texture::Staging>>)>,
+}
+
+static RECENT: Mutex<Vec<Recent>> = Mutex::new(Vec::new());
+
+/// mac (`PREP_GATHER`): [`walk_heap_textures`] from what an earlier
+/// walk found, where nothing it depends on changed since but what is looked
+/// at again here. A heap's list is walked again (under its census lock)
+/// once the generation moved: a heap gained or lost a texture, a host
+/// texture was made, replaced or given up, a texture was read again after a
+/// gap (each of these moves it). Looked at each time, as the walk does:
+/// whether a texture is still read lately (a frame passed) and whether the
+/// host wrote it; its staging, until it has one. The list holds the
+/// heap weakly (no other heap can take its address meanwhile) and its host
+/// textures strongly until it is walked again.
+fn reuse_heap_textures(
+    heaps: &[Arc<Viewed>],
+    staged: &mut std::collections::HashSet<*const crate::texture::Staging>,
+    work: &mut Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>,
+) {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    // Heaps gone, and a bound on what is kept.
+    recent.retain(|r| r.heap.strong_count() > 0);
+    if recent.len() > 16 {
+        recent.clear();
+    }
+    let mut done = std::collections::HashSet::new();
+    for viewed in heaps {
+        let generation = crate::prep_cut::textures_generation();
+        let at = recent.iter().position(|r| std::ptr::eq(r.heap.as_ptr(), Arc::as_ptr(viewed)));
+        let at = match at {
+            Some(at) if recent[at].generation == generation => {
+                crate::prep_cut::add(crate::prep_cut::C::Reuses, 1);
+                at
+            }
+            _ => {
+                let walking = std::time::Instant::now();
+                let textures = {
+                    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner
+                        .textures
+                        .keys()
+                        .filter_map(|&r| {
+                            let texture = crate::resource::made_copy(r as This)?;
+                            (texture.used_recently() && !texture.host_written.load(Relaxed)).then_some((r, texture, None))
+                        })
+                        .collect()
+                };
+                crate::prep_cut::add(crate::prep_cut::C::Walks, 1);
+                crate::prep_cut::since(crate::prep_cut::C::WalkNs, walking);
+                let entry = Recent { heap: Arc::downgrade(viewed), generation, textures };
+                match at {
+                    Some(at) => {
+                        recent[at] = entry;
+                        at
+                    }
+                    None => {
+                        recent.push(entry);
+                        recent.len() - 1
+                    }
+                }
+            }
+        };
+        for (r, texture, staging) in recent[at].textures.iter_mut() {
+            if !done.insert(*r) {
+                continue;
+            }
+            if !texture.used_recently() || texture.host_written.load(Relaxed) {
+                continue;
+            }
+            let staging = match staging {
+                Some(s) => s.clone(),
+                None => match crate::texture::staging(*r as This, &texture.texture) {
+                    Some(s) => staging.insert(s).clone(),
+                    None => continue,
+                },
+            };
+            if staged.insert(Arc::as_ptr(&staging)) {
+                work.push((staging, texture.clone()));
+            }
+        }
+    }
+}
+
 /// At submission, before anything else of it: the textures the heaps of its
 /// heap-indexing lists view, and `textures` (staging and host texture of
 /// those its lists read through tables, `crate::texture::upload`), are
@@ -907,37 +1062,34 @@ pub(crate) fn uploads_after(
         }
     }
     let worker_on = crate::heap_worker::on();
-    let mut done = std::collections::HashSet::new();
     if !worker_on {
-        for viewed in heaps {
-            let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-            for &r in inner.textures.keys() {
-                if !done.insert(r) {
-                    continue;
-                }
-                // Not made (given up, or never read): nothing to bring up.
-                let Some(texture) = crate::resource::made_copy(r as This) else {
-                    continue;
-                };
-                // Only what shaders read lately (the eviction pass's stamps):
-                // the heaps view thousands of textures a frame never reads, and
-                // bringing each up whenever its pages change re-uploaded about
-                // 4 GB in 30-46 world frames (runs evict2, noevict1).
-                // shortcut: a texture read again after a gap is brought up after
-                // the submission that read it, which can see bytes one refresh
-                // old (a slot the title rewrites is made fresh anyway); upload on
-                // the mark itself if that shows.
-                if !texture.used_recently() {
-                    continue;
-                }
-                // Its contents are the host's since a host copy wrote it.
-                if texture.host_written.load(Relaxed) {
-                    continue;
-                }
-                if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
-                    && staged.insert(Arc::as_ptr(&staging))
-                {
-                    work.push((staging, texture));
+        // mac (`PREP_GATHER`): a walk made before, reused
+        // (`crate::prep_cut`); with `verify` both, the walk's used.
+        match crate::prep_cut::gather() {
+            crate::prep_cut::Mode::Off => walk_heap_textures(heaps, &mut staged, &mut work),
+            crate::prep_cut::Mode::On => {
+                let reusing = std::time::Instant::now();
+                reuse_heap_textures(heaps, &mut staged, &mut work);
+                crate::prep_cut::since(crate::prep_cut::C::ReuseNs, reusing);
+            }
+            crate::prep_cut::Mode::Verify => {
+                let (mut staged_again, mut again) = (staged.clone(), work.clone());
+                let reusing = std::time::Instant::now();
+                reuse_heap_textures(heaps, &mut staged_again, &mut again);
+                crate::prep_cut::since(crate::prep_cut::C::ReuseNs, reusing);
+                walk_heap_textures(heaps, &mut staged, &mut work);
+                let same = again.len() == work.len()
+                    && again.iter().zip(&work).all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && Arc::ptr_eq(&a.1, &b.1));
+                if !same {
+                    let mine: std::collections::HashSet<*const crate::texture::Staging> =
+                        again.iter().map(|(s, _)| Arc::as_ptr(s)).collect();
+                    let theirs: std::collections::HashSet<*const crate::texture::Staging> =
+                        work.iter().map(|(s, _)| Arc::as_ptr(s)).collect();
+                    crate::prep_cut::add(crate::prep_cut::C::Differed, 1);
+                    crate::prep_cut::add(
+                        crate::prep_cut::C::DifferedTextures,
+                        mine.symmetric_difference(&theirs).count().max(1) as u64,
+                    );
                 }
             }
         }
@@ -1648,6 +1800,8 @@ pub(crate) fn forget(resource: usize) {
         let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.textures.remove(&resource).is_some() {
             inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
+            // mac (`PREP_GATHER`, `crate::prep_cut`).
+            crate::prep_cut::textures_changed();
         }
     }
 }

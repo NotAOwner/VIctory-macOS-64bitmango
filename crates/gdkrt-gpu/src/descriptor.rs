@@ -490,6 +490,35 @@ fn sync_told(heap: &Heap, host: &host::HostHeap, start: u64, step: u64, ran: Opt
     true
 }
 
+/// mac (`PREP_NULLS=verify`, `crate::prep_cut`): of the slots
+/// `slots` shaders read through a view heap, those holding a view made from
+/// a record that is no view any more (as the heap sync leaves them with the
+/// switch), counted: 0 if no shader reads such a slot.
+#[cfg(windows)]
+pub(crate) fn count_past_record_reads(slots: &[u32]) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
+        };
+        if heap.desc.kind != VIEWS_KIND {
+            continue;
+        }
+        for &i in slots.iter().filter(|&&i| i < heap.desc.count) {
+            let mut tag = [0u8; 4];
+            if crate::host::read_into((start + u64::from(i) * u64::from(step)) as *const u8, &mut tag)
+                && host.holds_past_record(i, u32::from_le_bytes(tag))
+            {
+                n += 1;
+            }
+        }
+    }
+    crate::prep_cut::add(crate::prep_cut::C::LeftRead, n);
+}
+
 /// Makes the views of slots `slots` that were left null (textures the title
 /// placed itself, textures given up) in every shader-visible view heap, now
 /// that shaders read them (`crate::shadow::take_reads`), and stamps what

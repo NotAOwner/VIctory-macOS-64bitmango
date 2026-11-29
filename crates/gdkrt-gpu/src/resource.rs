@@ -973,7 +973,16 @@ impl HostTexture {
     /// Used at presented frame `frame`, `ms` milliseconds in.
     fn stamp_at(&self, frame: u64, ms: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.last[0].store(frame, Relaxed);
+        let old = self.last[0].swap(frame, Relaxed);
+        // mac (`PREP_GATHER`): read lately again, so a walk of the
+        // heaps' textures finds it now (`crate::prep_cut`).
+        if old != frame && crate::prep_cut::gather() != crate::prep_cut::Mode::Off {
+            let presented = crate::queue::presented();
+            let recent = |f: u64| f != NEVER && f.saturating_add(1) >= presented;
+            if recent(frame) && !recent(old) {
+                crate::prep_cut::textures_changed();
+            }
+        }
         self.last[1].store(ms, Relaxed);
     }
 
@@ -1705,6 +1714,9 @@ impl Resource {
         let (state, clear) = self.made_with;
         let clear = clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast());
         let made = shared_texture(self.data() as u64, &self.desc, state, clear);
+        // mac (`PREP_GATHER`): what a walk of the heaps' textures
+        // finds changes (`crate::prep_cut`).
+        crate::prep_cut::textures_changed();
         // A texture made meanwhile by another thread is the memory's too.
         self.host.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made).clone()
     }
@@ -2320,6 +2332,8 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
             let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
                 *h = None;
+                // mac (`PREP_GATHER`, `crate::prep_cut`).
+                crate::prep_cut::textures_changed();
             }
         }
         if let Some(k) = t.key {
