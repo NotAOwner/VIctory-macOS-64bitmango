@@ -992,6 +992,16 @@ fn open_run(g: &mut Guards, first: usize, last: usize) {
     crate::copystat::add(crate::copystat::C::OpenPages, (last - first) as u64);
 }
 
+/// mac (`PREP_FLUSH`): whether takes may be made together
+/// ([`Tracked::take_many`]): not while a switch decides something per take
+/// (`HOT_OPEN`, `NMT_PAGES`).
+pub(crate) fn take_many_allowed() -> bool {
+    hot_open().is_none()
+        && !crate::nmt_pages::copies()
+        && !crate::nmt_pages::views()
+        && !crate::nmt_pages::counting()
+}
+
 /// The byte runs of `pages` (sorted page numbers) cut to `[from, to)`:
 /// those to copy, and those on `unmapped` pages (nothing mapped: zeros).
 fn split_runs(pages: &[usize], from: usize, to: usize, unmapped: &[usize]) -> (Runs, Runs) {
@@ -1216,6 +1226,96 @@ impl Tracked {
             crate::nmt_pages::guarded(self.changed.5, newly.len() as u64, aliased_pages(&newly));
         }
         split_runs(&pages, from, to, &unmapped)
+    }
+
+    /// mac (`PREP_FLUSH`, `crate::prep_cut`): [`Tracked::take_split`]
+    /// of many ranges of many trackers at once (`reqs`: tracker, from, to),
+    /// in that order: the whole pages all of them take are guarded in one
+    /// hold of the guard lock (every `HOLD_PAGES` pages at most), joined
+    /// into runs across trackers, so that a page several copies hold is
+    /// guarded once and pages next to each other of different copies in one
+    /// protection call; each tracker then lets go of the pages that were
+    /// guarded, as its own take would. The copies are made after, outside
+    /// the lock: a write in between faults and marks them again, as one
+    /// between a take and its copy always did.
+    ///
+    /// Only where nothing else decides per take ([`take_many_allowed`]).
+    pub(crate) fn take_many(reqs: &[(&Tracked, usize, usize)]) -> Vec<(Runs, Runs)> {
+        /// Pages guarded in one hold at most: a title thread's write fault
+        /// waits for the hold.
+        const HOLD_PAGES: usize = 1024;
+        let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(reqs.len());
+        // Per request: its range in its tracker, its changed pages, and the
+        // whole pages of them to guard.
+        let mut asked: Vec<(usize, usize, Vec<usize>, Vec<usize>)> = Vec::with_capacity(reqs.len());
+        for &(t, from, to) in reqs {
+            let (from, to) = (from.max(t.start), to.min(t.end));
+            if from >= to {
+                asked.push((from, to, Vec::new(), Vec::new()));
+                continue;
+            }
+            let pages: Vec<usize> = {
+                let changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+            };
+            crate::hot_pages::taken(from / PAGE, to.div_ceil(PAGE), &pages);
+            let whole: Vec<usize> = pages
+                .iter()
+                .copied()
+                .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
+                .collect();
+            asked.push((from, to, pages, whole));
+        }
+        let mut unmapped: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < reqs.len() {
+            // The requests of this hold.
+            let first = i;
+            let mut pages = 0;
+            while i < reqs.len() && (i == first || pages + asked[i].3.len() <= HOLD_PAGES) {
+                pages += asked[i].3.len();
+                i += 1;
+            }
+            let mut all: Vec<usize> = asked[first..i].iter().flat_map(|a| a.3.iter().copied()).collect();
+            if all.is_empty() {
+                continue;
+            }
+            crate::prep_cut::add(crate::prep_cut::C::PagesAsked, all.len() as u64);
+            all.sort_unstable();
+            all.dedup();
+            crate::prep_cut::add(crate::prep_cut::C::PagesJoined, all.len() as u64);
+            crate::prep_cut::add(crate::prep_cut::C::Holds, 1);
+            crate::nmt_copies::add(crate::nmt_copies::C::WriteTakes, 1);
+            let mut g = guards();
+            let others = aliases(&g, &all);
+            let unguarded = guard_aliases(&mut g, &others, &[]);
+            all.retain(|p| !unguarded.contains(p));
+            let taken = protect_asked(&mut g, &all, &mut unmapped, &[]);
+            // `protect_asked` goes through the pages in order.
+            debug_assert!(taken.is_sorted());
+            for (k, (_, _, _, whole)) in asked.iter().enumerate().take(i).skip(first) {
+                if whole.is_empty() {
+                    continue;
+                }
+                let t = reqs[k].0;
+                let mut changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                for page in whole.iter().copied().filter(|p| taken.binary_search(p).is_ok()) {
+                    changed.remove(&page);
+                    t.changed.taken(page);
+                }
+                set_dirty(t.changed.2, !changed.is_empty());
+            }
+            drop(g);
+            if crate::nmt_copies::counting() {
+                count_aliased(&taken);
+            }
+        }
+        unmapped.sort_unstable();
+        for (from, to, pages, whole) in asked {
+            let mine: Vec<usize> = whole.into_iter().filter(|p| unmapped.binary_search(p).is_ok()).collect();
+            out.push(split_runs(&pages, from, to, &mine));
+        }
+        out
     }
 
     /// From notmytempo gdkrt-fault-tracking.patch (`exclude_in_place`,
@@ -2605,6 +2705,37 @@ pub(crate) mod tests {
         assert_eq!(a.take(p, p + 4 * PAGE), [(p + 3 * PAGE, p + 4 * PAGE)]);
         title_memory_remapped(p, PAGE);
         assert!(a.changed(p / PAGE) && !a.changed(p / PAGE + 1));
+        drop((a, b));
+        free(p);
+    }
+
+    /// mac (`PREP_FLUSH`): takes made together take what each take
+    /// would on its own: the same runs, the pages guarded (a write faults and
+    /// marks every tracker again), a page two trackers hold guarded once.
+    #[test]
+    fn takes_made_together_take_what_each_would() {
+        let p = pool(4);
+        let a = track(p, 4 * PAGE, true).expect("pool memory is tracked");
+        let b = track(p + PAGE, 2 * PAGE, true).expect("tracked");
+        let runs = Tracked::take_many(&[(&a, p, p + 4 * PAGE), (&b, p, p + 4 * PAGE), (&a, p, p + PAGE)]);
+        assert_eq!(runs[0], (vec![(p, p + 4 * PAGE)], Vec::new()));
+        assert_eq!(runs[1], (vec![(p + PAGE, p + 3 * PAGE)], Vec::new()));
+        // Taken by the first request already.
+        assert_eq!(runs[2], (vec![(p, p + PAGE)], Vec::new()), "pages asked once each, as seen before the hold");
+        assert!(a.clean() && b.clean());
+        assert!(read_only(p) && read_only(p + 3 * PAGE));
+        // SAFETY: committed pages of ours, now read-only: the handler opens
+        // the block and marks both trackers.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
+        assert!(a.changed(p / PAGE + 1) && b.changed(p / PAGE + 1));
+        // Part of a page: copied, and it stays changed.
+        let runs = Tracked::take_many(&[(&a, p + PAGE + 16, p + PAGE + 32)]);
+        assert_eq!(runs[0].0, [(p + PAGE + 16, p + PAGE + 32)]);
+        assert!(a.changed(p / PAGE + 1));
+        let runs = Tracked::take_many(&[(&b, p, p + 4 * PAGE), (&a, p, p + 4 * PAGE)]);
+        assert_eq!(runs[0].0, [(p + PAGE, p + 2 * PAGE)]);
+        assert_eq!(runs[1].0, [(p + PAGE, p + 2 * PAGE)]);
+        assert!(a.clean() && b.clean() && read_only(p + PAGE));
         drop((a, b));
         free(p);
     }

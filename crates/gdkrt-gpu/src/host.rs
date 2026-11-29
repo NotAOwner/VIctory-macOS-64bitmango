@@ -4887,6 +4887,111 @@ fn refresh(shadow: &crate::shadow::Shadow, address: usize, len: usize, early: bo
     })
 }
 
+/// mac (`PREP_FLUSH`, `crate::prep_cut`): a refresh flush's
+/// refreshes `work` in two phases, into `results` as `Batch::flush_made`'s
+/// parallel form leaves them (per copy, per range: from, to, bytes copied,
+/// microseconds). First the takes of every range of a tracked copy with
+/// changed pages, together (`crate::watch::Tracked::take_many`: one hold of
+/// the guard lock, the pages of all copies joined), on this thread; then
+/// every range's copy (`crate::shadow::Shadow::update_taken`; the ordinary
+/// update for aliased and untracked memory), with no guard lock, on the
+/// texture workers and this thread taking copies in turn. The pages guarded
+/// and the bytes copied are an update's; each copy comes after its guard.
+fn refresh_in_two_phases(
+    work: &[(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)],
+    results: &[Mutex<Vec<(usize, usize, usize, u64)>>],
+    total_requested: usize,
+) {
+    use crate::prep_cut::{C, add, since};
+    /// What the second phase does for a range.
+    #[derive(Clone, Copy)]
+    enum Plan {
+        /// The ordinary update (nothing tracked to take).
+        Update,
+        /// Nothing (a clean copy).
+        Nothing,
+        /// The copy of what take `k` took of `[from, to)`.
+        Taken(usize, usize, usize),
+    }
+    add(C::Flushes, 1);
+    let began = std::time::Instant::now();
+    let ranges: Vec<Vec<(usize, usize)>> = work.iter().map(|(_, r)| r.iter().collect()).collect();
+    let mut reqs: Vec<(&crate::watch::Tracked, usize, usize)> = Vec::new();
+    let plans: Vec<Vec<Plan>> = work
+        .iter()
+        .zip(&ranges)
+        .map(|((shadow, _), ranges)| {
+            ranges
+                .iter()
+                .map(|&(from, to)| match shadow.take_request(from, to - from) {
+                    Err(()) => Plan::Update,
+                    Ok(None) => Plan::Nothing,
+                    Ok(Some((t, a, b))) => {
+                        reqs.push((t, a, b));
+                        Plan::Taken(reqs.len() - 1, a, b)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    add(C::Takes, reqs.len() as u64);
+    let taken: Vec<Mutex<Option<(crate::watch::Runs, crate::watch::Runs)>>> =
+        crate::watch::Tracked::take_many(&reqs).into_iter().map(|t| Mutex::new(Some(t))).collect();
+    drop(reqs);
+    let take_us = began.elapsed().as_micros() as u64;
+    // The first phase's time counts with the copies' thread time, as each
+    // update's take did.
+    PREPARING[0].fetch_add(take_us, Ordering::Relaxed);
+    REFRESH_CLOCK[2].fetch_add(take_us, Ordering::Relaxed);
+    since(C::TakeNs, began);
+    let copying = std::time::Instant::now();
+    let run = |i: usize| {
+        let shadow = &work[i].0;
+        let mut out = Vec::with_capacity(ranges[i].len());
+        for (&(from, to), &plan) in ranges[i].iter().zip(&plans[i]) {
+            let started = std::time::Instant::now();
+            let copied = match plan {
+                Plan::Update => shadow.update(from, to - from),
+                Plan::Nothing => 0,
+                Plan::Taken(k, a, b) => {
+                    let runs = taken[k].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+                    shadow.update_taken(a, b, runs)
+                }
+            };
+            out.push((from, to, copied, started.elapsed().as_micros() as u64));
+        }
+        *results[i].lock().unwrap_or_else(|e| e.into_inner()) = out;
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let n = work.len();
+    let here = match crate::texture::worker_pool() {
+        Some(pool)
+            if crate::shadow::parallel_copies_enabled()
+                && n >= 2
+                && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES =>
+        {
+            let helpers = pool.current_num_threads().min(n - 1);
+            let outside = pool.current_thread_index().is_none();
+            let (here, waiting) = pool.in_place_scope(|s| {
+                for _ in 0..helpers {
+                    s.spawn(|_| {
+                        crate::prep_cut::take_turns(&next, n, &run);
+                    });
+                }
+                let here = crate::prep_cut::take_turns(&next, n, &run);
+                (here, if outside { crate::serial_clocks::now() } else { None })
+            });
+            // What is left of the workers' copies once this thread has none.
+            crate::serial_clocks::asleep(crate::serial_clocks::Parallel::Refresh, waiting);
+            here
+        }
+        _ => crate::prep_cut::take_turns(&next, n, &run),
+    };
+    add(C::Copies, n as u64);
+    add(C::CopiesHere, here as u64);
+    since(C::CopyNs, copying);
+}
+
 impl Batch {
     /// mac (E2c, `uploads2`): once the submission left is finished, the asks
     /// set aside go into the refreshes where their copies were told of a
@@ -5128,25 +5233,32 @@ impl Batch {
         let mut total = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
-        if crate::shadow::parallel_copies_enabled()
-            && work.len() >= 2
-            && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES
+        // mac (`PREP_FLUSH`): in two phases (`crate::prep_cut`).
+        let two_phase = crate::prep_cut::flush() && !self.early && crate::watch::take_many_allowed();
+        if two_phase
+            || crate::shadow::parallel_copies_enabled()
+                && work.len() >= 2
+                && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES
         {
             type RefreshOut = Vec<(usize, usize, usize, u64)>;
             let results: Vec<Mutex<RefreshOut>> =
                 (0..work.len()).map(|_| Mutex::default()).collect();
             let early = self.early;
-            crate::texture::in_parallel(crate::serial_clocks::Parallel::Refresh, work.len(), |i| {
-                let (shadow, ranges) = &work[i];
-                let mut out = Vec::new();
-                for (from, to) in ranges.iter() {
-                    let started = std::time::Instant::now();
-                    let copied = refresh(shadow, from, to - from, early);
-                    let us = started.elapsed().as_micros() as u64;
-                    out.push((from, to, copied, us));
-                }
-                *results[i].lock().unwrap_or_else(|e| e.into_inner()) = out;
-            });
+            if two_phase {
+                refresh_in_two_phases(&work, &results, total_requested);
+            } else {
+                crate::texture::in_parallel(crate::serial_clocks::Parallel::Refresh, work.len(), |i| {
+                    let (shadow, ranges) = &work[i];
+                    let mut out = Vec::new();
+                    for (from, to) in ranges.iter() {
+                        let started = std::time::Instant::now();
+                        let copied = refresh(shadow, from, to - from, early);
+                        let us = started.elapsed().as_micros() as u64;
+                        out.push((from, to, copied, us));
+                    }
+                    *results[i].lock().unwrap_or_else(|e| e.into_inner()) = out;
+                });
+            }
             for ((shadow, _), done) in work.into_iter().zip(results) {
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 let (start, len) = shadow.range();
@@ -6033,6 +6145,8 @@ impl Meter {
             crate::nmt_tex::log(report_frames, texture_ms, texture_mb);
             // mac: guarded pages and write faults (`NMT_PAGES`; nothing without it).
             crate::nmt_pages::log(report_frames);
+            // mac: `PREP_FLUSH`, `_NULLS`, `_GATHER` (nothing without them).
+            crate::prep_cut::log(report_frames);
             crate::ray_skip::log(report_frames);
             crate::texback::log(report_frames);
             crate::physical_runs::log(report_frames);

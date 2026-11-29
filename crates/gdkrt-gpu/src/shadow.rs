@@ -1553,6 +1553,62 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
+        self.copy_taken(from, to, busy, early, runs, unmapped)
+    }
+
+    /// mac (`PREP_FLUSH`, `crate::prep_cut`): what a refresh flush in
+    /// two phases takes of [`Shadow::update`]'s `[address, address + len)`
+    /// in its first phase: the tracker and the range in the copy, where the
+    /// update would take tracked pages (`Ok(Some(..))`); `Ok(None)` where it
+    /// would do nothing (a clean copy, or nothing of it in the range); `Err`
+    /// where it takes nothing tracked (aliased or untracked memory): the
+    /// ordinary [`Shadow::update`] then, in the second phase.
+    pub(crate) fn take_request(
+        &self,
+        address: usize,
+        len: usize,
+    ) -> Result<Option<(&crate::watch::Tracked, usize, usize)>, ()> {
+        let Some(t) = self.tracked.as_ref().filter(|_| !self.aliased) else {
+            return Err(());
+        };
+        if self.clean() {
+            return Ok(None);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        Ok((from < to).then_some((t, from, to)))
+    }
+
+    /// mac (`PREP_FLUSH`): the second phase of [`Shadow::update`] of
+    /// `[from, to)` (from [`Shadow::take_request`]) whose pages the first
+    /// took (`taken`, from `crate::watch::Tracked::take_many`): what the
+    /// update copies after its take, as [`Shadow::update_tracked`] does.
+    pub(crate) fn update_taken(&self, from: usize, to: usize, taken: (crate::watch::Runs, crate::watch::Runs)) -> usize {
+        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(a, e)| a < to && e > from);
+        self.copy_taken(from, to, busy, false, taken.0, taken.1)
+    }
+
+    /// [`Shadow::update_tracked`] after its take: the runs `runs` copied,
+    /// those on pages with nothing mapped (`unmapped`) zeroed, the parts on
+    /// memory that is not the runtime's copied whole.
+    fn copy_taken(
+        &self,
+        from: usize,
+        to: usize,
+        busy: bool,
+        early: bool,
+        runs: crate::watch::Runs,
+        unmapped: crate::watch::Runs,
+    ) -> usize {
+        let Some(t) = &self.tracked else {
+            return 0;
+        };
         let start = self.start as usize;
         let mut before = busy.then(|| self.before.lock().unwrap_or_else(|e| e.into_inner()));
         let mut sync_before = |a: usize, b: usize| {
