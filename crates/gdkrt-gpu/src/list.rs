@@ -562,6 +562,10 @@ fn new_list(
     });
     #[cfg(windows)]
     take_side(&list);
+    // mac: `MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::reset(std::ptr::from_ref::<List>(&*list).cast(), pipeline);
+    }
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
         crate::pipeline::bound(pipeline);
@@ -618,6 +622,10 @@ extern "system" fn close(this: This) -> HRESULT {
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
+    }
+    // mac: `MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
     }
     // A queue may still hold what the list recorded (`restart`, `leave`).
     // SAFETY: the title passes one of our lists.
@@ -1419,6 +1427,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
+    // mac: `MASK_COUNT=1` (`crate::mask_count`).
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
@@ -1592,9 +1604,14 @@ extern "system" fn depth_order(this: This, first: u64, second: u64) {
 }
 
 /// Newer lists' 0x470 `(u64)`: ignored (see [`NEWER_METHODS`]). mac: its
-/// argument logged with `DEPTH_TOUCH_LOG=1` (`crate::depth_touch`).
+/// argument logged with `DEPTH_TOUCH_LOG=1` (`crate::depth_touch`),
+/// and counted with `MASK_COUNT=1` (`crate::mask_count`: the title's
+/// sample mask).
 #[inline(never)]
 extern "system" fn method_470(this: This, value: u64) {
+    if crate::mask_count::on() {
+        crate::mask_count::mask(this, value);
+    }
     if crate::depth_touch::on() {
         crate::depth_touch::raw(crate::depth_touch::Kind::Method470, this, value, 0);
     }
@@ -1774,6 +1791,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        super::count_masked(this);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -1791,6 +1809,7 @@ mod state {
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
+        super::count_masked(this);
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
@@ -1808,6 +1827,7 @@ mod state {
         _payload: u64,
     ) {
         super::count_draw();
+        super::count_masked(this);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
@@ -1824,6 +1844,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        super::count_masked(this);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -1861,6 +1882,15 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// mac: a draw recorded into `list`, for `MASK_COUNT=1`
+/// (`crate::mask_count`).
+#[cfg(windows)]
+fn count_masked(list: This) {
+    if crate::mask_count::on() {
+        crate::mask_count::draw(list);
+    }
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1907,6 +1937,9 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
+        if kind != DISPATCH {
+            count_masked(this);
+        }
         hoist(this, kind);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);

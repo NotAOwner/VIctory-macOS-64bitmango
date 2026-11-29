@@ -5719,6 +5719,8 @@ impl Meter {
             crate::descriptor::host::sync_fast::log(report_frames);
             crate::descriptor::reports::log(report_frames);
             crate::ambient_estimate::log(report_frames);
+            // mac: `MASK_COUNT=1`'s line, with it only.
+            crate::mask_count::log(report_frames);
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();
             let (heaps, heap_used, heap_free) = crate::placement::stats();
             tracing::info!(
