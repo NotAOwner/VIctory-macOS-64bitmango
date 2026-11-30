@@ -1325,6 +1325,9 @@ impl Host {
             ..Default::default()
         };
         let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
+        // mac (`super::relay::heaps`, 30 November): of them, those a
+        // pipeline may write through.
+        let mut writers: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
         let mut marked_reach: super::relay::ByCopy = Vec::new();
         // mac (the boat's pages outside the plan, 30 November): the table
         // slots the lists' draws read, by heap, and what they declared.
@@ -1362,6 +1365,11 @@ impl Host {
         let mut programs: Option<Vec<std::sync::Arc<Vec<(usize, usize)>>>> = Some(Vec::new());
         for l in title {
             let deferred = l.deferred();
+            for viewed in &deferred.heap_writers {
+                if !writers.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
+                    writers.push(viewed.clone());
+                }
+            }
             for step in &deferred.copies {
                 match step {
                     Step::GpuWrite(copy, at, n, marked, _) => {
@@ -1465,7 +1473,16 @@ impl Host {
         // each such copy (a view reaches only its range: `written_ranges`),
         // in whole pages (the first `=2` runs took each copy whole; the
         // texture and value-wait gates then met most of title memory),
-        // as a marked declaration.
+        // as a marked declaration. mac (30 November, `super::relay::heaps`):
+        // only for heaps a pipeline may write through (verify2: the others
+        // kept apart, `Plan::heaps_left`).
+        let (heaps, left) = super::relay::heaps::split(heaps, &writers);
+        if super::relay::verifying() {
+            for heap in &left {
+                crate::bindless::written_reach(heap, crate::watch::PAGE, |_, reach| plan.heaps_left.extend(reach));
+            }
+            super::lander::join(&mut plan.heaps_left, std::iter::empty());
+        }
         let started = Instant::now();
         for heap in &heaps {
             crate::bindless::written_reach(heap, crate::watch::PAGE, |copy, reach| {
@@ -3835,6 +3852,107 @@ mod tests {
             assert!(quick && unchanged, "no texture wait beside the view's reach");
             assert!(waited >= Duration::from_millis(100) && waits(Why::Texture) > before, "a wait on the page it reaches");
         }
+        viewed.set_seen(0, None);
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (title writes under a flight's heap views, 30 November): a list
+    /// whose pipelines only read through a heap (`defer_heap_reads`) plans
+    /// nothing of what the heap's unordered views reach, and no marks; one
+    /// that may write through it (`defer_heap`) plans the view's page, as
+    /// every heap does with `RELAY_HEAPS_ALL=1`. In the air, a title
+    /// copy into that page and a declaration on its copy (not aliased) go on
+    /// at once for the reading flight, uncounted as waits; for the writing
+    /// one both wait for its landing. verify2 keeps the census left out and
+    /// counts a page written there outside the plan (must be 0 in a game).
+    #[test]
+    fn relay_plans_no_heap_views_for_pipelines_that_only_read_the_heap() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::{self, Plan, heaps};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(4);
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let viewed = std::sync::Arc::new(crate::bindless::Viewed::new(false));
+        viewed.set_seen(0, Some(crate::bindless::Seen::Buffer(copy.clone(), (p + PAGE) as u64, 0x100, true)));
+        let plan_of = |writes: bool| {
+            let list = std::sync::Arc::new(host.new_list().unwrap());
+            if writes {
+                list.defer_heap(&viewed);
+            } else {
+                list.defer_heap_reads(&viewed);
+            }
+            list.close();
+            Host::relay_plan(std::slice::from_ref(&list), false, Vec::new())
+        };
+        let reaches = |plan: &Plan| {
+            plan.copies.iter().any(|(c, l)| std::sync::Arc::ptr_eq(c, &copy) && l.contains(&(p + PAGE, p + 2 * PAGE)))
+        };
+        heaps::FORCED.store(2, Relaxed);
+        let read = plan_of(false);
+        assert!(!reaches(&read) && read.copies.is_empty(), "a reading pipeline plans no heap view: {:x?}", read.copies.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
+        assert!(!read.marks && read.heaps_left.is_empty(), "no marks; the census left out is kept only with verify2");
+        let written = plan_of(true);
+        assert!(reaches(&written) && written.marks == copy.marked(), "a pipeline that may write through the heap plans it");
+        heaps::FORCED.store(1, Relaxed);
+        assert!(reaches(&plan_of(false)), "RELAY_HEAPS_ALL=1: every heap's census");
+        heaps::FORCED.store(2, Relaxed);
+        assert!(!copy.is_aliased(), "a copy that is not aliased (its declarations wait for a flight writing it)");
+        let (dst, src) = (p + PAGE + 0x40, p + 3 * PAGE);
+        // The reading flight in the air: no wait, none counted.
+        let before = (waits(Why::Copy), waits(Why::Declare));
+        let seq = relay::fly(u64::MAX - 1, read);
+        let started = Instant::now();
+        relay::title_copy(dst, src, 64, false);
+        relay::declare(&copy, false);
+        let quick = started.elapsed() < Duration::from_millis(60);
+        relay::land_by_hand(seq);
+        assert!(quick && (waits(Why::Copy), waits(Why::Declare)) == before, "the copy and the declaration went on");
+        // The writing flight: both wait for its landing.
+        let seq = relay::fly(u64::MAX, written);
+        let landing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            relay::land_by_hand(seq);
+        });
+        let started = Instant::now();
+        relay::title_copy(dst, src, 64, false);
+        let waited = started.elapsed();
+        landing.join().unwrap();
+        assert!(waited >= Duration::from_millis(100) && waits(Why::Copy) > before.0, "the copy waited for the landing");
+        let seq = relay::fly(u64::MAX, plan_of(true));
+        let landing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            relay::land_by_hand(seq);
+        });
+        let started = Instant::now();
+        relay::declare(&copy, false);
+        let waited = started.elapsed();
+        landing.join().unwrap();
+        assert!(waited >= Duration::from_millis(100) && waits(Why::Declare) > before.1, "the declaration waited");
+        // verify2: the census left out is kept; a page written in it outside
+        // the plan is counted apart (and as outside the plan).
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let read = plan_of(false);
+        assert!(crate::host::lander::touches(&read.heaps_left, p + PAGE, p + 2 * PAGE), "verify2 keeps the census left out");
+        let found = (relay::verify_found().1, heaps::verify_inside());
+        relay::verify_give(u64::MAX - 5, &read);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + PAGE);
+        relay::verify_landed(u64::MAX - 5, set, Duration::ZERO);
+        assert_eq!((relay::verify_found().1, heaps::verify_inside()), (found.0 + 1, found.1 + 1), "counted inside what was left out");
+        relay::verify_give(u64::MAX - 4, &read);
+        let mut set = crate::host::lander::WriteSet::default();
+        set.marked_page(&copy, p + 3 * PAGE);
+        relay::verify_landed(u64::MAX - 4, set, Duration::ZERO);
+        assert_eq!(heaps::verify_inside(), found.1 + 1, "a page beside it is not");
+        heaps::FORCED.store(0, Relaxed);
         viewed.set_seen(0, None);
         crate::shadow::unregister(p, p as u64);
         drop(copy);

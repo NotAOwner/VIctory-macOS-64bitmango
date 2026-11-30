@@ -1587,6 +1587,10 @@ struct Deferred {
     /// mac: title memory the list's work for after writes (address, bytes):
     /// textures read back into buffers ([`HostList::note_landing`]).
     lands: Vec<(usize, usize)>,
+    /// mac (`relay::heaps`): the view heaps a pipeline of the list may write
+    /// through ([`HostList::defer_heap`]; not [`HostList::defer_heap_reads`]),
+    /// each once.
+    heap_writers: Vec<std::sync::Arc<crate::bindless::Viewed>>,
 }
 
 /// Features reported by the D3D12 device used for rendering. A failed
@@ -4039,9 +4043,25 @@ impl HostList {
 
     /// Shaders of the list take views from the heap itself
     /// (`crate::bindless`): what the heap's views reach is brought up to
-    /// date at submission (once until a title copy intervenes).
+    /// date at submission (once until a title copy intervenes). They may
+    /// write through its unordered views (mac: the relay's plan takes what
+    /// those reach, `relay::heaps`).
     pub(crate) fn defer_heap(&self, viewed: &std::sync::Arc<crate::bindless::Viewed>) {
         let mut deferred = self.deferred();
+        Self::heap_step(&mut deferred, viewed);
+        if !deferred.heap_writers.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
+            deferred.heap_writers.push(viewed.clone());
+        }
+    }
+
+    /// mac (`relay::heaps`): as [`HostList::defer_heap`], for shaders that
+    /// only read through the heap's views (`HostShader::heap_writes` false:
+    /// none makes a view for unordered access from the heap itself).
+    pub(crate) fn defer_heap_reads(&self, viewed: &std::sync::Arc<crate::bindless::Viewed>) {
+        Self::heap_step(&mut self.deferred(), viewed);
+    }
+
+    fn heap_step(deferred: &mut Deferred, viewed: &std::sync::Arc<crate::bindless::Viewed>) {
         let key = (std::sync::Arc::as_ptr(viewed) as usize, usize::MAX, 0);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Heap(viewed.clone()));

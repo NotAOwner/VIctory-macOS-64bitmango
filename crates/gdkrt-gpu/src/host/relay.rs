@@ -45,6 +45,7 @@ use crate::shadow::Shadow;
 mod ahead;
 pub(crate) mod gpu_copies;
 pub(crate) mod outside_views;
+pub(crate) mod heaps;
 mod programs;
 pub(crate) mod uploads;
 #[cfg(test)]
@@ -126,6 +127,10 @@ pub(crate) struct Plan {
     /// name, each with the table slots its lists read
     /// ([`outside_views::log`]).
     pub(crate) censuses: outside_views::Censuses,
+    /// `verify2` only (30 November, [`heaps`]): what the unordered views of
+    /// the heaps its pipelines only read reach (left out of the plan),
+    /// joined.
+    pub(crate) heaps_left: Vec<(usize, usize)>,
 }
 
 /// [`Plan::kinds`]: a declared range or a land (the exact range).
@@ -1220,6 +1225,7 @@ pub(crate) fn line_part(frames: f64) -> String {
     ) + &ahead::line_part(frames)
         + &gpu_copies::line_part(frames)
         + &programs::line_part(frames)
+        + &heaps::line_part(frames)
         + &super::present_ahead::line_part(frames)
         + &uploads::line_part(frames)
 }
@@ -1287,6 +1293,8 @@ struct Planned {
     marks: bool,
     /// [`Plan::censuses`].
     censuses: outside_views::Censuses,
+    /// [`Plan::heaps_left`].
+    heaps_left: Vec<(usize, usize)>,
 }
 
 /// Bits of 4-byte words of a 64 KiB page.
@@ -1419,7 +1427,17 @@ pub(crate) fn verify_give(value: u64, plan: &Plan) {
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let declared = plan.declared.clone();
     let mut v = verify();
-    v.given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, programs: plan.programs.clone(), marks: plan.marks, censuses: plan.censuses.clone() });
+    v.given.push_back(Planned {
+        value,
+        written,
+        declared,
+        kinds: plan.kinds.clone(),
+        everywhere: plan.memory,
+        programs: plan.programs.clone(),
+        marks: plan.marks,
+        heaps_left: plan.heaps_left.clone(),
+        censuses: plan.censuses.clone(),
+    });
     v.last = plan.copies.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect();
     v.last_everywhere = plan.memory;
     // The copy-backs before this hand-over: with the relay they come after
@@ -1663,6 +1681,7 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
         let mut found = |x: usize, y: usize, kind: usize, copy: Option<&Arc<Shadow>>| {
             if !lander::covers(&planned.written, x, y) && !reach.iter().any(|r| lander::covers(r, x, y)) {
                 outside += 1;
+                heaps::verify_outside(touches(&planned.heaps_left, x, y));
                 kinds[kind] += 1;
                 runs += u64::from(x != last);
                 (first, last) = (first.min(x), y);
@@ -1848,7 +1867,7 @@ pub(crate) fn verify_line(frames: f64, outside: f64) -> String {
         s[V_DECLARE_AHEAD],
         s[V_DECLARE_WAIT],
         s[V_FREED_EARLY],
-    )
+    ) + &heaps::verify_part(frames)
 }
 
 /// `verify2`: of `waits` (a queue's head held while the submission left

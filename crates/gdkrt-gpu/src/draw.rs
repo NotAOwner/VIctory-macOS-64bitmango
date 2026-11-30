@@ -930,7 +930,13 @@ impl State {
             if self.heaps[0] != 0 {
                 let title_heap = crate::descriptor::heap(self.heaps[0] as This);
                 if let Some(host) = title_heap.host() {
-                    list.defer_heap(&host.viewed);
+                    // mac (`crate::host::relay`'s heaps): whether they may
+                    // write through its unordered views.
+                    if writes {
+                        list.defer_heap(&host.viewed);
+                    } else {
+                        list.defer_heap_reads(&host.viewed);
+                    }
                     for buffer in host.widened_buffers() {
                         list.mark_widened_read(&buffer);
                     }
