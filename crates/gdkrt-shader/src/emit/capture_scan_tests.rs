@@ -775,7 +775,9 @@ fn compare_ops() {
 /// is made of constants, of user data, of constant-buffer dwords and of
 /// anything else ([`crate::emit::bitcode::MadeOf`]), the write marks,
 /// whether the program binds the bitmap (marks or 64-bit atomic locks) and
-/// takes descriptors from the heap itself, or the refusal. Game-derived
+/// takes descriptors from the heap itself, the read marks left out as set
+/// already and those left to the host (both with `MARKS_CENSUS_HOST=1`),
+/// or the refusal. Game-derived
 /// counts only (no code); keep `COMPARE_OUT` outside the repository. Usage
 /// as [`capture_scan`], with `capture_scan::marks_census`.
 #[test]
@@ -817,11 +819,15 @@ fn marks_census() {
                         continue;
                     };
                     let _ = crate::emit::lower::take_mark_sites();
-                    let made = catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, run_options(hash))));
+                    let mut options = run_options(hash);
+                    // MARKS_CENSUS_HOST=1: with read marks left to the host
+                    // (and repeated ones left out).
+                    options.host_read_marks = std::env::var("MARKS_CENSUS_HOST").is_ok_and(|v| v == "1");
+                    let made = catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, options)));
                     let sites = crate::emit::lower::take_mark_sites();
                     let line = match made {
                         Ok(Ok(h)) => format!(
-                            "{hash}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            "{hash}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                             h.stage,
                             sites[0],
                             sites[1],
@@ -829,7 +835,9 @@ fn marks_census() {
                             sites[3],
                             sites[4],
                             u8::from(h.view_marks),
-                            u8::from(h.heap)
+                            u8::from(h.heap),
+                            sites[5],
+                            sites[6]
                         ),
                         Ok(Err(e)) => format!("{hash}\t-\trefused: {e}").replace('\n', " "),
                         Err(_) => format!("{hash}\t-\tpanicked"),

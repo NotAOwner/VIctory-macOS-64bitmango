@@ -124,7 +124,7 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
-        host_reads: Vec::new(),
+        host_reads: Default::default(),
     })
 }
 
@@ -968,7 +968,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             heap: l.heap,
             heap_writes: l.heap_writes,
             view_marks: false,
-            host_reads: Vec::new(),
+            host_reads: Default::default(),
         }
     };
 

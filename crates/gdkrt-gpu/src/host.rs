@@ -1595,6 +1595,9 @@ struct Deferred {
     /// shaders read texture views at that the host marks for them
     /// ([`HostList::note_host_reads`]), handed over at each submission.
     host_reads: std::collections::BTreeSet<u32>,
+    /// mac (prep115): the draws whose host read marks read title memory,
+    /// worked out at each submission ([`HostList::note_host_draw`]).
+    host_draws: Vec<crate::marks::HostDraw>,
 }
 
 /// Features reported by the D3D12 device used for rendering. A failed
@@ -2029,8 +2032,10 @@ impl Host {
         // sets for this submission's shaders, after the eviction pass took
         // the marks before it (as the shaders' own marks would be).
         if crate::marks::host_on() {
+            // One look at title memory for all of them (4 KiB pages).
+            let mut title = crate::marks::TitleMemory::default();
             for run in runs {
-                crate::marks::submitted(&run.host_reads());
+                crate::marks::submitted(&run.host_reads(&mut title));
             }
         }
         lap(&mut part, Part::Evict);
@@ -4104,10 +4109,30 @@ impl HostList {
         }
     }
 
-    /// mac (prep115): the slots [`HostList::note_host_reads`] noted since
-    /// the list's reset.
-    pub(crate) fn host_reads(&self) -> Vec<u32> {
-        self.deferred().host_reads.iter().copied().collect()
+    /// mac (prep115, `READ_MARKS=host`): a draw or dispatch whose
+    /// host read marks read title memory (root constant buffers, heap
+    /// buffer views): worked out at each submission of the list, from the
+    /// memory then ([`HostList::host_reads`]).
+    pub(crate) fn note_host_draw(&self, draw: crate::marks::HostDraw) {
+        self.deferred().host_draws.push(draw);
+    }
+
+    /// mac (prep115): at a submission, the slots [`HostList::note_host_reads`]
+    /// noted since the list's reset and those its draws'
+    /// ([`HostList::note_host_draw`]) give with title memory now (`title`,
+    /// shared by the submission's lists).
+    pub(crate) fn host_reads(&self, title: &mut crate::marks::TitleMemory) -> Vec<u32> {
+        let deferred = self.deferred();
+        let mut slots: Vec<u32> = deferred.host_reads.iter().copied().collect();
+        if !deferred.host_draws.is_empty() {
+            let started = std::time::Instant::now();
+            let failed: usize =
+                deferred.host_draws.iter().map(|d| crate::marks::work_out(d, &mut *title, &mut slots)).sum();
+            crate::marks::worked(deferred.host_draws.len(), failed, started.elapsed().as_micros() as u64);
+            slots.sort_unstable();
+            slots.dedup();
+        }
+        slots
     }
 
     /// Runs `work` once the list has run (each submission), before its

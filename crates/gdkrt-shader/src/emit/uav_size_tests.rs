@@ -209,7 +209,7 @@ mod gpu {
             heap: l.heap,
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
-            host_reads: Vec::new(),
+            host_reads: Default::default(),
         };
         let Ok((root, pso)) = host.compute_pipeline(&shader) else {
             panic!("{label}: no pipeline");

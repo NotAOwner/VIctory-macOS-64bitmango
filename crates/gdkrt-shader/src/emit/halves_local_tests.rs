@@ -578,7 +578,7 @@ pub(super) mod gpu {
             heap: l.heap,
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
-            host_reads: Vec::new(),
+            host_reads: Default::default(),
         }
     }
 

@@ -1769,6 +1769,37 @@ impl HostHeap {
         }
     }
 
+    /// mac (prep115, `READ_MARKS=host`): the title range (address,
+    /// bytes) of the buffer view title slot `index` holds by its record;
+    /// None for a slot past the title's or of anything else.
+    pub(crate) fn title_range(&self, index: u32) -> Option<(u64, u64)> {
+        if index >= self.count {
+            return None;
+        }
+        let key = self.made.peek(index)?;
+        let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten()?;
+        buffer_range(&view)
+    }
+
+    /// mac (prep115, `READ_MARKS=host`): slot `index`'s view-stride
+    /// table dword as shaders will read it: for a title slot, of the view
+    /// its record names ([`HostHeap::set_stride`] enters it when the slot is
+    /// made, even left null); for a dynamic one, the table's.
+    pub(crate) fn stride_word(&self, index: u32) -> Option<u32> {
+        if index < self.count {
+            let key = self.made.peek(index)?;
+            let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+            return Some(view.map_or(0, |v| view_stride(&v) | view_kind(&v)));
+        }
+        let (_, data) = self.strides.as_ref()?;
+        if index >= gdkrt_shader::emit::HEAP_VIEWS {
+            return None;
+        }
+        // SAFETY: a dword of the mapped table, which has one per slot below
+        // the larger of the title's count and `HEAP_VIEWS`.
+        Some(unsafe { (*data as *const u32).add(index as usize).read_volatile() })
+    }
+
     /// A shader read slot `index` through the heap: the texture it views
     /// was used now.
     pub(crate) fn stamp_read(&self, index: u32) {

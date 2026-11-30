@@ -782,24 +782,26 @@ impl Module {
         x
     }
 
-    /// Mac (prep115, host read marks): the i32 value `v` as programs the
-    /// host can run at a draw (`super::host_slot`), one for each value it
-    /// may take: integer arithmetic over constants and the fields of the
-    /// user data's `cbufferLoadLegacy` (`user`, at constant rows), a select
-    /// or a phi giving each of its values (none of them a loop's). None
-    /// where anything else goes in (loads, lanes, divisions, shifts by
-    /// amounts not constant below 32, other types), or past
-    /// [`super::HOST_SLOT_CHOICES`] programs or [`super::HOST_SLOT_WORDS`]
-    /// words a program.
-    pub fn slot_programs(&self, v: V, user: Option<V>) -> Option<Vec<Vec<u32>>> {
+    /// Mac (prep115, host read marks): the 32-bit value `v` as programs the
+    /// host can run at a draw (`super::host_slot`), one for each value a
+    /// phi on the way may give (none of them a loop's): integer arithmetic,
+    /// compares and selects over constants, the fields of the user data's
+    /// `cbufferLoadLegacy` (`user`, at constant rows), those of the root
+    /// constant buffers `roots` (root parameter, handle) at constant rows,
+    /// and the dwords of `rawBufferLoad`s through heap handles at indices
+    /// and offsets made of these. None where anything else goes in (other
+    /// loads, lanes, divisions, shifts by amounts not constant below 32,
+    /// other types), or past [`super::HOST_SLOT_CHOICES`] programs or
+    /// [`super::HOST_SLOT_WORDS`] words a program.
+    pub fn slot_programs(&self, v: V, user: Option<V>, roots: &[(u8, V)]) -> Option<Vec<Vec<u32>>> {
         let (mut on_path, mut known) = (Vec::new(), HashMap::new());
-        self.slot_programs_in(v, user, &mut on_path, &mut known)
+        self.slot_programs_in(v, (user, roots), &mut on_path, &mut known)
     }
 
     fn slot_programs_in(
         &self,
         v: V,
-        user: Option<V>,
+        inputs: (Option<V>, &[(u8, V)]),
         on_path: &mut Vec<V>,
         known: &mut HashMap<V, Vec<Vec<u32>>>,
     ) -> Option<Vec<Vec<u32>>> {
@@ -808,7 +810,7 @@ impl Module {
         if let Some(x) = known.get(&v) {
             return Some(x.clone());
         }
-        let out = self.slot_programs_of(v, user, on_path, known)?;
+        let out = self.slot_programs_of(v, inputs, on_path, known)?;
         let fits = out.len() <= super::HOST_SLOT_CHOICES as usize
             && out.iter().all(|p| p.len() <= super::HOST_SLOT_WORDS as usize);
         if !fits {
@@ -818,22 +820,69 @@ impl Module {
         Some(out)
     }
 
+    /// Every program of `parts` (each a choice of programs) one after the
+    /// other, then `tail`: the cross product, within the cap.
+    fn slot_join(parts: &[Vec<Vec<u32>>], tail: &[u32]) -> Option<Vec<Vec<u32>>> {
+        let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+        for choices in parts {
+            if out.len() * choices.len() > super::HOST_SLOT_CHOICES as usize {
+                return None;
+            }
+            out = out.iter().flat_map(|head| choices.iter().map(move |c| [head.as_slice(), c].concat())).collect();
+        }
+        for p in &mut out {
+            p.extend_from_slice(tail);
+        }
+        Some(out)
+    }
+
+    /// Whether handle `h` is the host's view-stride table (root SRV
+    /// `t`[`super::VIEW_STRIDES`] in [`super::ROOT_CBV_SPACE`]).
+    fn is_stride_table(&self, h: V) -> bool {
+        let V::Inst(i) = h else { return false };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+        let name = self.funcs[*f as usize].name.as_str();
+        if name.starts_with("dx.op.annotateHandle") {
+            return args.get(1).is_some_and(|&x| self.is_stride_table(x));
+        }
+        name.starts_with("dx.op.createHandleFromBinding")
+            && args.get(1).and_then(|&b| self.binding(b)).is_some_and(|[low, _, space, class]| {
+                low == u64::from(super::VIEW_STRIDES) && space == u64::from(super::ROOT_CBV_SPACE) && class == 0
+            })
+    }
+
+    /// The heap index of a heap handle (`annotateHandle` of
+    /// `createHandleFromHeap`, not of the sampler heap).
+    fn heap_handle_index(&self, h: V) -> Option<V> {
+        let V::Inst(i) = h else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        let name = self.funcs[*f as usize].name.as_str();
+        if name.starts_with("dx.op.annotateHandle") {
+            return self.heap_handle_index(*args.get(1)?);
+        }
+        let sampler = self.int_value(*args.get(2)?)?;
+        (name.starts_with("dx.op.createHandleFromHeap") && sampler == 0).then(|| args[1])
+    }
+
     fn slot_programs_of(
         &self,
         v: V,
-        user: Option<V>,
+        inputs: (Option<V>, &[(u8, V)]),
         on_path: &mut Vec<V>,
         known: &mut HashMap<V, Vec<Vec<u32>>>,
     ) -> Option<Vec<Vec<u32>>> {
         use super::host_slot as op;
-        let i32_ty = |m: &Self, t: Ty| m.types[t.0 as usize] == TypeDef::Int(32);
-        if !i32_ty(self, self.type_of(v)) {
+        let (user, roots) = inputs;
+        let ty = |m: &Self, x: V| m.types[m.type_of(x).0 as usize].clone();
+        let word = |t: TypeDef| matches!(t, TypeDef::Int(32) | TypeDef::Float);
+        if !word(ty(self, v)) {
             return None;
         }
         let i = match v {
             V::Const(i) => {
                 return match self.consts[i as usize].1 {
                     Const::Int(x) => Some(vec![vec![op::CONST, x as u32]]),
+                    Const::Float(bits) => Some(vec![vec![op::CONST, bits]]),
                     _ => None,
                 };
             }
@@ -846,8 +895,13 @@ impl Module {
         }
         on_path.push(v);
         let cap = super::HOST_SLOT_CHOICES as usize;
+        let int = |m: &Self, x: V| ty(m, x) == TypeDef::Int(32);
+        let mut go = |x: V| self.slot_programs_in(x, inputs, on_path, known);
         let out = (|| match &self.insts[i as usize].op {
             Op::Bin(b, x, y) => {
+                if !int(self, v) {
+                    return None;
+                }
                 let code = match b {
                     Bin::Add => op::ADD,
                     Bin::Sub => op::SUB,
@@ -856,40 +910,71 @@ impl Module {
                     Bin::Or => op::OR,
                     Bin::Xor => op::XOR,
                     Bin::Shl | Bin::LShr | Bin::AShr => {
-                        // Only by a constant below 32: the GPU's answer for
-                        // other amounts is the driver's.
-                        self.int_value(*y).filter(|&n| (0..32).contains(&n))?;
-                        match b {
+                        // Only by a constant below 32 (folded here: lowering
+                        // writes `n & 31` of constants): the GPU's answer
+                        // for other amounts is the driver's.
+                        let amount = match go(*y)?.as_slice() {
+                            [p] if !p.iter().any(|&w| matches!(w, op::USER | op::LOAD_ROOT | op::LOAD_HEAP)) => {
+                                op::run(p, &[])?
+                            }
+                            _ => return None,
+                        };
+                        if amount >= 32 {
+                            return None;
+                        }
+                        let code = match b {
                             Bin::Shl => op::SHL,
                             Bin::LShr => op::LSHR,
                             _ => op::ASHR,
-                        }
+                        };
+                        return Self::slot_join(&[go(*x)?], &[op::CONST, amount, code]);
                     }
                     Bin::UDiv | Bin::SDiv | Bin::URem => return None,
                 };
-                let (xs, ys) = (self.slot_programs_in(*x, user, on_path, known)?, self.slot_programs_in(*y, user, on_path, known)?);
-                if xs.len() * ys.len() > cap {
-                    return None;
-                }
-                let mut out = Vec::new();
-                for a in &xs {
-                    for c in &ys {
-                        out.push([a.as_slice(), c.as_slice(), &[code]].concat());
+                Self::slot_join(&[go(*x)?, go(*y)?], &[code])
+            }
+            // The same 32 bits as another type.
+            Op::Cast(Cast::Bitcast, x) if word(ty(self, *x)) => go(*x),
+            // A select on an integer compare: exact; on anything else,
+            // each side (the host marks both).
+            Op::Select(c, t, f) => {
+                let cond = match *c {
+                    V::Inst(k) => match &self.insts[k as usize].op {
+                        Op::Cmp(p, a, b) if (32..=41).contains(p) && int(self, *a) => Some((*p, *a, *b)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                // umin and umax as a select of a compare's own operands
+                // (the heap index clamp): one copy of each.
+                if let Some((p, a, b)) = cond {
+                    let code = match (p, (*t, *f) == (a, b), (*t, *f) == (b, a)) {
+                        (34 | 35, true, _) | (36 | 37, _, true) => Some(op::UMAX),
+                        (34 | 35, _, true) | (36 | 37, true, _) => Some(op::UMIN),
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        return Self::slot_join(&[go(a)?, go(b)?], &[code]);
                     }
                 }
-                Some(out)
-            }
-            // An i32 from an i32 (a bitcast of the same bits).
-            Op::Cast(Cast::Bitcast, x) => self.slot_programs_in(*x, user, on_path, known),
-            Op::Select(_, t, f) => {
-                let mut out = self.slot_programs_in(*t, user, on_path, known)?;
-                out.extend(self.slot_programs_in(*f, user, on_path, known)?);
-                (out.len() <= cap).then_some(out)
+                let (ts, fs) = (go(*t)?, go(*f)?);
+                match cond {
+                    Some((p, a, b)) => {
+                        let (as_, bs) = (go(a)?, go(b)?);
+                        Self::slot_join(&[as_, bs], &[op::CMP, u32::from(p)])
+                            .and_then(|cs| Self::slot_join(&[cs, ts, fs], &[op::SEL]))
+                    }
+                    None => {
+                        let mut out = ts;
+                        out.extend(fs);
+                        (out.len() <= cap).then_some(out)
+                    }
+                }
             }
             Op::Phi(incoming) => {
                 let mut out: Vec<Vec<u32>> = Vec::new();
                 for &(x, _) in incoming {
-                    for p in self.slot_programs_in(x, user, on_path, known)? {
+                    for p in go(x)? {
                         if !out.contains(&p) {
                             out.push(p);
                         }
@@ -900,20 +985,31 @@ impl Module {
                 }
                 Some(out)
             }
-            Op::Extract(agg, field) => match *agg {
-                V::Inst(j) => match &self.insts[j as usize].op {
-                    Op::Call(f, args)
-                        if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
-                            && args.len() == 3
-                            && Some(args[1]) == user =>
-                    {
-                        let row = self.int_value(args[2]).and_then(|r| u32::try_from(r).ok())?;
-                        Some(vec![vec![op::USER, row * 4 + field]])
+            Op::Extract(agg, field) => {
+                let V::Inst(j) = *agg else { return None };
+                let Op::Call(f, args) = &self.insts[j as usize].op else { return None };
+                let name = self.funcs[*f as usize].name.as_str();
+                if name.starts_with("dx.op.cbufferLoadLegacy") && args.len() == 3 {
+                    let row = self.int_value(args[2]).and_then(|r| u32::try_from(r).ok())?;
+                    if Some(args[1]) == user {
+                        return Some(vec![vec![op::USER, row * 4 + field]]);
                     }
-                    _ => None,
-                },
-                _ => None,
-            },
+                    let &(param, _) = roots.iter().find(|r| r.1 == args[1])?;
+                    return Some(vec![vec![op::CONST, 16 * row + 4 * field, op::LOAD_ROOT, u32::from(param)]]);
+                }
+                // A dword of a raw buffer the heap gives (the load's dword
+                // `field`, four bytes on), or of the host's view-stride
+                // table (buffer views at computed heap indices).
+                if (name == "dx.op.rawBufferLoad.f32" || name == "dx.op.rawBufferLoad.i32") && args.len() == 6 {
+                    if self.is_stride_table(args[1]) {
+                        return Self::slot_join(&[go(args[2])?], &[op::CONST, 4 * field, op::ADD, op::STRIDE]);
+                    }
+                    let index = self.heap_handle_index(args[1])?;
+                    let (indices, offsets) = (go(index)?, go(args[2])?);
+                    return Self::slot_join(&[indices, offsets], &[op::CONST, 4 * field, op::ADD, op::LOAD_HEAP]);
+                }
+                None
+            }
             _ => None,
         })();
         on_path.pop();
@@ -985,7 +1081,6 @@ impl Module {
 
     /// Mac: a `createHandleFromBinding`'s binding constant: lower and
     /// upper register, space and class.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn binding(&self, bind: V) -> Option<[u64; 4]> {
         let V::Const(i) = bind else { return None };
         let Const::Aggregate(fields) = &self.consts[i as usize].1 else { return None };

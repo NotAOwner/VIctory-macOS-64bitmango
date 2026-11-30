@@ -519,6 +519,44 @@ pub(crate) fn count_past_record_reads(slots: &[u32]) {
     crate::prep_cut::add(crate::prep_cut::C::LeftRead, n);
 }
 
+/// mac (prep115, `READ_MARKS=host`): the title range (address,
+/// bytes) of the buffer view slot `index` of the shader-visible view heap
+/// `heap` (its object, as draws bind it) holds; None for a heap no longer
+/// registered, a slot past its title slots or of anything else.
+#[cfg(windows)]
+pub(crate) fn title_buffer_range(heap: usize, index: u32) -> Option<(u64, u64)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if !heaps.iter().any(|&(_, _, at)| at == heap) {
+        return None;
+    }
+    // SAFETY: registered heaps are live (removed when dropped), and stay so
+    // while the registry's lock is held.
+    let heap = unsafe { &*(heap as *const Heap) };
+    if heap.desc.kind != VIEWS_KIND {
+        return None;
+    }
+    heap.host.get()?.as_ref()?.title_range(index)
+}
+
+/// mac (prep115, `READ_MARKS=host`): slot `index`'s view-stride
+/// table dword of the shader-visible view heap `heap` as shaders will read
+/// it ([`host::HostHeap::stride_word`]); None for a heap no longer
+/// registered.
+#[cfg(windows)]
+pub(crate) fn title_stride_word(heap: usize, index: u32) -> Option<u32> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if !heaps.iter().any(|&(_, _, at)| at == heap) {
+        return None;
+    }
+    // SAFETY: registered heaps are live (removed when dropped), and stay so
+    // while the registry's lock is held.
+    let heap = unsafe { &*(heap as *const Heap) };
+    if heap.desc.kind != VIEWS_KIND {
+        return None;
+    }
+    heap.host.get()?.as_ref()?.stride_word(index)
+}
+
 /// Makes the views of slots `slots` that were left null (textures the title
 /// placed itself, textures given up) in every shader-visible view heap, now
 /// that shaders read them (`crate::shadow::take_reads`), and stamps what

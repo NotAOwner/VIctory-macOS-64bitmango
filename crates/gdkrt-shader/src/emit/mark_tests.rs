@@ -196,3 +196,79 @@ fn view_stores_mark_nothing_without_write_marks() {
     let no_read = view_stores_mac(2, lower::Mac { no_read_marks: true, ..Default::default() });
     assert_eq!(no_read.shape, marked.shape, "read marks are not write marks");
 }
+
+/// Mac (prep115): two image loads of the texture view at heap byte 32 (a
+/// heap-direct read, index 1), one after the other.
+fn two_heap_reads(mac: lower::Mac) -> lower::Lowered {
+    let mut w = vec![s_mov_b32(5, ZERO as u8)];
+    w.extend(s_load(3, 12, 4, 32)); // s_load_dwordx8 s[12:19], s[4:5], 32
+    w.push(S_WAITCNT_ALL);
+    w.extend((0..2).map(|v| v_mov_b32(v, ZERO)));
+    // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm, twice
+    w.extend([0xF000_1F08, 0x0003_0200, 0xF000_1F08, 0x0003_0200]);
+    w.push(S_WAITCNT_ALL);
+    w.push(S_ENDPGM);
+    lower_mac(&w, vec![param(RootType::ResourceHeap, 4, 1, 0)], vec![], true, mac)
+}
+
+/// Mac (prep115): as before, each read of a heap texture view marks its
+/// index; with host read marks the index (user data and a constant) is
+/// the host's, once, and with verify the shader marks it too, but only
+/// once: the second read follows the first in the same block.
+#[test]
+fn repeated_heap_reads_mark_once_with_host_read_marks() {
+    let before = two_heap_reads(Default::default());
+    assert_eq!(before.shape.atomics.len(), 2, "{:?}", before.shape);
+    assert!(before.host_reads.is_empty());
+    let host = two_heap_reads(lower::Mac { host_read_marks: true, ..Default::default() });
+    assert!(host.shape.atomics.is_empty() && !host.view_marks, "{:?}", host.shape);
+    assert_eq!(host.host_reads.len(), 1, "one program for both reads: {:?}", host.host_reads);
+    assert_eq!(super::host_slot::run(&host.host_reads[0], &[0; 8]), Some(1), "{:?}", host.host_reads);
+    let verify = two_heap_reads(lower::Mac { host_read_marks: true, read_marks_verify: true, ..Default::default() });
+    assert_eq!(verify.shape.atomics.len(), 1, "{:?}", verify.shape);
+    assert_eq!(verify.host_reads, host.host_reads);
+}
+
+/// Mac (prep115): an image load of the texture view whose heap byte offset
+/// the program reads from title memory, as the title's material
+/// reads do: the dword at byte 16 of the buffer view at heap byte 64
+/// (slot 2), then the texture descriptor at that heap byte.
+fn heap_read_by_table(mac: lower::Mac) -> lower::Lowered {
+    let mut w = vec![s_mov_b32(5, ZERO as u8)];
+    w.extend(s_load(2, 8, 4, 64)); // s_load_dwordx4 s[8:11], s[4:5], 64
+    w.push(S_WAITCNT_ALL);
+    w.extend(s_load(8, 12, 8, 16)); // s_buffer_load_dword s12, s[8:11], 16
+    w.push(S_WAITCNT_ALL);
+    // s_load_dwordx8 s[16:23], s[4:5], s12
+    w.extend([0x3D << 26 | 3 << 18 | 16 << 6 | 4 >> 1, 12 << 25]);
+    w.push(S_WAITCNT_ALL);
+    w.extend((0..2).map(|v| v_mov_b32(v, ZERO)));
+    // image_load v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+    w.extend([0xF000_1F08, 0x0004_0200]);
+    w.push(S_WAITCNT_ALL);
+    w.push(S_ENDPGM);
+    lower_mac(&w, vec![param(RootType::ResourceHeap, 4, 1, 0)], vec![], true, mac)
+}
+
+/// Mac (prep115): with host read marks such a read has no mark in the
+/// shader; its program checks that the table's slot holds a buffer view
+/// (the view-stride table), reads the table's dword through the heap and
+/// gives the texture's index.
+#[test]
+fn heap_reads_by_a_table_are_the_hosts() {
+    use super::host_slot::{Load, run_with};
+    let before = heap_read_by_table(Default::default());
+    assert_eq!(before.shape.atomics.len(), 1, "{:?}", before.shape);
+    let host = heap_read_by_table(lower::Mac { host_read_marks: true, ..Default::default() });
+    assert!(host.shape.atomics.is_empty() && !host.view_marks, "{:?}", host.shape);
+    assert_eq!(host.host_reads.len(), 1, "{:?}", host.host_reads);
+    let mut asked = Vec::new();
+    let slot = run_with(&host.host_reads[0], &[0; 8], &mut |load| {
+        asked.push(load);
+        // The texture's descriptor at heap byte 7 * 32.
+        Some(7 * 32)
+    });
+    assert_eq!(slot, Some(7), "{:?}", host.host_reads);
+    // The table's slot holds a buffer view (its stride word), then its dword.
+    assert_eq!(asked, [Load::Stride { offset: 8 }, Load::Heap { index: 2, offset: 16 }]);
+}

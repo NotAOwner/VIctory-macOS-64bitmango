@@ -99,7 +99,7 @@ fn build(words: &[u32], buffers: bool, nonuniform_handles: u32) -> HostShader {
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
-        host_reads: Vec::new(),
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

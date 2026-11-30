@@ -457,7 +457,7 @@ mod gpu {
             heap: false,
             heap_writes: false,
             view_marks: false,
-            host_reads: Vec::new(),
+            host_reads: Default::default(),
         };
         let ps = pixel_shader(p, n);
         let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])?;

@@ -7,18 +7,25 @@
 //!   heap index in the bitmap (`crate::shadow::take_reads`), so that views
 //!   left null until read are made, and the eviction pass sees what is
 //!   used. `0`: none, for measurements only (views left null stay null).
-//!   `host`: a read whose heap index is made of the program's user data
-//!   and constants alone (`gdkrt_shader::emit::Options::host_read_marks`)
-//!   has no mark in the shader; the host works the index out at the draw
-//!   from the user data it binds (`crate::host::HostList::note_host_reads`)
-//!   and hands it over when the list is submitted, after that submission's
-//!   eviction pass ([`submitted`]), where both [`take_for_reads`] (made for
-//!   what follows, before or right after the submission runs) and
-//!   [`take_since`] (the eviction pass's use stamps) find it. That is every
-//!   slot the shader's mark would set, or more (a read on a path the draw
-//!   does not take, a select's other side), and never later: exact by
-//!   construction. A program left with no mark binds no bitmap, so a pixel
-//!   program has no side effects. The other reads keep their marks.
+//!   `host`: a read whose heap index is made of the program's user data,
+//!   constants and title memory the draw names (root constant buffers,
+//!   heap buffer views; `gdkrt_shader::emit::Options::host_read_marks`)
+//!   has no mark in the shader. The host keeps the draw's user data, root
+//!   view addresses and heap (`crate::host::HostList::note_host_draw`;
+//!   indices of user data alone are worked out at once,
+//!   `note_host_reads`), works the indices out when the list is submitted
+//!   from title memory then ([`work_out`], [`TitleMemory`]), and hands
+//!   them over after that submission's eviction pass ([`submitted`]),
+//!   where both [`take_for_reads`] (made for what follows, before or right
+//!   after the submission runs) and [`take_since`] (the eviction pass's use
+//!   stamps) find them. That is every slot the shader's mark would set, or
+//!   more (a read on a path the draw does not take, a phi's other values),
+//!   never later, wherever title memory holds at the submission what the
+//!   shader reads there (a table the GPU writes first is the exception:
+//!   `verify` counts those). A mark repeated in the same block with no
+//!   branch since is left out as well (exact). A program left with no
+//!   mark binds no bitmap, so a pixel program has no side effects. The
+//!   other reads keep their marks.
 //!   `verify`: as `host`, and the shader also marks those reads, in their
 //!   own bits (`gdkrt_shader::emit::VIEW_READS_VERIFY`): after each
 //!   submission the host counts the slots shaders marked there that it did
@@ -127,6 +134,121 @@ pub(crate) fn host_slots(programs: &[Vec<u32>], user: &[u32]) -> Vec<u32> {
     slots
 }
 
+/// mac (prep115): a draw or dispatch whose host read marks read title
+/// memory (`gdkrt_shader::emit::host_slot::LOAD_ROOT`, `LOAD_HEAP`):
+/// what the host works them out from at the submission ([`work_out`]).
+pub(crate) struct HostDraw {
+    /// The shader's programs (`HostShader::host_reads`).
+    pub(crate) programs: std::sync::Arc<Vec<Vec<u32>>>,
+    /// The user-data dwords the draw binds.
+    pub(crate) user: Vec<u32>,
+    /// Root parameter and the title address of its root view, for each
+    /// root view the draw binds.
+    pub(crate) roots: Vec<(u32, u64)>,
+    /// The title view heap the draw binds (its object; 0: none).
+    pub(crate) heap: usize,
+    /// Heap slots the host made for the draw's root views, and the title
+    /// address of each view's first byte.
+    pub(crate) dynamic: Vec<(u32, u64)>,
+}
+
+/// What [`work_out`] asks of the title at a submission.
+pub(crate) trait Title {
+    /// The title range (address, bytes) of the buffer view heap `heap`
+    /// holds in slot `index`; None for anything else.
+    fn heap_range(&mut self, heap: usize, index: u32) -> Option<(u64, u64)>;
+    /// The title-memory dword at `address`; None where it cannot be read.
+    fn dword(&mut self, address: u64) -> Option<u32>;
+    /// The view-stride table dword shaders will read for slot `index` of
+    /// heap `heap` (0 for a slot of no buffer view).
+    fn stride_word(&mut self, heap: usize, index: u32) -> Option<u32>;
+}
+
+/// The heap slots `draw`'s programs give with `title`'s memory now, into
+/// `out`; returns how many programs could not be worked out (a view or
+/// memory not there: their reads are not marked).
+pub(crate) fn work_out(draw: &HostDraw, title: &mut dyn Title, out: &mut Vec<u32>) -> usize {
+    use gdkrt_shader::emit::host_slot::{Load, run_with};
+    let mut failed = 0;
+    for program in draw.programs.iter() {
+        let mut memory = |load: Load| match load {
+            Load::Root { param, offset } => {
+                let &(_, base) = draw.roots.iter().find(|r| r.0 == param)?;
+                title.dword(base.checked_add(u64::from(offset))?)
+            }
+            Load::Heap { index, offset } => {
+                if let Some(&(_, base)) = draw.dynamic.iter().find(|d| d.0 == index) {
+                    return title.dword(base.checked_add(u64::from(offset))?);
+                }
+                let (base, bytes) = title.heap_range(draw.heap, index)?;
+                // Past the view's end the shader reads 0.
+                if u64::from(offset) + 4 > bytes {
+                    return Some(0);
+                }
+                title.dword(base + u64::from(offset))
+            }
+            Load::Stride { offset } => title.stride_word(draw.heap, offset / 4),
+        };
+        match run_with(program, &draw.user, &mut memory) {
+            Some(slot) if slot < gdkrt_shader::emit::HEAP_VIEWS => out.push(slot),
+            Some(_) => {}
+            None => failed += 1,
+        }
+    }
+    failed
+}
+
+/// mac (prep115): the title at a submission, for [`work_out`]: heap views
+/// through the registered heaps' records, memory through the kernel (a
+/// page that is not readable answers nothing): 64 KiB pieces read once,
+/// and where one has a page that is not readable, its 4 KiB pages.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct TitleMemory {
+    pieces: std::collections::HashMap<u64, Option<Box<[u8]>>>,
+    pages: std::collections::HashMap<u64, Option<Box<[u8]>>>,
+    ranges: std::collections::HashMap<(usize, u32), Option<(u64, u64)>>,
+    strides: std::collections::HashMap<(usize, u32), Option<u32>>,
+}
+
+/// `len` bytes of title memory at `at`, if all are readable.
+#[cfg(windows)]
+fn read_title(at: u64, len: usize) -> Option<Box<[u8]>> {
+    let mut buf = vec![0u8; len].into_boxed_slice();
+    crate::host::read_into(at as usize as *const u8, &mut buf).then_some(buf)
+}
+
+#[cfg(windows)]
+impl Title for TitleMemory {
+    fn heap_range(&mut self, heap: usize, index: u32) -> Option<(u64, u64)> {
+        *self
+            .ranges
+            .entry((heap, index))
+            .or_insert_with(|| crate::descriptor::title_buffer_range(heap, index))
+    }
+
+    fn stride_word(&mut self, heap: usize, index: u32) -> Option<u32> {
+        *self
+            .strides
+            .entry((heap, index))
+            .or_insert_with(|| crate::descriptor::title_stride_word(heap, index))
+    }
+
+    fn dword(&mut self, address: u64) -> Option<u32> {
+        if address % 4 != 0 || address == 0 {
+            return None;
+        }
+        let word = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let piece = address & !0xFFFF;
+        if let Some(b) = self.pieces.entry(piece).or_insert_with(|| read_title(piece, 0x1_0000)) {
+            return Some(word(&b[..], (address - piece) as usize));
+        }
+        let page = address & !0xFFF;
+        let b = self.pages.entry(page).or_insert_with(|| read_title(page, 0x1000)).as_ref()?;
+        Some(word(&b[..], (address - page) as usize))
+    }
+}
+
 /// The slots the host marked as read for submissions since the last
 /// [`take_for_reads`] and since the last [`take_since`].
 static HANDED: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
@@ -134,12 +256,25 @@ static HANDED: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new())
 /// Counts for the line since the last one: lists handed over, slots
 /// handed over, verify checks (submissions), slots shaders marked in the
 /// verify bits, of them not worked out by the host.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const LISTS: usize = 0;
 const SLOTS: usize = 1;
 const CHECKS: usize = 2;
 const VERIFY_MARKED: usize = 3;
 const MISSED: usize = 4;
+/// Draws worked out at a submission, programs of them that could not be,
+/// and the microseconds the submitting thread spent on them.
+const DRAWS: usize = 5;
+const FAILED: usize = 6;
+const MICROS: usize = 7;
+
+/// A submission's lists' draws whose marks read title memory were worked
+/// out ([`work_out`]): `draws` of them, `failed` programs not, in `micros`.
+pub(crate) fn worked(draws: usize, failed: usize, micros: u64) {
+    COUNTS[DRAWS].fetch_add(draws as u64, Relaxed);
+    COUNTS[FAILED].fetch_add(failed as u64, Relaxed);
+    COUNTS[MICROS].fetch_add(micros, Relaxed);
+}
 
 /// Per heap slot, under `verify`: the presented frame plus one of the last
 /// submission whose lists the host marked it for (0: never).
@@ -256,21 +391,26 @@ pub(crate) fn maybe_line() {
     }
     let f = frame();
     let frames = f.saturating_sub(FRAME.swap(f, Relaxed)).max(1) as f64;
-    let [lists, slots, checks, marked, missed] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    let total = MISSED_TOTAL.fetch_add(missed, Relaxed) + missed;
-    tracing::info!("{}", line(frames, [lists, slots, checks, marked, missed], total, read_marks() == ReadMarks::Verify));
+    let counts: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let total = MISSED_TOTAL.fetch_add(counts[MISSED], Relaxed) + counts[MISSED];
+    tracing::info!("{}", line(frames, counts, total, read_marks() == ReadMarks::Verify));
 }
 
 /// Of `verify`'s slots not worked out, since the start.
 static MISSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// The line's text: per frame over `frames` frames.
-fn line(frames: f64, [lists, slots, checks, marked, missed]: [u64; 5], total: u64, verify: bool) -> String {
+fn line(frames: f64, counts: [u64; 8], total: u64, verify: bool) -> String {
+    let [lists, slots, checks, marked, missed, draws, failed, micros] = counts;
     let mut text = format!(
-        "read marks by the host (READ_MARKS={}): {:.1} slots/frame in {:.1} lists/frame",
+        "read marks by the host (READ_MARKS={}): {:.1} slots/frame in {:.1} lists/frame; {:.1} draws/frame \
+         read title memory for theirs at the submission, in {:.2} ms/frame, {failed} programs not worked out \
+         (a view or memory not there)",
         if verify { "verify" } else { "host" },
         slots as f64 / frames,
-        lists as f64 / frames
+        lists as f64 / frames,
+        draws as f64 / frames,
+        micros as f64 / 1e3 / frames
     );
     if verify {
         text += &format!(
@@ -324,12 +464,61 @@ mod tests {
         assert!(recent(stored(12), 10), "a later frame's (another thread)");
     }
 
+    /// A title of one heap view (slot 3: 64 bytes at 0x1000) and memory
+    /// whose dword at an address is the address / 4, for [`work_out`].
+    struct Fake;
+    impl Title for Fake {
+        fn heap_range(&mut self, _: usize, index: u32) -> Option<(u64, u64)> {
+            (index == 3).then_some((0x1000, 64))
+        }
+        fn dword(&mut self, address: u64) -> Option<u32> {
+            (address < 0x10_0000).then_some((address / 4) as u32)
+        }
+        fn stride_word(&mut self, _: usize, index: u32) -> Option<u32> {
+            Some(if index == 3 { 4 } else { 0 })
+        }
+    }
+
+    /// Loads read the draw's root views, its root views' heap slots and the
+    /// heap's buffer views (0 past a view's end); a program whose memory is
+    /// not there is counted and gives no slot.
+    #[test]
+    fn work_out_reads_the_draws_views() {
+        use gdkrt_shader::emit::host_slot::{ADD, CONST, LOAD_HEAP, LOAD_ROOT, STRIDE, USER};
+        let draw = HostDraw {
+            programs: std::sync::Arc::new(vec![
+                // root view 2 at user[0]: 0x2000 + 8 -> 0x802
+                vec![USER, 0, LOAD_ROOT, 2],
+                // heap slot 3 at 12: 0x100c / 4
+                vec![CONST, 3, CONST, 12, LOAD_HEAP],
+                // heap slot 3 past its end: 0
+                vec![CONST, 3, CONST, 64, LOAD_HEAP],
+                // the root view made at slot 900: 0x3000 + 4
+                vec![CONST, 900, CONST, 4, LOAD_HEAP, CONST, 1, ADD],
+                // slot 4 holds no buffer view: not worked out
+                vec![CONST, 4, CONST, 0, LOAD_HEAP],
+                // root view 7 is not bound: not worked out
+                vec![CONST, 0, LOAD_ROOT, 7],
+                // slot 3's stride word, + 1: 5
+                vec![CONST, 12, STRIDE, CONST, 1, ADD],
+            ]),
+            user: vec![8],
+            roots: vec![(2, 0x2000)],
+            heap: 1,
+            dynamic: vec![(900, 0x3000)],
+        };
+        let mut out = Vec::new();
+        assert_eq!(work_out(&draw, &mut Fake, &mut out), 2);
+        assert_eq!(out, vec![0x802, 0x403, 0, 0xC02, 5]);
+    }
+
     #[test]
     fn the_line_names_its_mode_and_the_misses() {
-        let host = line(2.0, [4, 10, 0, 0, 0], 0, false);
+        let host = line(2.0, [4, 10, 0, 0, 0, 6, 1, 3000], 0, false);
         assert!(host.contains("READ_MARKS=host") && host.contains("5.0 slots/frame in 2.0 lists"), "{host}");
+        assert!(host.contains("3.0 draws/frame") && host.contains("1.50 ms/frame, 1 programs"), "{host}");
         assert!(!host.contains("verify:"), "{host}");
-        let verify = line(1.0, [1, 3, 2, 3, 1], 4, true);
+        let verify = line(1.0, [1, 3, 2, 3, 1, 0, 0, 0], 4, true);
         assert!(verify.contains("1 not worked out (since the start 4, must be 0)"), "{verify}");
     }
 

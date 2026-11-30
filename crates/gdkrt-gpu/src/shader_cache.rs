@@ -922,7 +922,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
-    for program in host_reads {
+    for program in host_reads.iter() {
         word(&mut out, program.len() as u32);
         for &w in program {
             word(&mut out, w);
@@ -1016,7 +1016,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
-        host_reads,
+        host_reads: std::sync::Arc::new(host_reads),
     }))
 }
 
@@ -1245,7 +1245,7 @@ mod tests {
             heap_writes: true,
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
-            host_reads: vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]],
+            host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),
         }
     }
 

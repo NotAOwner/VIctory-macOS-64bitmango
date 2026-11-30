@@ -324,7 +324,7 @@ impl Shader {
             view_index: std::collections::HashMap::new(),
             texture_index: std::collections::HashMap::new(),
             texture_reads: Vec::new(),
-            host_reads: Vec::new(),
+            host_reads: Default::default(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,

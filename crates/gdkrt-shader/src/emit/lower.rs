@@ -231,9 +231,12 @@ thread_local! {
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests (mac, the marks census): the read marks this thread's
     /// translations wrote, by what their heap index is made of
-    /// ([`super::bitcode::MadeOf`], in its order), then the write marks.
-    /// Counted per lowering attempt; [`take_mark_sites`] clears them.
-    pub(crate) static MARK_SITES: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
+    /// ([`super::bitcode::MadeOf`], in its order), then the write marks,
+    /// then the read marks left out as set already in the same block, then
+    /// those left to the host (both with host read marks). Counted per
+    /// lowering attempt;
+    /// [`take_mark_sites`] clears them.
+    pub(crate) static MARK_SITES: std::cell::Cell<[u32; 7]> = const { std::cell::Cell::new([0; 7]) };
     /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
     /// other kinds shown so far on this thread.
     pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -241,8 +244,8 @@ thread_local! {
 
 /// Tests (mac): [`MARK_SITES`] since the last call, cleared.
 #[cfg(test)]
-pub(crate) fn take_mark_sites() -> [u32; 5] {
-    MARK_SITES.with(|m| m.replace([0; 5]))
+pub(crate) fn take_mark_sites() -> [u32; 7] {
+    MARK_SITES.with(|m| m.replace([0; 7]))
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -264,7 +267,7 @@ pub(crate) fn lower_pruned(
         let kept = fresh.as_ref().unwrap_or(&kept);
         // Tests: the marks census counts the last attempt's marks.
         #[cfg(test)]
-        MARK_SITES.set([0; 5]);
+        MARK_SITES.set([0; 7]);
         match Lower::new(parts, &bad, keep, &kept).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -391,6 +394,11 @@ struct Lower<'a> {
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
+    /// last, by heap index, and the block the code went on in after each
+    /// ([`Lower::mark_view_read`]): a read of the same index while the code
+    /// is still in that block needs none.
+    read_marked: Vec<(V, usize)>,
     /// Handles of root SRVs and UAVs read as bounded views, by user-data
     /// dword ([`Lower::root_view`]).
     root_views: Map<u32, V>,
@@ -1008,6 +1016,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
@@ -9294,14 +9303,28 @@ impl<'a> Lower<'a> {
                 m.set(x);
             });
         }
-        // Mac (prep115): an index made of user data and constants alone is
-        // left to the host (`HostShader::host_reads`), which works it out
-        // from the user data it binds for each draw; with verify the
-        // shader also marks it, in the bits the host checks them against.
+        // Mac (prep115): an index made of user data, constants and title
+        // memory the draw names (root constant buffers, heap buffer views)
+        // is left to the host (`HostShader::host_reads`), which works it out
+        // for each draw from the user data it binds and that memory at the
+        // submission; with verify the shader also marks it, in the bits the
+        // host checks them against.
         let mut first = super::VIEW_READS;
         if self.x.mac.host_read_marks
-            && let Some(programs) = self.s.m.slot_programs(index, self.user_data)
+            && let Some(programs) = self.s.m.slot_programs(index, self.user_data, &self.s.root_cbvs)
         {
+            #[cfg(test)]
+            {
+                MARK_SITES.with(|m| {
+                    let mut x = m.get();
+                    x[6] += 1;
+                    m.set(x);
+                });
+                if MARK_SHOWN.get() < 3 && std::env::var_os("MARKS_CENSUS_SHOW").is_some() {
+                    MARK_SHOWN.set(MARK_SHOWN.get() + 1);
+                    eprintln!("marks census: host programs {programs:?} for {}", self.s.m.describe(index, 14));
+                }
+            }
             for p in programs {
                 if !self.s.host_reads.contains(&p) {
                     self.s.host_reads.push(p);
@@ -9311,6 +9334,24 @@ impl<'a> Lower<'a> {
                 return;
             }
             first = super::VIEW_READS_VERIFY;
+        } else {
+            #[cfg(test)]
+            if self.x.mac.host_read_marks && std::env::var_os("MARKS_CENSUS_SHOW_MISSED").is_some() {
+                eprintln!("marks census: not the host's: {}", self.s.m.describe(index, 16));
+            }
+        }
+        // Mac (prep115, with host read marks): a mark of the index this
+        // block already set, with no branch since, is set again by the same
+        // threads, so none is written (its bit is set by then).
+        let once = self.x.mac.host_read_marks;
+        if once && self.read_marked.iter().any(|&(v, b)| v == index && b == self.cur) {
+            #[cfg(test)]
+            MARK_SITES.with(|m| {
+                let mut x = m.get();
+                x[5] += 1;
+                m.set(x);
+            });
+            return;
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let bitmap = self.s.view_writes_handle();
@@ -9331,6 +9372,11 @@ impl<'a> Lower<'a> {
         // Operation 2 is OR.
         self.atomic_bin_op(self.cur, &[bitmap, k2, word, iu, iu, bit]);
         self.end_guarded(at, &[]);
+        if once {
+            let cur = self.cur;
+            self.read_marked.retain(|&(_, b)| b == cur);
+            self.read_marked.push((index, cur));
+        }
     }
 
     fn image_op(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
