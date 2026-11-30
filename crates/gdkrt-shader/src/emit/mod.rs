@@ -287,6 +287,8 @@ mod f64_tests;
 #[cfg(test)]
 mod fast_math_tests;
 #[cfg(test)]
+mod f16_host_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -832,6 +834,16 @@ pub struct Options {
     /// (`lower::Mac::wide_loads`; after 64bitMango 759c4d6b and
     /// fxceless/gdkrt-fork c36971b2). The shader cache keys on it. Mac.
     pub wide_loads: bool,
+    /// 16-bit float results are the host's conversion
+    /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
+    /// program's MODE asks for that) instead of rounded in integer code,
+    /// and the fused `v_fma_f16` an f32 multiply-add before it
+    /// (`lower::host16`; from notmytempo, credit ryriiiigh). The same
+    /// results where the host's conversion rounds to nearest even and keeps
+    /// f16 denormals, apart from a fused multiply-add whose f32 sum lands
+    /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
+    /// The shader cache keys on it. Mac.
+    pub f16_host: bool,
     /// Every BVH node test (`image_bvh_intersect_ray`, `_bvh64_`) misses
     /// without reading the node: a box node gives no child, a triangle
     /// node the triangle miss (`lower::bvh`; after trustno1-coder
@@ -1530,6 +1542,7 @@ fn emit_form(
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,
+            f16_host: options.f16_host,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,

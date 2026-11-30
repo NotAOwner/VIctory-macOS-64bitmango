@@ -31,6 +31,7 @@ mod f64_cvt;
 mod f64_sum;
 mod fast_math;
 mod halves;
+mod host16;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
@@ -130,6 +131,9 @@ pub(crate) struct Lowered {
     /// "Lock writers").
     #[cfg(test)]
     pub lock_calls: [usize; 3],
+    /// Written f32-to-f16 conversions and f32 multiply-adds (`host16`).
+    #[cfg(test)]
+    pub f16_calls: [usize; 2],
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
@@ -1896,6 +1900,9 @@ impl<'a> Lower<'a> {
             ]
             .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
+            f16_calls: ["dx.op.legacyF32ToF16", "dx.op.tertiary.f32"]
+                .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
                 loads: [
                     self.s.m.written_call_blocks("dx.op.bufferLoad.f32"),
@@ -2915,6 +2922,9 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
+        if self.f16_host() {
+            return self.narrow16_host(f);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -7889,7 +7899,7 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_fsrc(inst, 2)?
             };
-            if name == "v_fma_f16" && self.mode16 != Some(3) {
+            if name == "v_fma_f16" && self.mode16 != Some(3) && !self.f16_host() {
                 if v.omod != 0 {
                     return Err("an output modifier on a 16-bit operation");
                 }
@@ -7898,7 +7908,7 @@ impl<'a> Lower<'a> {
             }
             let r = match name {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
+                // product is exact; the sum rounds twice; `host16`).
                 "v_fma_f16" | "v_fmac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
