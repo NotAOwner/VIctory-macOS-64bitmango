@@ -1357,6 +1357,9 @@ impl Host {
                 None => plan.copies.push((copy.clone(), vec![range])),
             }
         };
+        // mac (title-memory programs, 30 November): per page table their
+        // reach (`crate::memory::reach`); `None` once a table is not found.
+        let mut programs: Option<Vec<std::sync::Arc<Vec<(usize, usize)>>>> = Some(Vec::new());
         for l in title {
             let deferred = l.deferred();
             for step in &deferred.copies {
@@ -1369,9 +1372,17 @@ impl Host {
                         Some((_, list)) => list.push(*index),
                         None => slots.push((viewed.clone(), vec![*index])),
                     },
-                    Step::Memory(_) => {
+                    &Step::Memory(heap) => {
                         plan.memory = true;
                         plan.marks = true;
+                        match (programs.as_mut(), crate::memory::reach(heap)) {
+                            (Some(reach), Some(more)) => {
+                                if !reach.iter().any(|r| std::sync::Arc::ptr_eq(r, &more)) {
+                                    reach.push(more);
+                                }
+                            }
+                            _ => programs = None,
+                        }
                     }
                     Step::Heap(viewed) => {
                         if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
@@ -1439,6 +1450,9 @@ impl Host {
                 Some((_, list)) => list.extend(reach),
                 None => plan.copies.push((copy, reach)),
             }
+        }
+        if plan.memory {
+            plan.programs = programs;
         }
         if super::relay::verifying() {
             super::lander::join(&mut plan.declared, plan.lands.iter().copied());
@@ -2988,6 +3002,9 @@ mod tests {
             let mut b = vec![0u8; 4096 * 6];
             let c = vec![0u8; 4096];
             let _exclusive = Exclusive::enter(true, false, false);
+            // verify2's counts are the process's: read under the lock, so
+            // that no other test's findings fall between the two readings.
+            let found = crate::host::relay::verify_found();
             crate::host::lander::FORCED.store(mode, Relaxed);
             let mut backs = Vec::new();
             for k in 0..6u8 {
@@ -3001,16 +3018,16 @@ mod tests {
             settle(By::Signal);
             drop(backs);
             drop(take_done());
-            (a, b, c)
+            ((a, b, c), crate::host::relay::verify_found() == found)
         };
-        let plain = run(1);
-        assert_eq!(plain, run(2), "with the lander");
-        assert_eq!(plain, run(4), "with the relay");
+        let plain = run(1).0;
+        assert_eq!(plain, run(2).0, "with the lander");
+        assert_eq!(plain, run(4).0, "with the relay");
         // The plain finish with the relay's bookkeeping: the same bytes,
         // nothing written outside a plan (the landings' memory is planned).
-        let found = crate::host::relay::verify_found();
-        assert_eq!(plain, run(5), "with verify2");
-        assert_eq!(crate::host::relay::verify_found(), found, "verify2 found nothing");
+        let (bytes, nothing) = run(5);
+        assert_eq!(plain, bytes, "with verify2");
+        assert!(nothing, "verify2 found nothing");
     }
 
     /// mac (`LANDER=2` and `=1`; `notes/lander.md`, "Verify
@@ -3608,6 +3625,93 @@ mod tests {
         gpu_copies::FORCED.store(0, Relaxed);
     }
 
+    /// mac (`LANDER=2`, `RELAY_UPLOADS`): three submissions
+    /// that upload texture A (the title writing 0x44, 0x55, 0x77 over it
+    /// before each; the second also B, 0x66) and read it back, given while
+    /// the GPU is held and the first lands slowly. With four slots none
+    /// waits; with two the third waits for the first's GPU run, not its
+    /// landing; off, each waits for the landing of the one before ("texture
+    /// uploads"). Each reads its own bytes back: staging is not taken again
+    /// before its flight ran, and the GPU keeps the uploads' order.
+    #[test]
+    fn relay_uploads_while_a_flight_with_uploads_is_in_the_air_go_ahead_in_order() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::uploads;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let page = crate::watch::PAGE;
+        let memory = [0, 1].map(|_| crate::watch::tests::pool(1));
+        let run = |slots: u64| {
+            uploads::FORCED.store(slots + 1, Relaxed);
+            let (a, a_copy) = texture_over(host, memory[0]);
+            let (b, b_copy) = texture_over(host, memory[1]);
+            let before = (waits(Why::Uploads), uploads::counts());
+            let landed = std::sync::Arc::new(AtomicU64::new(0));
+            let hold = hold_queue(host, 500);
+            let started = Instant::now();
+            let (mut backs, mut reads, mut quick) = (Vec::new(), Vec::new(), Vec::new());
+            for (n, bytes) in [0x44u8, 0x55, 0x77].into_iter().enumerate() {
+                // SAFETY: the textures' own pages.
+                unsafe { std::ptr::write_bytes(memory[0] as *mut u8, bytes, page) };
+                let list = std::sync::Arc::new(host.new_list().unwrap());
+                reads.push((bytes, upload_and_read(host, &list, a, &a_copy)));
+                if n == 1 {
+                    // SAFETY: as above.
+                    unsafe { std::ptr::write_bytes(memory[1] as *mut u8, 0x66, page) };
+                    reads.push((0x66, upload_and_read(host, &list, b, &b_copy)));
+                }
+                if n == 0 {
+                    let landed = landed.clone();
+                    list.defer_after(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        landed.store(1, Release);
+                    });
+                }
+                list.close();
+                let giving = Instant::now();
+                backs.push(host.execute_title(1, vec![list]));
+                quick.push(giving.elapsed() < Duration::from_millis(250));
+            }
+            let (given, first_landed) = (started.elapsed(), landed.load(Acquire) == 1);
+            hold.join().unwrap();
+            settle(By::Signal);
+            let after = (waits(Why::Uploads), uploads::counts());
+            for (bytes, (_, data, total)) in &reads {
+                // SAFETY: a read-back buffer's mapping, the GPU done with it.
+                let back = unsafe { std::slice::from_raw_parts(*data, (*total).min(256)) };
+                assert!(back.iter().all(|v| v == bytes), "{slots} slots: read back {bytes:#x}, found {:#x}", back[0]);
+            }
+            drop(backs);
+            drop(take_done());
+            let d = (
+                after.0 - before.0,
+                after.1.0 - before.1.0,
+                after.1.1 - before.1.1,
+                after.1.2 - before.1.2,
+                after.1.3 - before.1.3,
+                after.1.4 - before.1.4,
+            );
+            (d, quick, given, first_landed)
+        };
+        let (d, _, _, _) = run(0);
+        assert!(d.0 >= 2, "off: each waited for the one before ({} texture-upload waits)", d.0);
+        assert_eq!(d.1, 0, "off: not counted as per flight");
+        let ((settles, asked, ahead, _, waited, early), quick, given, _) = run(4);
+        assert!(given < Duration::from_millis(450), "four slots: all given while the GPU was held ({given:?})");
+        assert_eq!((settles, waited, early), (0, 0, 0), "four slots: none waited, no slot taken early");
+        assert_eq!((asked, ahead), (3, 2), "four slots: the second and third went ahead of a flight with uploads");
+        assert!(quick == [true, true, true], "four slots: each given at once ({quick:?})");
+        let ((settles, asked, ahead, _, waited, early), quick, _, first_landed) = run(2);
+        assert_eq!((settles, waited, early), (1, 1, 0), "two slots: the third waited for the first's slot");
+        assert_eq!((asked, ahead), (3, 1), "two slots: the second went ahead");
+        assert!(quick[1] && !quick[2], "two slots: the second at once, the third after the first's GPU run ({quick:?})");
+        assert!(!first_landed, "two slots: the third waited for the first's GPU run, not its landing");
+        uploads::FORCED.store(0, Relaxed);
+    }
+
     /// mac (`LANDER=verify2`): a submission that writes a page
     /// outside what the relay planned for it is counted (b); a page it
     /// wrote back that the title writes before the next hand-over is
@@ -3895,6 +3999,167 @@ mod tests {
         crate::shadow::unregister(p, p as u64);
         drop(copy);
         crate::watch::tests::free(p);
+    }
+
+    /// mac (title-memory programs, 30 November): a list whose programs use
+    /// title memory plans what its page table maps (the copies the table
+    /// names, in whole pages), not every copy. In the air, a texture or a
+    /// title copy on memory no copy holds goes on without a wait (title
+    /// memory then as in the plain order); one on a copy the table names
+    /// waits for the landing, and so does every one with the table not
+    /// found (every copy, as before). verify2 counts a page written by page
+    /// table outside the reach as written outside the plan.
+    #[test]
+    fn relay_plans_title_memory_programs_by_the_pages_their_table_maps() {
+        use crate::host::lander::{Why, WriteSet, covers, touches, waits};
+        use crate::host::relay;
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        let (p, q) = (crate::watch::tests::pool(4), crate::watch::tests::pool(2));
+        crate::shadow::register(p, p as u64, (4 * PAGE) as u64);
+        let done = |copy: Option<std::sync::Arc<crate::shadow::Shadow>>| {
+            crate::shadow::unregister(p, p as u64);
+            drop(copy);
+            crate::watch::tests::free(p);
+            crate::watch::tests::free(q);
+        };
+        let (Some(host), Some(copy)) = (host(), crate::shadow::find(p as u64, (4 * PAGE) as u64)) else {
+            return done(None); // no host GPU here
+        };
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let list = std::sync::Arc::new(host.new_list().unwrap());
+        let Some(_map) = crate::memory::bind(&list, crate::memory::OURS) else {
+            return done(Some(copy)); // no page table here
+        };
+        // The table as the list's submission names it (its preparation).
+        crate::memory::prepare(crate::memory::OURS, |_, _, _| {});
+        list.close();
+        let plan_of = || Host::relay_plan(std::slice::from_ref(&list), false, Vec::new());
+        let plan = plan_of();
+        let reach = plan.programs.clone().expect("its table's reach");
+        assert!(plan.memory && plan.marks, "programs, which mark");
+        assert!(reach.iter().any(|r| covers(r, p, p + 4 * PAGE)), "the copy the table names, whole pages");
+        assert!(!reach.iter().any(|r| touches(r, q, q + 2 * PAGE)), "not memory no copy holds");
+        // verify2: a page by page table in the reach is inside the plan; one
+        // on memory no copy holds is outside.
+        let found = relay::verify_found();
+        relay::verify_give(u64::MAX - 4, &plan);
+        relay::verify_by_table([p + PAGE].into_iter());
+        relay::verify_landed(u64::MAX - 4, WriteSet::default(), Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1, "a page by page table in the reach: inside the plan");
+        relay::verify_give(u64::MAX - 3, &plan);
+        relay::verify_by_table([q].into_iter());
+        relay::verify_landed(u64::MAX - 3, WriteSet::default(), Duration::ZERO);
+        assert_eq!(relay::verify_found().1, found.1 + 1, "a page by page table outside it: outside (verify2's (b))");
+        // In the air: on memory no copy holds no wait, title memory as in the
+        // plain order; on the copy, or with the table not found, a wait for
+        // the landing, counted.
+        let src = [0x5au8; 64];
+        for texture in [true, false] {
+            let why = if texture { Why::Texture } else { Why::Copy };
+            for (at, known, waits_for_it) in [(q + 0x100, true, false), (p + 2 * PAGE, true, true), (q + 0x100, false, true)] {
+                let mut plan = plan_of();
+                if !known {
+                    plan.programs = None;
+                }
+                let before = waits(why);
+                let seq = relay::fly(u64::MAX, plan);
+                let landing = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    relay::land_by_hand(seq);
+                });
+                let started = Instant::now();
+                if texture {
+                    relay::textures([(at, 64)].into_iter());
+                } else {
+                    relay::title_copy(at, src.as_ptr() as usize, 64, false);
+                    // SAFETY: our pools, 64 bytes inside.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), at as *mut u8, 64) };
+                }
+                let waited = started.elapsed() >= Duration::from_millis(100);
+                let counted = waits(why) > before;
+                landing.join().unwrap();
+                assert_eq!((waited, counted), (waits_for_it, waits_for_it), "texture {texture}, at {at:#x}, table found {known}");
+                if !texture {
+                    // SAFETY: as above.
+                    let now = unsafe { std::slice::from_raw_parts(at as *const u8, 64) };
+                    assert_eq!(now, &src[..], "title memory as in the plain order");
+                }
+            }
+        }
+        drop(plan);
+        drop(list);
+        done(Some(copy));
+    }
+
+    /// mac (30 November): past `most`, ranges are joined across their
+    /// smallest gaps, and the largest holes stay.
+    #[test]
+    fn relay_joins_a_reach_across_its_smallest_gaps() {
+        let mut r = vec![(0, 10), (12, 20), (100, 110), (111, 120), (1000, 1010)];
+        crate::host::relay::join_most(&mut r, 3);
+        assert_eq!(r, vec![(0, 20), (100, 120), (1000, 1010)]);
+        let mut r = vec![(0, 1), (2, 3), (4, 5), (6, 7)];
+        crate::host::relay::join_most(&mut r, 2);
+        assert_eq!(r.len(), 2, "equal gaps: as many joined as due ({r:?})");
+        assert_eq!((r[0].0, r[1].1), (0, 7));
+        let mut r = vec![(0, 1), (5, 6)];
+        crate::host::relay::join_most(&mut r, 4);
+        assert_eq!(r, vec![(0, 1), (5, 6)], "within the count: unchanged");
+    }
+
+    /// mac (`LANDER=2`, the present sent ahead, 30 November): with
+    /// a flight in the air the present settles only for what reads the
+    /// flights' results at it (here retired objects due), counted as a
+    /// present; otherwise it goes on at once. Without the relay it settles
+    /// as before. The present lists go to the queue without a wait, at most
+    /// `MOST` in the air, the next waiting for the oldest; every one runs.
+    #[test]
+    fn relay_present_goes_behind_the_flights_and_settles_only_for_what_reads_results() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::present_ahead::{self as ahead, FORCED_DUE, MOST, Ring};
+        use crate::host::relay::{self, Plan};
+        let _exclusive = Exclusive::enter(true, false, false);
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(1, Relaxed);
+        FORCED_DUE.store(1, Relaxed);
+        assert!(!ahead::goes_ahead(1), "without the relay: as before");
+        crate::host::lander::FORCED.store(4, Relaxed);
+        assert!(ahead::goes_ahead(1), "with the relay, nothing reading results: sent ahead");
+        for due in [false, true] {
+            FORCED_DUE.store(if due { 2 } else { 1 }, Relaxed);
+            assert_eq!(ahead::goes_ahead(1), !due, "retired objects due {due}");
+            let before = waits(Why::Present);
+            let seq = relay::fly(u64::MAX, Plan::default());
+            let landing = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                relay::land_by_hand(seq);
+            });
+            let started = Instant::now();
+            ahead::settle_for_present(1 << 40);
+            let waited = started.elapsed() >= Duration::from_millis(100);
+            landing.join().unwrap();
+            assert_eq!((waited, waits(Why::Present) > before), (due, due), "retired objects due {due}");
+        }
+        FORCED_DUE.store(0, Relaxed);
+        // The ring: empty lists sent without a wait, reused once run.
+        let queue = host.queue();
+        let mut ring = Ring::default();
+        let sent = ahead::ahead_all();
+        for n in 0..MOST + 3 {
+            let i = ring.slot(host, n % 2 == 1).expect("a present list");
+            assert!(n % 2 == 0 || ring.heap(i).is_some(), "a blend pass's heap of its own");
+            let list = ring.list(i);
+            list.reset();
+            list.close();
+            assert!(ring.send(host, &queue, i, Vec::new()), "sent");
+        }
+        assert!(ring.made() <= MOST, "at most {MOST} lists: {}", ring.made());
+        assert_eq!(ahead::ahead_all(), sent + (MOST + 3) as u64, "counted as sent ahead");
+        assert!(ring.ran(ring.sent()), "every copy sent ahead runs");
+        drop(ring);
     }
 
     /// mac (verify2, the brief's item 2): the landing merges the GPU's

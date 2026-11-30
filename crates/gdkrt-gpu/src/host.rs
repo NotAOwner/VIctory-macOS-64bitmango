@@ -71,6 +71,8 @@ pub(crate) mod unwaited;
 pub(crate) mod lander;
 /// mac: several submissions in the air (`LANDER=2`).
 pub(crate) mod relay;
+// mac (`LANDER=2`): the present's copy sent behind the flights.
+pub(crate) mod present_ahead;
 // mac: `COALESCE_PIECES` (gdkrt-macOS #419).
 pub(crate) mod joined;
 // mac: `WIDENED_IN_PLACE` (gdkrt-macOS #520).
@@ -2317,6 +2319,8 @@ impl Host {
             // mac (`relay`): the cap on lists in the air, the shared marks.
             let plan = relay_reads.and_then(|reads| {
                 let mut plan = Host::relay_plan(title.1, uploads.is_some(), reads);
+                // mac (`RELAY_UPLOADS`): the upload slot it took.
+                plan.upload_slot = uploads.as_ref().map(crate::bindless::Uploads::slot);
                 batch.gpu_copies.plan(&mut plan);
                 // (`LANDER=verify2`: left plainly, the plan counted.)
                 if relay::verifying() {
@@ -6044,6 +6048,8 @@ struct Presenter {
     compositor: Option<std::result::Result<crate::composite::Compositor, ()>>,
     /// The texture the blend pass writes.
     blended: Option<ID3D12Resource>,
+    /// mac (`LANDER=2`): the present lists sent ahead.
+    ahead: present_ahead::Ring,
 }
 
 #[derive(Clone, Copy)]
@@ -6393,6 +6399,10 @@ impl Host {
         let queue = self.queue();
         let mut shown = None;
         if presenter.as_ref().is_some_and(|p| p.queue != queue) {
+            // mac (`LANDER=2`): its copies in the air first.
+            if let Some(p) = presenter.as_ref() {
+                p.ahead.drain();
+            }
             shown = presenter.take().map(|p| p.hwnd);
         }
         if presenter.is_none() {
@@ -6464,6 +6474,9 @@ impl Host {
         // to the title texture's own above, so the buffers are resized to match
         // before the direct copy.
         if (p.width, p.height, p.format) != (width, height, format) {
+            // mac (`LANDER=2`): with nothing in the air.
+            present_ahead::settle_late(present_ahead::S_RESIZE);
+            p.ahead.drain();
             let resized = retry.attempt(Instant::now(), || {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
@@ -6491,8 +6504,28 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
-            p.copy.reset();
-            let list = &p.copy.list;
+            // mac (`LANDER=2`, 30 November; from notmytempo
+            // `late_free_present`): the copy (and the blend pass, its views
+            // in the list's own heap) goes behind the flights on the GPU, not
+            // waited for, unless something at this present reads what they
+            // write (`present_ahead::wait_reason`; then the present settled).
+            let ahead = present_ahead::goes_ahead(frame);
+            let slot = if ahead { p.ahead.slot(self, blended.is_some()) } else { None };
+            if slot.is_none() && relay::on() && relay::in_air() {
+                present_ahead::settle_late(match present_ahead::wait_reason(frame) {
+                    Some(why) => why,
+                    None => present_ahead::S_NO_LIST,
+                });
+            }
+            // What the copy holds until it has run (sent ahead).
+            let mut held: Vec<ID3D12Resource> = Vec::new();
+            if slot.is_some() {
+                held.push(texture.clone());
+                held.extend(overlay.map(|(o, _, _)| o.clone()));
+            }
+            let copy = slot.map_or(&p.copy, |i| p.ahead.list(i));
+            copy.reset();
+            let list = &copy.list;
             const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             // What is copied to the back buffer: the blend or the picture,
             // and the state it returns to afterwards.
@@ -6502,8 +6535,13 @@ impl Host {
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATES(ostate as i32), READ)]);
                     }
-                    compositor.record(&self.device, list, (texture, picture_format),
-                        overlay.map(|(o, _, f)| (o, f)), result, format);
+                    let views = (texture, picture_format);
+                    match slot.and_then(|i| p.ahead.heap(i)) {
+                        Some(heap) => compositor.record_in(heap, &self.device, list, views,
+                            overlay.map(|(o, _, f)| (o, f)), result, format),
+                        None => compositor.record(&self.device, list, views,
+                            overlay.map(|(o, _, f)| (o, f)), result, format),
+                    }
                     if let Some((o, ostate, _)) = overlay {
                         list.ResourceBarrier(&[transition(o, READ, D3D12_RESOURCE_STATES(ostate as i32))]);
                     }
@@ -6529,8 +6567,10 @@ impl Host {
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
+            // (Sent ahead: no look whether the frame is black, which reads
+            // it back at once.)
             #[cfg(feature = "diagnostics")]
-            let probe = crate::capture::probe(&self.device, list, texture);
+            let probe = if slot.is_none() { crate::capture::probe(&self.device, list, texture) } else { None };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
@@ -6541,8 +6581,17 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ),
             ]);
-            p.copy.close();
-            self.execute(&[&p.copy]);
+            copy.close();
+            match slot {
+                Some(i) => {
+                    held.push(texture.clone());
+                    if !p.ahead.send(self, &queue, i, held) {
+                        present_ahead::settle_late(present_ahead::S_NO_LIST);
+                        self.execute(&[p.ahead.list(i)]);
+                    }
+                }
+                None => self.execute(&[&p.copy]),
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -6625,6 +6674,7 @@ impl Host {
                 meter: Meter::new(),
                 compositor: None,
                 blended: None,
+                ahead: present_ahead::Ring::default(),
             })
         }
     }
@@ -6789,6 +6839,7 @@ pub(crate) fn retire_many(resources: &mut Vec<ID3D12Resource>) {
 
 /// After a submission has run, with none running: the retired resources go.
 pub(crate) fn release_retired() {
+    present_ahead::released();
     let retired = std::mem::take(&mut *RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
     if !retired.is_empty() {
         release_later(Box::new(retired));

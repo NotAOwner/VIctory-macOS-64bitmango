@@ -342,6 +342,13 @@ pub(crate) fn take_flip() -> bool {
     FLIPPED.load(Relaxed) && FLIPPED.swap(false, Relaxed)
 }
 
+/// mac (`LANDER=2`, the present sent ahead): whether `AB`
+/// toggles (its clock is the frame's: the present settles for it).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn on() -> bool {
+    toggle().is_some()
+}
+
 /// At the present of `frame`, after what ran is finished: the frame's
 /// side is noted for its lines, and the side may flip for the frames
 /// after. `drawn`: the draws run on the host so far. `blocked`: why this

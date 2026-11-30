@@ -92,6 +92,9 @@ struct Layout {
     bits: Vec<Option<u32>>,
     blocks: Vec<usize>,
     owner: Vec<Option<usize>>,
+    /// mac (`LANDER=2`): what its programs can write ([`reach`]),
+    /// made at the first ask.
+    reach: std::sync::OnceLock<Arc<Vec<(usize, usize)>>>,
 }
 
 /// A 256 KiB dirty-page bitmap buffer kept zeroed while in [`BITMAP_POOL`].
@@ -539,6 +542,7 @@ impl Shared {
             copies: named,
             blocks: out.blocks,
             owner: out.owners,
+            reach: std::sync::OnceLock::new(),
         });
         stats(|s| s.tables += 1);
     }
@@ -580,6 +584,43 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
             }
         }
     }
+}
+
+/// Past this many ranges, [`reach`] joins across the smallest gaps.
+const REACH_MOST: usize = 4096;
+
+/// mac (`LANDER=2`, `crate::host::relay`; 30 November): what the
+/// programs of a list using view heap `key`'s page table can write in title
+/// memory, as the table stands (a flight's plan at its hand-over; the table
+/// is rewritten in place only once no flight with such programs is in the
+/// air, `relay::memory_tables`): the copies it names, in whole 64 KiB pages
+/// (an address reaches memory only through the table, and memory no copy
+/// holds takes no writes), joined; past [`REACH_MOST`] ranges across the
+/// smallest gaps. Made once per table. `None`: the heap has no table.
+pub(crate) fn reach(key: usize) -> Option<Arc<Vec<(usize, usize)>>> {
+    let shared = shared();
+    let (_, s) = shared.iter().find(|(k, _)| *k == key)?;
+    let layout = &s.layout;
+    Some(
+        layout
+            .reach
+            .get_or_init(|| {
+                let page = crate::watch::PAGE;
+                let mut reach: Vec<(usize, usize)> = layout
+                    .copies
+                    .iter()
+                    .map(|c| {
+                        let (start, len) = c.range();
+                        let (from, to) = (start as usize, (start + len) as usize);
+                        (from / page * page, to.div_ceil(page).saturating_mul(page))
+                    })
+                    .collect();
+                crate::host::lander::join(&mut reach, std::iter::empty());
+                crate::host::relay::join_most(&mut reach, REACH_MOST);
+                Arc::new(reach)
+            })
+            .clone(),
+    )
 }
 
 /// [`prepare`]'s copies for a refresh ahead of the list's submission
@@ -733,6 +774,11 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         // not the console's: it does not go into title memory, where it broke
         // The title's own data (garbage pointers in title threads, run c1),
         // nor while any list using title memory misses ([`withholding`]).
+        // mac (`LANDER=verify2`): the pages its programs wrote,
+        // checked against the relay's plan of them (`relay::verify_landed`).
+        if crate::host::relay::verifying() {
+            crate::host::relay::verify_by_table(writes.iter().map(|&(_, at)| at as usize));
+        }
         let withheld = if pages + regions > 0 || withholding() { writes.len() as u64 } else { 0 };
         if withheld > 0 {
             for &(_, at) in &writes {
@@ -879,6 +925,7 @@ mod tests {
             bits: Vec::new(),
             blocks: vec![usize::MAX, 0],
             owner,
+            reach: std::sync::OnceLock::new(),
         };
         let mut marks = vec![0u32; BITMAP_WORDS];
         assert!(!has_missed(&marks, &l));
@@ -914,6 +961,7 @@ mod tests {
             bits: Vec::new(),
             blocks: vec![usize::MAX, 0],
             owner: vec![None; 2 * BLOCK],
+            reach: std::sync::OnceLock::new(),
         };
         let mut marks = vec![0u32; BITMAP_WORDS];
         marks[BLOCK / 32] = 1 << (BLOCK % 32);
