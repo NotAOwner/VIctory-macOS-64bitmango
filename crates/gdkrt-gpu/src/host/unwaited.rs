@@ -3576,6 +3576,123 @@ mod tests {
         assert!(crate::shadow::unregister_aliased(base as u64));
     }
 
+    /// mac (`LANDER=2` with `RELAY_DECLARE_ALL=1`, 30
+    /// November, `relay::declare_all`): a marked write declared on a copy
+    /// that is not aliased, with a flight in the air that may write the
+    /// copy only through the heaps' unordered views (no declaration of its
+    /// own there), goes ahead: no declare wait, counted; that flight's
+    /// landing of its marked page leaves the later page's arming and saved
+    /// bytes alone; title memory and the copy end as in the plain order (the
+    /// flight lands, then the declaration). A flight in the air that
+    /// declared on the copy is still waited for, counted. Flights made and
+    /// landed by hand; the copy is a host GPU buffer.
+    #[test]
+    fn relay_a_marked_declaration_on_a_copy_not_aliased_goes_ahead_of_a_flight_that_declared_nothing_there() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::declare_all;
+        use crate::watch::PAGE;
+        let Some(_host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(2);
+        crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
+        let Some(cp) = crate::shadow::find(p as u64, (2 * PAGE) as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        assert!(!cp.is_aliased() && cp.marked(), "a tracked, marked copy that is not aliased");
+        let t = cp.tracker().expect("tracked");
+        let key = std::sync::Arc::as_ptr(&cp) as usize;
+        crate::host::lander::FORCED.store(4, Relaxed);
+        declare_all::FORCED.store(1, Relaxed);
+        let plan = || crate::host::relay::Plan {
+            copies: vec![(cp.clone(), vec![(p, p + 2 * PAGE)])],
+            kinds: vec![(p, p + 2 * PAGE, crate::host::relay::KIND_HEAPS)],
+            marks: true,
+            ..Default::default()
+        };
+        // The later submission: declares page 1 (marked), its shaders write
+        // its first 256 bytes, the title writes byte 1000 after the arming.
+        let later = |by: u64| {
+            cp.writing_by(p + PAGE, PAGE, true, by);
+            cp.write_host((p + PAGE) as u64, &[2; 256]);
+            // SAFETY: pool memory, ours.
+            unsafe { *((p + PAGE + 1000) as *mut u8) = 9 };
+        };
+        // `ahead`: the relay's order (declared before the earlier flight's
+        // landing); else the plain one.
+        let run = |ahead: bool| {
+            // SAFETY: pool memory, ours.
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0, 2 * PAGE) };
+            cp.update(p, 2 * PAGE);
+            let (declare, counts) = (waits(Why::Declare), declare_all::counts());
+            let first = crate::host::relay::fly(u64::MAX, plan());
+            let mut by = 0;
+            if ahead {
+                by = relay::declare(&cp, true);
+                assert_eq!(waits(Why::Declare), declare, "the declaration did not wait");
+                assert_eq!(declare_all::counts().0, counts.0 + 1, "counted as gone ahead");
+                assert_eq!(declare_all::armed_for(key), by, "the copy armed ahead for it");
+                later(by);
+                assert!(t.has_saved((p + PAGE) / PAGE), "the title's write saved the armed page");
+            }
+            // The earlier flight's shaders wrote page 0; its landing.
+            cp.write_host(p as u64, &[1; 256]);
+            declare_all::landing_by_hand(first);
+            cp.copy_back_marked(&[p]);
+            declare_all::landing_by_hand(0);
+            relay::land_by_hand(first);
+            if ahead {
+                assert!(t.has_saved((p + PAGE) / PAGE), "the later page's saved bytes left for it");
+            } else {
+                by = relay::declare(&cp, true);
+                later(by);
+            }
+            // The later one's landing: its marked page, then its range.
+            declare_all::landing_by_hand(by);
+            cp.copy_back_marked(&[p + PAGE]);
+            cp.copy_back(p + PAGE, PAGE);
+            declare_all::landing_by_hand(0);
+            assert_eq!(cp.pending_count(p + PAGE, p + 2 * PAGE), 0, "nothing pending");
+            assert_eq!(declare_all::armed_for(key), 0, "not armed ahead any more");
+            assert!(!t.has_saved((p + PAGE) / PAGE), "nothing saved");
+            assert_eq!(declare_all::counts().2, 0, "no earlier flight released a range of the copy armed ahead");
+            // SAFETY: pool memory, ours.
+            let title = unsafe { std::slice::from_raw_parts(p as *const u8, 2 * PAGE) }.to_vec();
+            (title, cp.read_host(p as u64, 2 * PAGE / 4))
+        };
+        let plain = run(false);
+        assert!(plain.0[..256].iter().all(|&b| b == 1) && plain.0[PAGE..PAGE + 256].iter().all(|&b| b == 2));
+        assert_eq!(plain.0[PAGE + 1000], 9, "the title's write kept");
+        assert!(run(true) == plain, "with the declaration ahead: the plain order's title memory and copy");
+        // A flight in the air that declared on the copy: still waited for.
+        let (declare, counts) = (waits(Why::Declare), declare_all::counts());
+        let first = crate::host::relay::fly(u64::MAX, plan());
+        cp.writing_by(p, PAGE, true, first);
+        let held = cp.clone();
+        let lands = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            declare_all::landing_by_hand(first);
+            held.copy_back(p, PAGE);
+            declare_all::landing_by_hand(0);
+            relay::land_by_hand(first);
+        });
+        let started = Instant::now();
+        let by = relay::declare(&cp, true);
+        let waited = started.elapsed();
+        lands.join().unwrap();
+        assert!(waited >= Duration::from_millis(90) && waits(Why::Declare) > declare, "waited, counted");
+        assert_eq!(declare_all::counts().1, counts.1 + 1, "counted as two declarers");
+        assert_eq!(declare_all::armed_for(key), 0, "not armed ahead");
+        cp.writing_by(p + PAGE, PAGE, true, by);
+        cp.copy_back(p + PAGE, PAGE);
+        declare_all::FORCED.store(0, Relaxed);
+        crate::shadow::unregister(p, p as u64);
+        drop(cp);
+        crate::watch::tests::free(p);
+    }
+
     /// mac (`LANDER=2`): a later part of a copy-order split is
     /// prepared only once the GPU has run the part before it (its look done;
     /// counted; since 29 November's settles not its landing); without the

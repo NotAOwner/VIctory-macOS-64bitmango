@@ -43,6 +43,7 @@ use super::lander::{self, Why, join, touches};
 use crate::shadow::Shadow;
 
 mod ahead;
+pub(crate) mod declare_all;
 pub(crate) mod gpu_copies;
 pub(crate) mod outside_views;
 pub(crate) mod heaps;
@@ -646,7 +647,9 @@ fn thread() {
 /// Runs flight `seq`'s landing; then it leaves the line.
 fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
     let started = Instant::now();
+    declare_all::landing(seq);
     work();
+    declare_all::landing(0);
     // (A landing that told nothing: read-ahead checked here.)
     ahead::landed(seq);
     textures_ahead::landed(seq);
@@ -1007,6 +1010,11 @@ pub(crate) fn declare(copy: &Arc<Shadow>, marked: bool) -> u64 {
         DECLARE_ALL[0].fetch_add(1, Relaxed);
         return by;
     }
+    // mac (`RELAY_DECLARE_ALL=1`, `declare_all`): no flight in the
+    // air declared on the copy; its landing leaves the armed pages alone.
+    if declare_all::ahead(copy, marked, by) {
+        return by;
+    }
     DECLARE[if marked { D_WAIT_ARMED } else { D_WAIT_SNAPSHOT }].fetch_add(1, Relaxed);
     DECLARE[D_WAIT_HEAPS].fetch_add(u64::from(heaps), Relaxed);
     DECLARE[D_WAIT_EVERYWHERE].fetch_add(u64::from(everywhere), Relaxed);
@@ -1236,6 +1244,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         + &uploads::line_part(frames)
         + &textures_ahead::line_part(frames)
         + &marks::line_part(frames)
+        + &declare_all::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".
