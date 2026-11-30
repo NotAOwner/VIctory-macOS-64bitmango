@@ -1025,8 +1025,10 @@ pub(crate) fn uploads_after(
 ) -> Option<Uploads> {
     // mac: two, used in turn with flights' `alias`, else the first only: a
     // submission prepared while the one before still runs takes the list
-    // and staging that one is not using (`crate::texture::upload_slot`).
-    static LISTS: [Mutex<Holder>; 2] = [const { Mutex::new(Holder(None)) }; 2];
+    // and staging that one is not using (`crate::texture::upload_slot`);
+    // with the relay's `RELAY_UPLOADS`, up to four in turn.
+    static LISTS: [Mutex<Holder>; crate::texture::UPLOAD_SLOTS] =
+        [const { Mutex::new(Holder(None)) }; crate::texture::UPLOAD_SLOTS];
     // mac (`NMT_TEX`'s line): gathering and recording, by the clock.
     let gathering = crate::nmt_tex::clock();
     let slot = crate::texture::upload_slot();
@@ -1250,6 +1252,7 @@ pub(crate) fn uploads_after(
         crate::texture::slot_given(slot);
         Uploads {
             list: guard,
+            slot,
             worker: Mutex::new(ready),
             pending: pending.into(),
             late: Mutex::new(late),
@@ -1311,6 +1314,8 @@ struct Again {
 /// The upload list of a submission, ours until it has run.
 pub(crate) struct Uploads {
     list: std::sync::MutexGuard<'static, Holder>,
+    /// mac: its upload slot (`crate::texture::upload_slot`).
+    slot: usize,
     worker: Mutex<Option<crate::heap_worker::ReadyDrain>>,
     /// mac: textures kept for after the submission left is finished: the
     /// list stays open until [`Uploads::land_late`] records them.
@@ -1321,6 +1326,11 @@ pub(crate) struct Uploads {
 impl Uploads {
     pub(crate) fn list(&self) -> &HostList {
         self.list.0.as_ref().expect("made before it is handed out")
+    }
+
+    /// mac: the upload slot its list and staging are in.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
     }
 
     /// mac (E2b of flights, `FLIGHTS_WITH=alias,uploads`): once the

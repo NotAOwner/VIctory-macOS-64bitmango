@@ -2319,6 +2319,8 @@ impl Host {
             // mac (`relay`): the cap on lists in the air, the shared marks.
             let plan = relay_reads.and_then(|reads| {
                 let mut plan = Host::relay_plan(title.1, uploads.is_some(), reads);
+                // mac (`RELAY_UPLOADS`): the upload slot it took.
+                plan.upload_slot = uploads.as_ref().map(crate::bindless::Uploads::slot);
                 batch.gpu_copies.plan(&mut plan);
                 // (`LANDER=verify2`: left plainly, the plan counted.)
                 if relay::verifying() {

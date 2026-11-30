@@ -183,7 +183,7 @@ struct Buffers {
     free_bytes: u64,
     /// Taken by the submissions of each upload slot ([`upload_slot`]), the
     /// last of them prepared there.
-    used: [Vec<(u64, ID3D12Resource, usize)>; 2],
+    used: [Vec<(u64, ID3D12Resource, usize)>; UPLOAD_SLOTS],
     /// The bytes of buffers submissions needed lately.
     lately: crate::recent::Peak,
 }
@@ -194,22 +194,30 @@ unsafe impl Send for Buffers {}
 static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
     free: std::collections::VecDeque::new(),
     free_bytes: 0,
-    used: [Vec::new(), Vec::new()],
+    used: [const { Vec::new() }; UPLOAD_SLOTS],
     lately: crate::recent::Peak::new(),
 });
+
+/// mac: the upload slots (lists and staging pools; two with flights'
+/// `alias`, up to all with the relay's `RELAY_UPLOADS`).
+pub(crate) const UPLOAD_SLOTS: usize = 4;
 
 /// mac: the upload slot whose staging the uploads being made take
 /// ([`recycle_in`]), and the slot the next uploads take. Always 0 but with
 /// flights' `alias` (`FLIGHTS_WITH=alias`), where a submission
 /// prepared while the one before still runs on the GPU takes the slot that
 /// one's upload list and staging are not in: the two are used in turn,
-/// each by the next submission that records uploads (`crate::bindless`).
+/// each by the next submission that records uploads (`crate::bindless`);
+/// and with the relay's `RELAY_UPLOADS`, where its slots are used
+/// in turn so (`crate::host::relay::uploads`).
 static SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The upload slot the next uploads take.
 pub(crate) fn upload_slot() -> usize {
-    if crate::host::unwaited::flights::with_alias() {
+    if let n @ 1.. = crate::host::relay::uploads::slots() {
+        NEXT_SLOT.load(std::sync::atomic::Ordering::Relaxed) % n
+    } else if crate::host::unwaited::flights::with_alias() {
         NEXT_SLOT.load(std::sync::atomic::Ordering::Relaxed)
     } else {
         0
@@ -218,7 +226,9 @@ pub(crate) fn upload_slot() -> usize {
 
 /// The uploads of `slot` went to the GPU: the next take the other.
 pub(crate) fn slot_given(slot: usize) {
-    if crate::host::unwaited::flights::with_alias() {
+    if let n @ 1.. = crate::host::relay::uploads::slots() {
+        NEXT_SLOT.store((slot + 1) % n, std::sync::atomic::Ordering::Relaxed);
+    } else if crate::host::unwaited::flights::with_alias() {
         NEXT_SLOT.store(slot ^ 1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -320,16 +330,24 @@ unsafe impl Send for Chunks {}
 
 /// mac: one pool per upload slot ([`upload_slot`]; the second is used only
 /// with flights' `alias`).
-static CHUNKS: [Mutex<Chunks>; 2] = [const {
+static CHUNKS: [Mutex<Chunks>; UPLOAD_SLOTS] = [const {
     Mutex::new(Chunks {
         all: Vec::new(),
         current: 0,
         used: 0,
         lately: crate::recent::Peak::new(),
     })
-}; 2];
+}; UPLOAD_SLOTS];
 
 const CHUNK: u64 = 32 << 20;
+
+/// mac (`RELAY_UPLOADS`'s line): the staging bytes the upload slots
+/// hold now, chunks and buffers (in use or free).
+pub(crate) fn staging_held() -> u64 {
+    let chunks: usize = CHUNKS.iter().map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).all.len()).sum();
+    let b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    chunks as u64 * CHUNK + b.free_bytes + b.used.iter().flatten().map(|e| e.0).sum::<u64>()
+}
 /// Chunks kept between submissions at most (more are made while one needs
 /// them).
 const CHUNKS_KEPT: usize = 16;

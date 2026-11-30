@@ -45,6 +45,7 @@ use crate::shadow::Shadow;
 mod ahead;
 pub(crate) mod gpu_copies;
 mod programs;
+pub(crate) mod uploads;
 #[cfg(test)]
 pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
 pub(crate) use programs::join_most;
@@ -84,6 +85,9 @@ pub(crate) struct Plan {
     pub(crate) host_lists: usize,
     /// It runs an upload list of ours (one per submission, reset by the next).
     pub(crate) uploads: bool,
+    /// mac (`RELAY_UPLOADS`, [`uploads`]): the upload slot its
+    /// upload list and staging took.
+    pub(crate) upload_slot: Option<usize>,
     /// It runs title-memory programs: they write copies at addresses they
     /// compute, so until its look it may write every copy, and their tables
     /// are rewritten in place by the next one's `Step::Memory`.
@@ -1012,7 +1016,12 @@ pub(crate) fn memory_tables() {
 
 /// Texture uploads about to be recorded: the upload list and staging
 /// memory are reset per submission, so the flights that run one wait.
+/// mac (`RELAY_UPLOADS`): only for the GPU run of the last flight
+/// whose uploads took the slot they take ([`uploads::before`]).
 pub(crate) fn uploads() {
+    if uploads::on() {
+        return uploads::before(crate::texture::upload_slot());
+    }
     if in_air() {
         wait_for(Why::Uploads, |f| f.plan.uploads);
     }
@@ -1206,6 +1215,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         + &gpu_copies::line_part(frames)
         + &programs::line_part(frames)
         + &super::present_ahead::line_part(frames)
+        + &uploads::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".

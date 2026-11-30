@@ -3625,6 +3625,93 @@ mod tests {
         gpu_copies::FORCED.store(0, Relaxed);
     }
 
+    /// mac (`LANDER=2`, `RELAY_UPLOADS`): three submissions
+    /// that upload texture A (the title writing 0x44, 0x55, 0x77 over it
+    /// before each; the second also B, 0x66) and read it back, given while
+    /// the GPU is held and the first lands slowly. With four slots none
+    /// waits; with two the third waits for the first's GPU run, not its
+    /// landing; off, each waits for the landing of the one before ("texture
+    /// uploads"). Each reads its own bytes back: staging is not taken again
+    /// before its flight ran, and the GPU keeps the uploads' order.
+    #[test]
+    fn relay_uploads_while_a_flight_with_uploads_is_in_the_air_go_ahead_in_order() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::relay::uploads;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        let page = crate::watch::PAGE;
+        let memory = [0, 1].map(|_| crate::watch::tests::pool(1));
+        let run = |slots: u64| {
+            uploads::FORCED.store(slots + 1, Relaxed);
+            let (a, a_copy) = texture_over(host, memory[0]);
+            let (b, b_copy) = texture_over(host, memory[1]);
+            let before = (waits(Why::Uploads), uploads::counts());
+            let landed = std::sync::Arc::new(AtomicU64::new(0));
+            let hold = hold_queue(host, 500);
+            let started = Instant::now();
+            let (mut backs, mut reads, mut quick) = (Vec::new(), Vec::new(), Vec::new());
+            for (n, bytes) in [0x44u8, 0x55, 0x77].into_iter().enumerate() {
+                // SAFETY: the textures' own pages.
+                unsafe { std::ptr::write_bytes(memory[0] as *mut u8, bytes, page) };
+                let list = std::sync::Arc::new(host.new_list().unwrap());
+                reads.push((bytes, upload_and_read(host, &list, a, &a_copy)));
+                if n == 1 {
+                    // SAFETY: as above.
+                    unsafe { std::ptr::write_bytes(memory[1] as *mut u8, 0x66, page) };
+                    reads.push((0x66, upload_and_read(host, &list, b, &b_copy)));
+                }
+                if n == 0 {
+                    let landed = landed.clone();
+                    list.defer_after(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        landed.store(1, Release);
+                    });
+                }
+                list.close();
+                let giving = Instant::now();
+                backs.push(host.execute_title(1, vec![list]));
+                quick.push(giving.elapsed() < Duration::from_millis(250));
+            }
+            let (given, first_landed) = (started.elapsed(), landed.load(Acquire) == 1);
+            hold.join().unwrap();
+            settle(By::Signal);
+            let after = (waits(Why::Uploads), uploads::counts());
+            for (bytes, (_, data, total)) in &reads {
+                // SAFETY: a read-back buffer's mapping, the GPU done with it.
+                let back = unsafe { std::slice::from_raw_parts(*data, (*total).min(256)) };
+                assert!(back.iter().all(|v| v == bytes), "{slots} slots: read back {bytes:#x}, found {:#x}", back[0]);
+            }
+            drop(backs);
+            drop(take_done());
+            let d = (
+                after.0 - before.0,
+                after.1.0 - before.1.0,
+                after.1.1 - before.1.1,
+                after.1.2 - before.1.2,
+                after.1.3 - before.1.3,
+                after.1.4 - before.1.4,
+            );
+            (d, quick, given, first_landed)
+        };
+        let (d, _, _, _) = run(0);
+        assert!(d.0 >= 2, "off: each waited for the one before ({} texture-upload waits)", d.0);
+        assert_eq!(d.1, 0, "off: not counted as per flight");
+        let ((settles, asked, ahead, _, waited, early), quick, given, _) = run(4);
+        assert!(given < Duration::from_millis(450), "four slots: all given while the GPU was held ({given:?})");
+        assert_eq!((settles, waited, early), (0, 0, 0), "four slots: none waited, no slot taken early");
+        assert_eq!((asked, ahead), (3, 2), "four slots: the second and third went ahead of a flight with uploads");
+        assert!(quick == [true, true, true], "four slots: each given at once ({quick:?})");
+        let ((settles, asked, ahead, _, waited, early), quick, _, first_landed) = run(2);
+        assert_eq!((settles, waited, early), (1, 1, 0), "two slots: the third waited for the first's slot");
+        assert_eq!((asked, ahead), (3, 1), "two slots: the second went ahead");
+        assert!(quick[1] && !quick[2], "two slots: the second at once, the third after the first's GPU run ({quick:?})");
+        assert!(!first_landed, "two slots: the third waited for the first's GPU run, not its landing");
+        uploads::FORCED.store(0, Relaxed);
+    }
+
     /// mac (`LANDER=verify2`): a submission that writes a page
     /// outside what the relay planned for it is counted (b); a page it
     /// wrote back that the title writes before the next hand-over is
