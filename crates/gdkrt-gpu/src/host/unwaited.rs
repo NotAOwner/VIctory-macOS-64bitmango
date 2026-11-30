@@ -1547,7 +1547,11 @@ impl Host {
         let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
         let (look, set) = {
             let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
+            // mac (`super::relay::marks`): the shared marks, or left set
+            // for a later flight's look.
+            let taking = super::relay::marks::before_look(seq);
             let look = self.finish_look(&runs, ran);
+            taking.after(&look.marked);
             self.finish_reads();
             if !super::relay::any_after(seq) {
                 release_retired();
@@ -3411,6 +3415,80 @@ mod tests {
         drop((cp, cq));
         crate::watch::tests::free(p);
         crate::watch::tests::free(q);
+    }
+
+    /// mac (`LANDER=2`, 30 November, `relay::marks`): a flight that
+    /// plans no marks, looked at after a later flight that may mark has run
+    /// on the GPU and marked a page (its own copy into the shared bitmap),
+    /// leaves the marks to that flight's look. The take before (checked
+    /// first) gave the page to the first flight's look, and none to the
+    /// later one's, counted as found at the look of a flight that planned
+    /// none.
+    #[test]
+    fn relay_a_look_leaves_the_shared_marks_to_a_later_flight_that_may_mark() {
+        use crate::host::relay::marks;
+        use crate::watch::PAGE;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let _exclusive = Exclusive::enter(true, false, false);
+        let p = crate::watch::tests::pool(2);
+        crate::shadow::register(p, p as u64, (2 * PAGE) as u64);
+        let found = crate::shadow::find(p as u64, (2 * PAGE) as u64);
+        let bit = found.as_ref().and_then(|cp| cp.mark_entry(p as u64)).map(|(bit, _)| bit);
+        let (Some(cp), Some(bit), Some(bitmap), Some((word, data))) =
+            (found, bit, crate::shadow::view_writes_buffer(false), host.shared_buffer(4))
+        else {
+            crate::shadow::unregister(p, p as u64);
+            crate::watch::tests::free(p);
+            return; // no host GPU or no marks here
+        };
+        // SAFETY: the mapped buffer of 4 bytes.
+        unsafe { data.cast::<u32>().write(1 << (bit % 32)) };
+        crate::host::lander::FORCED.store(4, Relaxed);
+        for old in [true, false] {
+            marks::OLD.store(old, Relaxed);
+            marks::LOOKS.lock().unwrap().clear();
+            let (left, stray) = marks::counts();
+            let held = hold_queue(host, 150);
+            // Plans no marks.
+            let first = std::sync::Arc::new(host.new_list().unwrap());
+            first.close();
+            let back = host.execute_title(1, vec![first]);
+            // May mark, and marks the copy's first page on the GPU.
+            let second = std::sync::Arc::new(host.new_list().unwrap());
+            second.defer_gpu_write(&cp, p, PAGE, true);
+            // SAFETY: an open list and live buffers.
+            unsafe { second.list.CopyBufferRegion(&bitmap, u64::from(bit / 32) * 4, &word, 0, 4) };
+            second.close();
+            let back2 = host.execute_title(1, vec![second]);
+            // No look until both have run on the GPU.
+            {
+                let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                held.join().unwrap();
+                let started = Instant::now();
+                // SAFETY: a plain query of our fence.
+                while unsafe { host.fence.GetCompletedValue() } < *submitted && started.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            settle(By::Signal);
+            let looks = marks::LOOKS.lock().unwrap().clone();
+            let now = marks::counts();
+            if old {
+                assert_eq!(looks, vec![1, 0], "before: the first flight's look took the second's page");
+                assert!(now.1 > stray, "counted as found at the look of a flight that planned none");
+            } else {
+                assert_eq!(looks, vec![0, 1], "the second flight's look took its page");
+                assert!(now.0 > left && now.1 == stray, "the first's look left it, counted; none found there");
+            }
+            drop((back, back2));
+            drop(take_done());
+        }
+        marks::OLD.store(false, Relaxed);
+        crate::shadow::unregister(p, p as u64);
+        drop(cp);
+        crate::watch::tests::free(p);
     }
 
     /// mac (`LANDER=2`, 30 November; after notmytempo shadow.rs

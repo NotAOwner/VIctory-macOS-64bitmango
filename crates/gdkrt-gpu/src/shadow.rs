@@ -2008,6 +2008,24 @@ pub(crate) fn view_writes(memory: bool) -> Option<u64> {
     bitmap(memory).map(|b| b.gpu)
 }
 
+/// Tests: the buffer of [`view_writes`].
+#[cfg(test)]
+pub(crate) fn view_writes_buffer(memory: bool) -> Option<ID3D12Resource> {
+    bitmap(memory).map(|b| b._buffer.clone())
+}
+
+thread_local! {
+    /// mac (`crate::host::relay::marks`): the next [`take_marks`] on this
+    /// thread takes nothing and leaves the marks set.
+    static LEAVE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// mac (`crate::host::relay::marks`): whether the next [`take_marks`] on
+/// this thread leaves the bitmaps' marks set for a later look.
+pub(crate) fn leave_marks(leave: bool) {
+    LEAVE_MARKS.with(|l| l.set(leave));
+}
+
 /// Frees the lock words of emulated 64-bit atomics (`gdkrt_shader::emit`,
 /// "Atomic locks") in the bitmaps made so far, after a submission the host
 /// GPU ended: a lane that held a lock when its shader was cut short never
@@ -2350,6 +2368,10 @@ pub(crate) type Marked = Vec<(Arc<Shadow>, Vec<usize>)>;
 /// mix with these). Pages of `withheld` ranges are left out; held-back
 /// memory marks are dropped from their copies here, as before.
 pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) -> Marked {
+    // mac (`crate::host::relay::marks`): a later flight's look takes them.
+    if LEAVE_MARKS.with(|l| l.replace(false)) {
+        return Vec::new();
+    }
     let (mut marked, mut held) = (Vec::new(), Vec::new());
     for memory in [false, true] {
         let Some(b) = bitmap(memory) else {
