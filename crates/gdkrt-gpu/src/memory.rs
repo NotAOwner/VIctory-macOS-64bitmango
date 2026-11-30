@@ -780,6 +780,11 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
             crate::host::relay::verify_by_table(writes.iter().map(|&(_, at)| at as usize));
         }
         let withheld = if pages + regions > 0 || withholding() { writes.len() as u64 } else { 0 };
+        // mac (`RELAY_TEXTURES_AHEAD`): the pages that go back, for
+        // the texture refreshes gone ahead of this landing.
+        if withheld == 0 {
+            crate::host::relay::textures_ahead::by_table(writes.iter().map(|&(_, at)| at as usize));
+        }
         if withheld > 0 {
             for &(_, at) in &writes {
                 drop_withheld(at as usize, 1 << 16);

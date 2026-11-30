@@ -13,8 +13,23 @@
 //! `LANDER=verify2` counts against the plain order's landings; `=2`
 //! counts what could go ahead. Its own file and log parts, so the relay's
 //! long format strings stay as other changes left them.
+//!
+//! The rule (`LANDER=2` with `RELAY_TEXTURES_AHEAD=1`, off
+//! by default): such a refresh does not wait; it reads title memory as it
+//! is, and its upload goes into the submission being prepared, behind the
+//! flights on the GPU queue as before. The textures it met are kept (weakly:
+//! an evicted or dropped one is let go) with the flights met. At each such
+//! flight's landing, after its copy-back, its work for after and its
+//! bottom-of-pipe writes and before the Signals behind it are told, its exact
+//! write set (the look's: declared ranges, marked pages, lands; and the pages
+//! its title-memory programs wrote back during the landing, which the look
+//! does not have) is tested against each texture's range: where it touches,
+//! the texture is made stale for that part ([`Stale`]: its tracker's pages
+//! changed again, or the whole texture refreshed), so its next refresh reads
+//! the landed bytes. Until then the submissions prepared meanwhile sample the
+//! bytes from before (counted: "touched").
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -54,17 +69,55 @@ static REDONE_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Refreshes that could go ahead over the run, per mode (tests).
 static COULD_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// A texture brought up to date from title memory, which can be told that
+/// part of that memory changed after it was read (`texture::Staging`).
+pub(crate) trait Stale: Send + Sync {
+    /// `[from, to)` of its memory changed after it was read: its next
+    /// refresh reads it again.
+    fn stale(&self, from: usize, to: usize);
+}
+
+/// Tests: 1 on, 2 off; 0 the variable.
+#[cfg(test)]
+pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `RELAY_TEXTURES_AHEAD=1` with `LANDER=2`.
+fn switch() -> bool {
+    #[cfg(test)]
+    match FORCED.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("RELAY_TEXTURES_AHEAD").is_ok_and(|v| v.trim() == "1");
+        if on && super::on() {
+            tracing::info!(
+                "RELAY_TEXTURES_AHEAD=1: texture refreshes that meet a flight only through the heaps' unordered \
+                 views or its programs' reach go ahead; checked at its landing, refreshed again where it wrote"
+            );
+        }
+        on
+    })
+}
+
 /// The most refreshes kept to check at once; past it, a refresh is not
 /// counted (verify2) or waits (`=2`).
 const MOST_KEPT: usize = 256;
 
 /// A refresh that could go ahead: the flights (`=2`: numbers; verify2:
 /// fence values) whose exact write sets are still to be tested, and the
-/// texture ranges it met.
+/// texture ranges it met (`=2`: with their textures).
 struct Kept {
     of: Vec<u64>,
     ranges: Vec<(usize, usize)>,
+    textures: Vec<Weak<dyn Stale>>,
 }
+
+/// `=2`: pages the title-memory programs of the landing in progress wrote
+/// back ([`by_table`]), taken by [`landed`].
+static BY_TABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Per mode (0 `=2`, 1 `verify2`).
 static KEPT: [Mutex<Vec<Kept>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
@@ -119,10 +172,13 @@ struct Verdict {
     programs: bool,
     of: Vec<u64>,
     ranges: Vec<(usize, usize)>,
+    textures: Vec<Weak<dyn Stale>>,
 }
 
 impl Verdict {
-    fn add(&mut self, of: u64, class: usize, range: (usize, usize)) {
+    /// Flight `of` met `range` (`first`: the first flight this texture
+    /// met) as `class`.
+    fn add(&mut self, of: u64, class: usize, range: (usize, usize), first: bool, texture: Option<&Weak<dyn Stale>>) {
         self.met = true;
         if class > HEAPS {
             self.wait.get_or_insert(class);
@@ -131,8 +187,9 @@ impl Verdict {
         if !self.of.contains(&of) {
             self.of.push(of);
         }
-        if self.ranges.last() != Some(&range) {
+        if first {
             self.ranges.push(range);
+            self.textures.extend(texture.cloned());
         }
     }
 
@@ -165,32 +222,46 @@ fn keep(mode: usize, v: Verdict) -> bool {
         COUNTS[mode][FULL].fetch_add(1, Relaxed);
         return false;
     }
-    kept.push(Kept { of: v.of, ranges: v.ranges });
+    kept.push(Kept { of: v.of, ranges: v.ranges, textures: v.textures });
     ANY[mode].store(true, Relaxed);
     true
 }
 
-/// Textures about to be brought up to date (title memory start, bytes;
-/// from `texture::refresh_all`): counted, then the gate as before.
-pub(crate) fn before_refresh(ranges: impl Iterator<Item = (usize, usize)> + Clone) {
+/// Textures about to be brought up to date (each with its title memory
+/// start and bytes; from `texture::refresh_all`): counted; with the rule, one
+/// whose every flight met could go ahead does not wait (kept to check at
+/// their landings); else the gate as before.
+pub(crate) fn before_refresh<'a, T: Stale + 'static>(work: impl Iterator<Item = (&'a Arc<T>, (usize, usize))> + Clone) {
+    let ranges = work.clone().map(|(_, r)| r);
     if super::verifying() {
         verify_refresh(ranges.clone());
     } else if super::on() && super::in_air() {
+        let ahead = switch();
         let v = {
             let l = line();
             let mut v = Verdict::default();
-            for (at, n) in ranges.clone() {
+            for (texture, (at, n)) in work {
                 let r = (at, at.saturating_add(n));
+                let mut weak: Option<Weak<dyn Stale>> = None;
                 for f in &l.flights {
                     if let Some(c) = class(f, r.0, r.1) {
-                        v.add(f.seq, c, r);
+                        let first = weak.is_none();
+                        let w = weak.get_or_insert_with(|| Arc::downgrade(texture) as Weak<dyn Stale>);
+                        v.add(f.seq, c, r, first, ahead.then_some(&*w));
                     }
                 }
             }
             v
         };
+        let textures = v.ranges.len() as u64;
         if v.count(0) {
-            COUNTS[0][OFF].fetch_add(1, Relaxed);
+            if !ahead {
+                COUNTS[0][OFF].fetch_add(1, Relaxed);
+            } else if keep(0, v) {
+                COUNTS[0][GONE].fetch_add(1, Relaxed);
+                COUNTS[0][TEXTURES].fetch_add(textures, Relaxed);
+                return;
+            }
         }
     }
     lander::textures(ranges);
@@ -208,9 +279,10 @@ fn verify_refresh(ranges: impl Iterator<Item = (usize, usize)>) {
         let mut v = Verdict::default();
         for (at, n) in ranges {
             let r = (at, at.saturating_add(n));
+            let mut first = true;
             for p in &given.given {
                 if let Some(c) = class_planned(p, r.0, r.1) {
-                    v.add(p.value, c, r);
+                    v.add(p.value, c, r, std::mem::take(&mut first), None);
                 }
             }
         }
@@ -226,8 +298,9 @@ fn verify_refresh(ranges: impl Iterator<Item = (usize, usize)>) {
 /// Tests the kept refreshes of flight `of` (mode `mode`) against its exact
 /// write set `exact` (joined): a range it touches would be done again
 /// (counted, with its pages); the rest was exact. Those of flights before
-/// `of` (never paired) are dropped. The ranges touched, for the caller.
-fn check(mode: usize, of: u64, exact: &[(usize, usize)]) -> Vec<(usize, usize)> {
+/// `of` (never paired) are dropped. The parts touched with their textures
+/// (`=2`), for the caller.
+fn check(mode: usize, of: u64, exact: &[(usize, usize)]) -> Vec<(Weak<dyn Stale>, usize, usize)> {
     if !ANY[mode].load(Relaxed) {
         return Vec::new();
     }
@@ -240,7 +313,7 @@ fn check(mode: usize, of: u64, exact: &[(usize, usize)]) -> Vec<(usize, usize)> 
         if !had {
             continue;
         }
-        for &(a, b) in &k.ranges {
+        for (i, &(a, b)) in k.ranges.iter().enumerate() {
             COUNTS[mode][CHECKED].fetch_add(1, Relaxed);
             if !touches(exact, a, b) {
                 continue;
@@ -251,13 +324,41 @@ fn check(mode: usize, of: u64, exact: &[(usize, usize)]) -> Vec<(usize, usize)> 
             for &(x, y) in exact[at..].iter().take_while(|r| r.0 < b) {
                 let (x, y) = (x.max(a), y.min(b));
                 COUNTS[mode][PAGES].fetch_add((y.div_ceil(page) - x / page) as u64, Relaxed);
-                touched.push((x, y));
+                if let Some(t) = k.textures.get(i) {
+                    touched.push((t.clone(), x, y));
+                }
             }
         }
     }
     kept.retain(|k| !k.of.is_empty());
     ANY[mode].store(!kept.is_empty(), Relaxed);
     touched
+}
+
+/// `=2`, from `memory::bind`'s work for after (a landing, on the relay's
+/// thread): pages its title-memory programs wrote back into title memory.
+pub(crate) fn by_table(pages: impl Iterator<Item = usize>) {
+    if ANY[0].load(Relaxed) {
+        BY_TABLE.lock().unwrap_or_else(|e| e.into_inner()).extend(pages);
+    }
+}
+
+/// `=2`, from `relay::tell` and `relay::land`: flight `seq` has landed (its
+/// bytes are in title memory, the Signals behind it not told yet). The
+/// refreshes kept that met it are tested against its exact write set; a
+/// texture whose range it touched is made stale there.
+pub(super) fn landed(seq: u64) {
+    if !ANY[0].load(Relaxed) {
+        return;
+    }
+    let page = crate::watch::PAGE;
+    let mut exact = line().flights.iter().find(|f| f.seq == seq).map(|f| f.written.clone()).unwrap_or_default();
+    join(&mut exact, std::mem::take(&mut *BY_TABLE.lock().unwrap_or_else(|e| e.into_inner())).into_iter().map(|p| (p, p + page)));
+    for (texture, from, to) in check(0, seq, &exact) {
+        if let Some(t) = texture.upgrade() {
+            t.stale(from, to);
+        }
+    }
 }
 
 /// `verify2`, from `relay::verify_landed`: submission `value` has landed in
