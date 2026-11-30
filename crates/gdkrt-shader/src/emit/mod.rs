@@ -275,6 +275,8 @@ mod flow_tests;
 #[cfg(test)]
 mod f64_tests;
 #[cfg(test)]
+mod fast_math_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -709,6 +711,35 @@ pub struct Options {
     /// decided). From notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. The
     /// shader cache keys on it. Mac.
     pub shader_clean: u32,
+    /// Exact shortcuts in the float lowering (`lower::fast_math`): a
+    /// minimum or maximum of one value twice, or with a constant that is no
+    /// zero after the flush, leaves out the fix-up for zeros of opposite
+    /// signs, and the other operand's flush where the constant beats every
+    /// denormal; a legacy multiply with a constant whose exponent bits are
+    /// 0 is +0, and a legacy square, or a positive normal constant times a
+    /// value converted from an integer, is the plain product. Results are
+    /// what they are without it, bit for bit. After notmytempo's
+    /// `FAST_MATH` (ryriiiigh, `fork/gdkrt-shader-speed.patch`). The
+    /// shader cache keys on it. Mac.
+    pub fast_math: bool,
+    /// With [`Options::halves_whole_wave`]: a first-lane read under a
+    /// narrowed EXEC is handed over across the halves at one group barrier
+    /// (each half's ballot of EXEC and the value of its own first lane in
+    /// it, `lower::exchange`) instead of two (the ballot, then the chosen
+    /// lane's value), and with one dword a host wave instead of one a
+    /// thread. The same value. After notmytempo's `FAST_EXCHANGE`
+    /// (ryriiiigh, `fork/gdkrt-shader-speed.patch`: the fused pair
+    /// exchange). The shader cache keys on it. Mac.
+    pub halves_fast_first: bool,
+    /// The console's flush of 32-bit denormals (`Lower::ftz`, five
+    /// instructions) is left out where the value cannot be one
+    /// (`lower::fast_math`, "Values known flushed"): the result of a
+    /// minimum, maximum or median (so `v_max3_f32`'s second step, and a
+    /// minimum of a maximum), a result after an output modifier, a flushed
+    /// value clamped, a value converted from an integer; a constant's flush
+    /// is a constant. The same results, bit for bit. Mac (in the spirit of
+    /// notmytempo's `FAST_MATH`). The shader cache keys on it.
+    pub fast_flush: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1248,6 +1279,9 @@ fn emit_form(
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
+            fast_math: options.fast_math,
+            fast_first: options.halves_fast_first,
+            fast_flush: options.fast_flush,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {

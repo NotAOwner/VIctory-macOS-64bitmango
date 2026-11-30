@@ -142,6 +142,9 @@ const EARLY: Mac = Mac {
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
+    fast_math: false,
+    fast_first: false,
+    fast_flush: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -306,6 +309,9 @@ const WRITERS: Mac = Mac {
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
+    fast_math: false,
+    fast_first: false,
+    fast_flush: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

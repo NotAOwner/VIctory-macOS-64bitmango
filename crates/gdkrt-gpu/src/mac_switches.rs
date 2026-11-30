@@ -189,6 +189,64 @@ pub(crate) fn halves_order() -> bool {
     })
 }
 
+/// After notmytempo's `FAST_MATH` (ryriiiigh, `fork/gdkrt-shader-speed.patch`):
+/// whether the float lowering leaves out what a known operand makes
+/// unnecessary (`gdkrt_shader::emit::Options::fast_math`): the signed-zero
+/// fix-up of a minimum or maximum of one value twice or with a constant that
+/// is no zero, the flush of the other operand where that constant beats every
+/// denormal, and the zero tests of a legacy multiply with a constant, of a
+/// square, or of a positive constant times a value converted from an integer.
+/// Only with `FAST_MATH=1`. The same results, bit for bit.
+pub(crate) fn fast_math() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("FAST_MATH").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "FAST_MATH=1: minimum, maximum and legacy multiply leave out the fix-ups a known operand makes unnecessary"
+            );
+        }
+        on
+    })
+}
+
+/// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/gdkrt-shader-speed.patch`,
+/// the fused pair exchange): whether, with `HALVES_WHOLE_WAVE=1`, a
+/// first-lane read under a narrowed EXEC is handed over across the 32-lane
+/// halves at one group barrier, each half's ballot and its own first lane's
+/// value together, instead of two (`gdkrt_shader::emit::Options::halves_fast_first`).
+/// Only with `HALVES_FAST_FIRST=1`. The same value.
+pub(crate) fn fast_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HALVES_FAST_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HALVES_FAST_FIRST=1: a first-lane read under a narrowed EXEC is handed over across the halves at one barrier"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the console's flush of 32-bit denormals is left out where the
+/// value cannot be one (`gdkrt_shader::emit::Options::fast_flush`): the
+/// result of a minimum, maximum or median, after an output modifier, a
+/// flushed value clamped, a converted integer, a constant. Only with
+/// `FAST_FLUSH=1`. The same results, bit for bit.
+pub(crate) fn fast_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("FAST_FLUSH").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "FAST_FLUSH=1: values that cannot be denormals are not flushed again"
+            );
+        }
+        on
+    })
+}
+
 /// From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254

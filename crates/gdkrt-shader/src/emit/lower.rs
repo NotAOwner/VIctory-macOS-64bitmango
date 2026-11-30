@@ -29,6 +29,7 @@ mod pages;
 mod exchange;
 mod f64_cvt;
 mod f64_sum;
+mod fast_math;
 mod halves;
 mod known;
 pub(crate) mod lds_order;
@@ -348,6 +349,9 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// Float constants and values from integers the lowering made
+    /// ([`Mac::fast_math`]).
+    known: fast_math::Known,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -624,7 +628,12 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         _ => return false,
     };
     ops.into_iter().any(|op| match *op {
-        Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
+        // A pair may hold a number in its low word and a lane mask in its
+        // high word (the low word of a compare's result overwritten), so
+        // each word it reads is looked at.
+        Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
+            .filter_map(|d| code.checked_add(d))
+            .any(|r| i.read(Reg::S(r)).is_some_and(is_mask)),
         _ => false,
     })
 }
@@ -966,6 +975,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            known: Default::default(),
             low16: Map::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -2616,7 +2626,9 @@ impl<'a> Lower<'a> {
     }
 
     fn as_float(&mut self, x: V) -> V {
-        self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32)
+        let f = self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32);
+        self.note_float_const(x, f);
+        f
     }
 
     fn as_int(&mut self, f: V) -> V {
@@ -2802,6 +2814,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(r) = self.ftz_known(f) {
+            return r;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -2813,7 +2828,9 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.note_flushed(r);
+        r
     }
 
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
@@ -2821,8 +2838,15 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let r = match self.max_min_known(max, a, b) {
+            Some(r) => r,
+            None => {
+                let (a, b) = (self.ftz(a), self.ftz(b));
+                self.max_min_flushed(max, a, b)
+            }
+        };
+        self.note_flushed(r);
+        r
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -3078,7 +3102,9 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let r = self.s.m.select(c, nan, least, median);
+        self.note_flushed(r);
+        r
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -3159,6 +3185,9 @@ impl<'a> Lower<'a> {
     /// as zero, so the test is on the exponent bits rather than a float
     /// compare (whose result would depend on the host's denormal mode).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(r) = self.legacy_mul_known(a, b) {
+            return r;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let exp = self.s.m.i32(0x7F80_0000);
@@ -3487,10 +3516,11 @@ impl<'a> Lower<'a> {
                 let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
                 let x = self.s.m.select(c, tiny, zero, x);
                 f = self.as_float(x);
+                self.note_flushed(f);
             }
         }
         if v.clamp {
-            f = self.unary(7, f);
+            f = self.saturate_known(f);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -6917,7 +6947,9 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let a = f(self, 0)?;
+                // Mac (`fast_math`): one operand twice is one value.
+                let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -6936,7 +6968,8 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let a = f(self, 0)?;
+                let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
                 };
@@ -6962,7 +6995,9 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let a = f(self, 0)?;
+                let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
+                let cc = f(self, 2)?;
                 let m = if name == "v_mad_legacy_f32" {
                     self.legacy_mul(a, bb)
                 } else {
@@ -7069,6 +7104,7 @@ impl<'a> Lower<'a> {
                 let lo = self.s.m.cast(c, Cast::SiToFp, lo, self.s.t.f32);
                 let scale = self.s.m.f32(65_536.0f32.to_bits());
                 let r = self.fmad(hi, scale, lo);
+                self.note_from_int(r);
                 float(self, r)
             }
             "v_cvt_f32_i32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
@@ -7086,6 +7122,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                self.note_from_int(r);
                 float(self, r)
             }
             "v_cvt_off_f32_i4" => {

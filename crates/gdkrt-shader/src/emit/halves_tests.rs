@@ -250,6 +250,23 @@ fn the_test_programs_are_what_their_comments_say() {
             &["s_ff1_i32_b64 s12, exec", "v_mov_b32 v1, s12"],
         ),
         (
+            one_word_of_lane_mask(MaskWord::High),
+            &[
+                "v_and_b32 v3, 63, v0",
+                "v_cmp_eq_u32 s[8:9], v3, 40",
+                "s_mov_b32 s8, lit(0x00000100)",
+                "s_bitcmp1_b64 s[8:9], 40",
+                "s_cselect_b32 s12, 1, 0",
+                "s_bitcmp1_b64 s[8:9], 8",
+                "v_mov_b32 v6, s13",
+                "buffer_store_dword v6, v16, s[40:43], 0 offen offset:4",
+            ],
+        ),
+        (
+            one_word_of_lane_mask(MaskWord::Low),
+            &["v_cmp_eq_u32 s[8:9], v3, 8", "s_mov_b32 s9, lit(0x00000100)"],
+        ),
+        (
             lanes_below(100),
             &[
                 "v_cmp_gt_u32 vcc, lit(0x00000064), v0",
@@ -1504,4 +1521,93 @@ fn the_permlanex16_model_follows_the_instruction() {
     assert_eq!(permlanex16_console(16)[0], 15);
     assert_eq!(permlanex16_console(32)[0], 63);
     assert_eq!(permlanex16_console(48)[0], 47);
+}
+
+/// Which dword of a compare's lane mask `s[8:9]` stays a mask when a bit
+/// test reads the pair as a number; the other is overwritten with 0x100
+/// (bit 8 set). From mac #805 (GDemay).
+#[derive(Clone, Copy, Debug)]
+enum MaskWord {
+    Low,
+    High,
+    Neither,
+}
+
+/// Per thread at `l * 32`: bit 40 and bit 8 of `s[8:9]` as 1 or 0, after
+/// `v_cmp_eq_u32 s[8:9], lane, 8` (or 40 for `High` and `Neither`) and the
+/// overwrites [`MaskWord`] names. The console: bit 8 is always set (the
+/// mask's lane 8 or the number); bit 40 is set unless only the high word is
+/// the mask and the wave has no lane 40.
+fn one_word_of_lane_mask(word: MaskWord) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x3606_00BF, // v_and_b32 v3, 63, v0: the console lane
+        0xD4C2_0008,
+        match word {
+            MaskWord::Low => 0x0001_1103, // v_cmp_eq_u32 s[8:9], v3, 8
+            _ => 0x0001_5103,             // v_cmp_eq_u32 s[8:9], v3, 40
+        },
+    ]);
+    if !matches!(word, MaskWord::Low) {
+        w.extend([0xBE88_03FF, 0x100]); // s_mov_b32 s8, 0x100
+    }
+    if !matches!(word, MaskWord::High) {
+        w.extend([0xBE89_03FF, 0x100]); // s_mov_b32 s9, 0x100
+    }
+    w.extend([
+        0xBF0F_A808, // s_bitcmp1_b64 s[8:9], 40
+        0x850C_8081, // s_cselect_b32 s12, 1, 0
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0xBF0F_8808, // s_bitcmp1_b64 s[8:9], 8
+        0x850D_8081, // s_cselect_b32 s13, 1, 0
+        0x7E0C_020D, // v_mov_b32 v6, s13
+    ]);
+    w.extend(store(2, 0));
+    w.extend(store(6, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// A mask in either word of the pair a bit test reads makes the program
+/// need console lanes (halves on a 32-lane host); a pair of two numbers
+/// does not.
+#[test]
+fn one_word_of_lane_mask_used_as_a_number_needs_console_lanes() {
+    for (word, wave) in [
+        (MaskWord::Low, Some(32)),
+        (MaskWord::Neither, None),
+        (MaskWord::High, Some(32)),
+    ] {
+        let n = native(&one_word_of_lane_mask(word), true, 96, 0);
+        let l = lowered_with(&n, true, true).expect("lowers");
+        assert_eq!(l.wave_size, wave, "{word:?}");
+    }
+}
+
+/// Every hardware adapter gives the console's bits for each word and for
+/// groups of whole and partial console waves.
+#[test]
+fn one_word_of_lane_mask_reads_as_the_console_on_every_gpu() {
+    let mut failed = Vec::new();
+    for word in [MaskWord::Low, MaskWord::Neither, MaskWord::High] {
+        for threads in [32, 64, 96, 105, 128] {
+            let want: Vec<u32> = (0..threads)
+                .flat_map(|l: u32| {
+                    let base = l & !63;
+                    let high = !matches!(word, MaskWord::High) || base + 40 < threads;
+                    [u32::from(high), 1]
+                })
+                .collect();
+            failed.extend(differences_with(
+                &one_word_of_lane_mask(word),
+                threads,
+                2,
+                &want,
+                0,
+                true,
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

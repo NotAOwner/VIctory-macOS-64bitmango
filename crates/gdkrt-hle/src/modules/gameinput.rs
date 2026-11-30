@@ -252,7 +252,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, one_pad: bool) -> Device {
         let mut id = [0; 32];
         id[..7].copy_from_slice(b"gdkrt");
         id[31] = index as u8 + 1;
@@ -262,7 +262,12 @@ impl Device {
             root_id: id,
             supported_input: kind(index),
             // Low and high frequency.
-            rumble_motors: if index < PADS { 0x3 } else { 0 },
+            // macOS port: the one pad's too (`ONE_PAD`).
+            rumble_motors: if index < PADS || one_pad && index == FALLBACK {
+                0x3
+            } else {
+                0
+            },
             ..Default::default()
         };
         Device {
@@ -397,6 +402,8 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// macOS port: the title sees one pad (`ONE_PAD`, gameinput_mac.rs).
+    one_pad: bool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -416,14 +423,15 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
+    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, one_pad)),
             source: Mutex::new(source),
+            one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
                 seen_input: [false; PADS],
@@ -446,7 +454,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+        let hub = Hub::new(source, mac::one_pad_from_env());
         hub.state().mac = mac::Mac::from_env();
         hub.poll();
         std::thread::spawn(move || {
@@ -473,7 +481,9 @@ impl Hub {
             let scripted: [KeyState; 0] = [];
             (pads, source.keys(), scripted)
         };
-        let events = self.state().poll(&self.devices, pads, keys, &scripted);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
         self.deliver(events);
     }
 
@@ -516,6 +526,7 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
+        one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
@@ -535,6 +546,9 @@ impl State {
             self.seen_input[slot].then_some(pad)
         });
         self.mac.dead_zones(&mut pads);
+        if one_pad {
+            return self.poll_one_pad(devices, pads, keys, scripted, now, events);
+        }
         #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
         #[cfg(not(any(test, feature = "diagnostics")))]
@@ -560,6 +574,39 @@ impl State {
             now,
             &mut events,
         );
+        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        events
+    }
+
+    /// macOS port: [`State::poll`] with `ONE_PAD` (gameinput_mac.rs):
+    /// the host slots stay empty and the keyboard's stand-in, always there,
+    /// takes the keys, scripted keys and every host pad.
+    fn poll_one_pad(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        scripted: &[KeyState],
+        now: u64,
+        mut events: Vec<Event>,
+    ) -> Vec<Event> {
+        for slot in 0..PADS {
+            let _ = self.mac.latch(slot, None, now);
+            self.update(devices, slot, None, now, &mut events);
+        }
+        let base = fallback(&keys);
+        #[cfg(any(test, feature = "diagnostics"))]
+        let base = if scripted.is_empty() {
+            base
+        } else {
+            merge_pad(base, fallback(scripted))
+        };
+        #[cfg(not(any(test, feature = "diagnostics")))]
+        let _ = scripted;
+        let pad = self
+            .mac
+            .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
+        self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -1038,7 +1085,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    // macOS port: the one pad is every host pad (`ONE_PAD`).
+    let one_pad = device.hub().one_pad && device.index == FALLBACK;
+    if device.index >= PADS && !one_pad {
         return;
     }
     let [low, high, ..] = if params.is_null() {
@@ -1048,7 +1097,21 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    lock(&device.hub().source).rumble(device.index, speed(low), speed(high));
+    // The host pads the one pad takes in (asking the host again here would
+    // move the pad watchdog's and watch's counts).
+    let hosts = if one_pad {
+        device.hub().state().seen_input
+    } else {
+        [false; PADS]
+    };
+    let mut source = lock(&device.hub().source);
+    if one_pad {
+        for slot in (0..PADS).filter(|&slot| hosts[slot]) {
+            source.rumble(slot, speed(low), speed(high));
+        }
+    } else {
+        source.rumble(device.index, speed(low), speed(high));
+    }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
@@ -1492,8 +1555,12 @@ mod tests {
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        fake_with(false)
+    }
+
+    fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))));
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
     }
@@ -1614,6 +1681,65 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    /// `ONE_PAD` (from trustno1 e878a2dd1): a host pad switched on
+    /// feeds the stand-in beside the keyboard and the scripted keys, takes
+    /// its rumble, and no device comes or goes.
+    #[test]
+    fn a_host_pad_feeds_the_one_pad_which_never_goes() {
+        let (hub, host) = fake_with(true);
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        let one = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            Value::Keys(_) => unreachable!(),
+        };
+        host.lock().unwrap().keys = vec![key(b'D')];
+        hub.poll();
+        assert_eq!(one(hub).left_x, 1.0);
+        host.lock().unwrap().pads[2] = Some(PadState {
+            buttons: A,
+            left_y: -0.5,
+            ..Default::default()
+        });
+        host.lock().unwrap().scripted = vec![key(b'X')];
+        hub.poll();
+        let p = one(hub);
+        assert_eq!((p.buttons, p.left_x, p.left_y), (A | X, 1.0, -0.5));
+        assert!(!hub.state().slots[2].connected);
+        assert_eq!(hub.devices[FALLBACK].info.rumble_motors, 0x3);
+        let device: *const Device = &hub.devices[FALLBACK];
+        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+        // And off again.
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[2] = None;
+            h.keys.clear();
+            h.scripted.clear();
+        }
+        hub.poll();
+        assert_eq!(one(hub), PadState::default());
+        assert_eq!(log.lock().unwrap().len(), 1);
+        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble.len(), 1);
+    }
+
+    /// Off (the default), the stand-in has no motors and its rumble goes
+    /// nowhere.
+    #[test]
+    fn without_one_pad_the_stand_in_has_no_rumble() {
+        let (hub, host) = fake();
+        assert_eq!(hub.devices[FALLBACK].info.rumble_motors, 0);
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        set_rumble(&hub.devices[FALLBACK], &[1.0, 0.0, 0.0, 0.0]);
+        assert!(host.lock().unwrap().rumble.is_empty());
     }
 
     #[test]

@@ -224,6 +224,23 @@ pub(crate) struct Mac {
     /// every lane of the group runs together ([`super::uav_order`],
     /// `emit::Options::halves_order`; from trustno1 #2421).
     pub halves_order: bool,
+    /// Exact shortcuts in the float lowering where an operand is known: a
+    /// minimum or maximum without the signed-zero fix-up (and the flush)
+    /// that cannot change it, a legacy multiply without the zero tests
+    /// ([`super::fast_math`], `emit::Options::fast_math`; after
+    /// notmytempo's `FAST_MATH`).
+    pub fast_math: bool,
+    /// With [`Mac::whole_wave`]: a first-lane read under a narrowed EXEC
+    /// is handed over at one barrier, each half's ballot and its own first
+    /// lane's value together, instead of the ballot and then the lane
+    /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`;
+    /// after notmytempo's `FAST_EXCHANGE`).
+    pub fast_first: bool,
+    /// The flush of a value that is no denormal is left out: a minimum,
+    /// maximum or median, a value after the output modifier, a flushed
+    /// value clamped, a converted integer, a constant ([`super::fast_math`],
+    /// "Values known flushed"; `emit::Options::fast_flush`).
+    pub fast_flush: bool,
 }
 
 thread_local! {

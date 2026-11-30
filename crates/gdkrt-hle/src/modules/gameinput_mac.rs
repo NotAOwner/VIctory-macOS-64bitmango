@@ -75,6 +75,14 @@
 //! a report; `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0` in the environment beats
 //! Wine's hint (`SDL_hints.c:58`) and keeps a pad switched on afresh out of
 //! that mode (a pad already in it stays there until switched off).
+//!
+//! `ONE_PAD=1` (from trustno1 e878a2dd1): the title sees one pad that
+//! is always there, the keyboard's stand-in, fed by the keyboard, the scripted
+//! keys and every host pad: the buttons of all, and of each stick axis and
+//! trigger the one pushed furthest. The host slots stay empty. The title keeps
+//! to the pad it started with: when a host pad came on (SDL) the stand-in went
+//! and the title showed "CONTROLLER DISCONNECTED" until the pad was off again
+//! (queue89, 4:21 into the run). The title's rumble goes to every host pad.
 
 use super::{FALLBACK, PADS, PadState};
 
@@ -1000,6 +1008,37 @@ impl Mac {
     }
 }
 
+/// Whether the title sees one pad (`ONE_PAD=1`); see the module notes.
+pub(super) fn one_pad_from_env() -> bool {
+    let on = std::env::var("ONE_PAD").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+    if on {
+        tracing::info!(
+            "one pad: the title sees one pad, fed by the keyboard and every host pad (ONE_PAD)"
+        );
+    }
+    on
+}
+
+/// Two pads as one: buttons of both, and of each axis and trigger the one
+/// pushed further.
+pub(super) fn merged(a: PadState, b: PadState) -> PadState {
+    let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
+    PadState {
+        buttons: a.buttons | b.buttons,
+        left_trigger: further(a.left_trigger, b.left_trigger),
+        right_trigger: further(a.right_trigger, b.right_trigger),
+        left_x: further(a.left_x, b.left_x),
+        left_y: further(a.left_y, b.left_y),
+        right_x: further(a.right_x, b.right_x),
+        right_y: further(a.right_y, b.right_y),
+    }
+}
+
+/// The one pad: `base` (the keyboard's stand-in) and every host pad.
+pub(super) fn one_pad(base: PadState, pads: &[Option<PadState>; PADS]) -> PadState {
+    pads.iter().flatten().fold(base, |all, &pad| merged(all, pad))
+}
+
 #[cfg(test)]
 pub(super) fn latch_for_tests(hold: u64) -> Mac {
     Mac {
@@ -1013,6 +1052,48 @@ mod tests {
     use super::*;
 
     const A: u32 = 4;
+
+    #[test]
+    fn one_pad_takes_every_button_and_the_furthest_axis() {
+        let keys = PadState {
+            buttons: A,
+            left_x: 1.0,
+            ..Default::default()
+        };
+        let mut pads = [None; PADS];
+        assert_eq!(one_pad(keys, &pads), keys);
+        pads[2] = Some(PadState {
+            buttons: 0x8,
+            left_x: -0.5,
+            left_y: -0.75,
+            right_trigger: 0.5,
+            ..Default::default()
+        });
+        pads[3] = Some(PadState {
+            left_y: 0.25,
+            right_trigger: 0.75,
+            right_x: -0.125,
+            ..Default::default()
+        });
+        let one = one_pad(keys, &pads);
+        assert_eq!(one.buttons, A | 0x8);
+        // The keyboard's full push beats the pad's half push the other way.
+        assert_eq!(one.left_x, 1.0);
+        assert_eq!(one.left_y, -0.75);
+        assert_eq!(one.right_trigger, 0.75);
+        assert_eq!(one.right_x, -0.125);
+        assert_eq!(one.left_trigger, 0.0);
+        // A tie keeps the first.
+        let a = PadState {
+            left_x: 0.5,
+            ..Default::default()
+        };
+        let b = PadState {
+            left_x: -0.5,
+            ..Default::default()
+        };
+        assert_eq!(merged(a, b).left_x, 0.5);
+    }
 
     fn pad(buttons: u32, left_trigger: f32) -> Option<PadState> {
         Some(PadState {

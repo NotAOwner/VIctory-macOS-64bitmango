@@ -37,6 +37,9 @@ const ORDER: Mac = Mac {
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
+    fast_math: false,
+    fast_first: false,
+    fast_flush: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

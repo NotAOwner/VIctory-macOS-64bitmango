@@ -463,3 +463,174 @@ fn shader_clean_scan() {
         }
     }
 }
+
+/// notmytempo's shader speed-ups as ported (`Options::fast_math`,
+/// `fast_flush`, `halves_fast_first`) over every recorded program: per
+/// switch, which translations change, the DXIL bytes saved, and whether any
+/// translation is now refused (none should be). Run on four threads (each
+/// lowering's thread-local state stays on its thread). One line per changed
+/// program to `CAPTURE_SCAN_OUT`. Usage as [`capture_scan`], with
+/// `capture_scan::fast_scan`; `CAPTURE_SCAN_EVERY=n` takes every n-th file.
+#[test]
+#[ignore]
+fn fast_scan() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::env::var("CAPTURE_SCAN_OUT").unwrap();
+    let every: usize = std::env::var("CAPTURE_SCAN_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    files.sort();
+    let files: Vec<_> = files.into_iter().step_by(every.max(1)).collect();
+    type Switch = (&'static str, fn(crate::emit::Options) -> crate::emit::Options);
+    const SWITCHES: [Switch; 4] = [
+        ("FAST_MATH=1", |o| crate::emit::Options { fast_math: true, ..o }),
+        ("FAST_FLUSH=1", |o| crate::emit::Options { fast_flush: true, ..o }),
+        ("HALVES_FAST_FIRST=1", |o| crate::emit::Options { halves_fast_first: true, ..o }),
+        ("all three", |o| crate::emit::Options {
+            fast_math: true,
+            fast_flush: true,
+            halves_fast_first: true,
+            ..o
+        }),
+    ];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let lines = std::sync::Mutex::new(Vec::<String>::new());
+    // per switch: (changed, bytes before, bytes after, now refused); and per
+    // stage of the changed ones
+    let tally = std::sync::Mutex::new((BTreeMap::<String, (usize, i64, i64, usize)>::new(), 0usize, 0usize));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(path) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let hash = path.file_stem().unwrap().to_string_lossy().to_string();
+                    let bytes = std::fs::read(path).unwrap();
+                    let run = run_options(&hash);
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        let base = crate::emit::translate_with(&bytes, run);
+                        let with: Vec<_> = SWITCHES
+                            .iter()
+                            .map(|(_, on)| crate::emit::translate_with(&bytes, on(run)))
+                            .collect();
+                        (base, with)
+                    }));
+                    let mut t = tally.lock().unwrap();
+                    t.1 += 1;
+                    let Ok((base, with)) = r else {
+                        t.2 += 1;
+                        continue;
+                    };
+                    let mut line = Vec::new();
+                    for ((name, _), w) in SWITCHES.iter().zip(&with) {
+                        let e = t.0.entry((*name).to_string()).or_default();
+                        match (&base, w) {
+                            (Ok(a), Ok(b)) if a.dxil != b.dxil => {
+                                e.0 += 1;
+                                e.1 += a.dxil.len() as i64;
+                                e.2 += b.dxil.len() as i64;
+                                line.push(format!("{name}:{:?}:{}->{}", a.stage, a.dxil.len(), b.dxil.len()));
+                                let k = format!("{name} changed, {:?}", a.stage);
+                                t.0.entry(k).or_default().0 += 1;
+                            }
+                            (Ok(_), Err(_)) => {
+                                e.3 += 1;
+                                line.push(format!("{name}:now_refused"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if base.is_ok() {
+                        t.0.entry("translated".into()).or_default().0 += 1;
+                    }
+                    drop(t);
+                    if !line.is_empty() {
+                        lines.lock().unwrap().push(format!("{hash} {}", line.join(" ")));
+                    }
+                }
+            });
+        }
+    });
+    let mut per = std::fs::File::create(&out).unwrap();
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    for l in &lines {
+        writeln!(per, "{l}").unwrap();
+    }
+    let (t, n, panicked) = tally.into_inner().unwrap();
+    println!("containers {n} panicked {panicked}");
+    for (what, (changed, before, after, refused)) in &t {
+        if *before > 0 {
+            println!(
+                "{what}: changed {changed}, DXIL {before} -> {after} bytes ({:+.2}%), now refused {refused}",
+                100.0 * (*after - *before) as f64 / *before as f64
+            );
+        } else {
+            println!("{what}: {changed} (now refused {refused})");
+        }
+    }
+}
+
+/// mac #805 (GDemay): a lane mask in the high word of a scalar pair read as a
+/// number. One line per recorded wave64 compute program to
+/// `CAPTURE_SCAN_OUT`: its hash, group size, and a hash of its translation
+/// under [`run_options`] (or the refusal), so that two builds' outputs diff
+/// into the programs a translator change touches. Usage as [`capture_scan`],
+/// with `capture_scan::translation_hashes`.
+#[test]
+#[ignore]
+fn translation_hashes() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::env::var("CAPTURE_SCAN_OUT").unwrap();
+    let mut per = std::fs::File::create(&out).unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    files.sort();
+    let (mut programs, mut refused) = (0usize, 0usize);
+    for path in &files {
+        let hash = path.file_stem().unwrap().to_string_lossy().to_string();
+        let bytes = std::fs::read(path).unwrap();
+        let wave64_cs = || {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let native = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| {
+                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+            })?;
+            match native.io {
+                crate::native::StageIo::Cs(cs) if native.wave64 => {
+                    Some(cs.threads.iter().product::<u32>())
+                }
+                _ => None,
+            }
+        };
+        let Some(threads) = wave64_cs() else {
+            continue;
+        };
+        programs += 1;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            match crate::emit::translate_with(&bytes, run_options(&hash)) {
+                Ok(s) => {
+                    let mut h = DefaultHasher::new();
+                    s.dxil.hash(&mut h);
+                    format!("{:016x}", h.finish())
+                }
+                Err(e) => format!("refused: {e}"),
+            }
+        }));
+        let what = r.unwrap_or_else(|_| "panicked".into());
+        if what.starts_with("refused") {
+            refused += 1;
+        }
+        writeln!(per, "{hash} threads={threads} {what}").unwrap();
+    }
+    println!("containers {} wave64 compute {programs} refused {refused}", files.len());
+}
