@@ -547,7 +547,7 @@ impl Lower<'_> {
                 }
                 let h = typed_h.ok_or("a typed buffer store")?;
                 let element = index.unwrap_or(self.s.m.i32(0));
-                let (byte, bytes) = if self.x.view_marks {
+                let (byte, bytes) = if self.write_marks() {
                     let at = self
                         .s
                         .view_index
@@ -642,7 +642,7 @@ impl Lower<'_> {
                 }
                 // The element's size is the view's stride, not always 16. It
                 // is needed at run time only for the write marks.
-                (byte, bytes) = if self.x.view_marks {
+                (byte, bytes) = if self.write_marks() {
                     let at = self
                         .s
                         .view_index

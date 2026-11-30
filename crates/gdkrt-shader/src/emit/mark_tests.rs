@@ -52,6 +52,16 @@ fn lower(
     used: Vec<UsedResource>,
     view_marks: bool,
 ) -> lower::Lowered {
+    lower_mac(words, layout, used, view_marks, Default::default())
+}
+
+fn lower_mac(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    view_marks: bool,
+    mac: lower::Mac,
+) -> lower::Lowered {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -80,7 +90,7 @@ fn lower(
         mesh_stride: 0,
         atomic_locks: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         atomic_lock_rounds: false,
         atomic_umax: false,
         bias_as_gradients: false,
@@ -118,6 +128,11 @@ fn title_stores(stores: u32) -> Shape {
 /// A program that stores `stores` dwords through the buffer view in a
 /// table: a heap view with write marks.
 fn view_stores(stores: u32) -> Shape {
+    view_stores_mac(stores, Default::default()).shape
+}
+
+/// [`view_stores`] with the Mac line's settings `mac`.
+fn view_stores_mac(stores: u32, mac: lower::Mac) -> lower::Lowered {
     let mut w = vec![s_mov_b32(5, ZERO as u8)];
     w.extend(s_load(2, 8, 4, 0));
     w.push(S_WAITCNT_ALL);
@@ -140,9 +155,7 @@ fn view_stores(stores: u32) -> Shape {
         param(RootType::Constants, 0, 4, 0),
         param(RootType::Table, 4, 1, 1),
     ];
-    let l = lower(&w, layout, vec![uav], true);
-    assert!(l.view_marks || stores == 0);
-    l.shape
+    lower_mac(&w, layout, vec![uav], true, mac)
 }
 
 /// A store to title memory sets its page's bit where a load finds it clear,
@@ -169,4 +182,17 @@ fn view_stores_read_their_marks_once() {
     assert_eq!(two.branches - one.branches, 2, "{one:?} {two:?}");
     assert_eq!(two.atomics.len() - one.atomics.len(), 2, "{one:?} {two:?}");
     assert!(two.atomics.iter().all(|&b| b != 0), "{two:?}");
+}
+
+/// Mac (prep115): without write marks (`Options::no_write_marks`) a store
+/// through a buffer view binds no bitmap and has no atomic; without read
+/// marks it keeps its write marks.
+#[test]
+fn view_stores_mark_nothing_without_write_marks() {
+    let marked = view_stores_mac(2, Default::default());
+    assert!(marked.view_marks && marked.shape.atomics.len() == 4, "{:?}", marked.shape);
+    let none = view_stores_mac(2, lower::Mac { no_write_marks: true, ..Default::default() });
+    assert!(!none.view_marks && none.shape.atomics.is_empty(), "{:?}", none.shape);
+    let no_read = view_stores_mac(2, lower::Mac { no_read_marks: true, ..Default::default() });
+    assert_eq!(no_read.shape, marked.shape, "read marks are not write marks");
 }

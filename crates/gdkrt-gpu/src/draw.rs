@@ -1055,6 +1055,11 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                // mac (prep115, `READ_MARKS=host`): the read marks
+                // left to the host, from the user data the shader gets.
+                if !t.host.host_reads.is_empty() {
+                    list.note_host_reads(&t.host.host_reads, &values);
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -1063,6 +1068,9 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+            } else if !t.host.host_reads.is_empty() {
+                // mac (prep115): marks of constant indices alone.
+                list.note_host_reads(&t.host.host_reads, &[]);
             }
             for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
                 for &(slot, param) in views {

@@ -189,6 +189,7 @@ fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

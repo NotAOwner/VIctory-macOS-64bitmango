@@ -146,6 +146,7 @@ fn shader() -> HostShader {
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
+        host_reads: Vec::new(),
     }
 }
 

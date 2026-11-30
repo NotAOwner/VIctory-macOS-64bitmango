@@ -104,8 +104,11 @@ pub(crate) struct Lowered {
     pub heap: bool,
     pub heap_writes: bool,
     /// Marks the pages it writes through buffer views (`emit`, "Write
-    /// marks").
+    /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
     pub view_marks: bool,
+    /// Mac (prep115): the read marks left to the host
+    /// (`HostShader::host_reads`).
+    pub host_reads: Vec<Vec<u32>>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -226,6 +229,20 @@ thread_local! {
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests (mac, the marks census): the read marks this thread's
+    /// translations wrote, by what their heap index is made of
+    /// ([`super::bitcode::MadeOf`], in its order), then the write marks.
+    /// Counted per lowering attempt; [`take_mark_sites`] clears them.
+    pub(crate) static MARK_SITES: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
+    /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
+    /// other kinds shown so far on this thread.
+    pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests (mac): [`MARK_SITES`] since the last call, cleared.
+#[cfg(test)]
+pub(crate) fn take_mark_sites() -> [u32; 5] {
+    MARK_SITES.with(|m| m.replace([0; 5]))
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -245,6 +262,9 @@ pub(crate) fn lower_pruned(
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
         #[cfg(test)]
         let kept = fresh.as_ref().unwrap_or(&kept);
+        // Tests: the marks census counts the last attempt's marks.
+        #[cfg(test)]
+        MARK_SITES.set([0; 5]);
         match Lower::new(parts, &bad, keep, &kept).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -1848,6 +1868,7 @@ impl<'a> Lower<'a> {
             heap: self.heap[0],
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
+            host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -5319,6 +5340,20 @@ impl<'a> Lower<'a> {
         (self.as_int(a), self.as_int(b))
     }
 
+    /// Whether stores and atomics through heap buffer views set write marks
+    /// (module notes, "Write marks"): [`Parts::view_marks`] without
+    /// [`Mac::no_write_marks`].
+    pub(crate) fn write_marks(&self) -> bool {
+        self.x.view_marks && !self.x.mac.no_write_marks
+    }
+
+    /// Whether image reads of texture views taken from the heap set read
+    /// marks (module notes, "Read marks"): [`Parts::view_marks`] without
+    /// [`Mac::no_read_marks`].
+    pub(crate) fn read_marks(&self) -> bool {
+        self.x.view_marks && !self.x.mac.no_read_marks
+    }
+
     /// Marks the pages a write of `bytes` bytes at byte `x` of the unordered
     /// buffer view `h` touches, in the lanes `guard` lets through (module
     /// notes, "Write marks"): the bits of its first and last byte, set only
@@ -5326,12 +5361,18 @@ impl<'a> Lower<'a> {
     /// nearly always do). Nothing for handles that are no heap view, or
     /// without [`Parts::view_marks`].
     fn mark_view_write(&mut self, h: V, x: V, bytes: V, guard: Option<V>) {
-        if !self.x.view_marks {
+        if !self.write_marks() {
             return;
         }
         let Some(&index) = self.s.view_index.get(&h) else {
             return;
         };
+        #[cfg(test)]
+        MARK_SITES.with(|m| {
+            let mut x = m.get();
+            x[4] += 1;
+            m.set(x);
+        });
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let table = self.s.view_marks_handle();
         let c = self.cur;
@@ -9237,14 +9278,45 @@ impl<'a> Lower<'a> {
     /// "Read marks") where it is still clear. Nothing without
     /// [`Parts::view_marks`].
     fn mark_view_read(&mut self, index: V) {
-        if !self.x.view_marks {
+        if !self.read_marks() {
             return;
+        }
+        #[cfg(test)]
+        {
+            let made = self.s.m.made_of(index, self.user_data) as usize;
+            if made == 3 && MARK_SHOWN.get() < 3 && std::env::var_os("MARKS_CENSUS_SHOW").is_some() {
+                MARK_SHOWN.set(MARK_SHOWN.get() + 1);
+                eprintln!("marks census: other index {}", self.s.m.describe(index, std::env::var("MARKS_CENSUS_SHOW").ok().and_then(|d| d.parse().ok()).unwrap_or(7)));
+            }
+            MARK_SITES.with(|m| {
+                let mut x = m.get();
+                x[made] += 1;
+                m.set(x);
+            });
+        }
+        // Mac (prep115): an index made of user data and constants alone is
+        // left to the host (`HostShader::host_reads`), which works it out
+        // from the user data it binds for each draw; with verify the
+        // shader also marks it, in the bits the host checks them against.
+        let mut first = super::VIEW_READS;
+        if self.x.mac.host_read_marks
+            && let Some(programs) = self.s.m.slot_programs(index, self.user_data)
+        {
+            for p in programs {
+                if !self.s.host_reads.contains(&p) {
+                    self.s.host_reads.push(p);
+                }
+            }
+            if !self.x.mac.read_marks_verify {
+                return;
+            }
+            first = super::VIEW_READS_VERIFY;
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let bitmap = self.s.view_writes_handle();
         let c = self.cur;
         let (base, k5, k2, k31, one, zero) =
-            (k(self, super::VIEW_READS), k(self, 5), k(self, 2), k(self, 31), k(self, 1), k(self, 0));
+            (k(self, first), k(self, 5), k(self, 2), k(self, 31), k(self, 1), k(self, 0));
         let n = self.s.m.bin(c, Bin::Add, index, base);
         let word = self.s.m.bin(c, Bin::LShr, n, k5);
         let word = self.s.m.bin(c, Bin::Shl, word, k2);

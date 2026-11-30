@@ -28,6 +28,23 @@ enum TypeDef {
     Func(Ty, Vec<Ty>),
 }
 
+/// Mac: what a value is made from ([`Module::made_of`]), from the least
+/// to the most the host would need to work it out.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum MadeOf {
+    /// Constants alone.
+    Constants,
+    /// Also the program's user data.
+    UserData,
+    /// Also dwords of title memory the host can name at the draw: of
+    /// constant buffers at constant rows, of root views and heap buffer
+    /// views at offsets (and heap indices) made of these.
+    ConstantBuffer,
+    /// Anything else.
+    Other,
+}
+
 /// A value: a global variable, a function, a module constant, or an
 /// instruction result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -690,6 +707,293 @@ impl Module {
             }
         }
         out
+    }
+
+    /// Mac: what `v` is made from, as far as integer and select arithmetic
+    /// goes (a phi: the most of its incoming values; a loop's phi: other).
+    /// `user` is the constant-buffer handle of the program's user data:
+    /// fields of its `cbufferLoadLegacy` at a constant row are user data
+    /// (the host has them at the draw); fields of another handle's at a
+    /// constant row are of a constant buffer (title memory); anything else
+    /// (other loads, calls, lane values) is other.
+    #[cfg(test)]
+    pub fn made_of(&self, v: V, user: Option<V>) -> MadeOf {
+        self.made_of_in(v, user, &mut HashMap::new())
+    }
+
+    #[cfg(test)]
+    fn made_of_in(&self, v: V, user: Option<V>, known: &mut HashMap<V, MadeOf>) -> MadeOf {
+        let V::Inst(i) = v else {
+            return match v {
+                V::Const(_) => MadeOf::Constants,
+                _ => MadeOf::Other,
+            };
+        };
+        if let Some(&x) = known.get(&v) {
+            return x;
+        }
+        // A cycle (a loop's phi) comes back here as other.
+        known.insert(v, MadeOf::Other);
+        let x = match &self.insts[i as usize].op {
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                self.made_of_in(*a, user, known).max(self.made_of_in(*b, user, known))
+            }
+            Op::Cast(_, a) => self.made_of_in(*a, user, known),
+            Op::Select(c, t, f) => [*c, *t, *f]
+                .into_iter()
+                .map(|x| self.made_of_in(x, user, known))
+                .max()
+                .unwrap_or(MadeOf::Other),
+            Op::Phi(inc) => inc
+                .iter()
+                .map(|&(x, _)| self.made_of_in(x, user, known))
+                .max()
+                .unwrap_or(MadeOf::Other),
+            Op::Extract(agg, _) => match *agg {
+                V::Const(_) => MadeOf::Constants,
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                            && args.len() == 3
+                            && self.int_value(args[2]).is_some() =>
+                    {
+                        if Some(args[1]) == user {
+                            MadeOf::UserData
+                        } else {
+                            MadeOf::ConstantBuffer.max(self.handle_made_of(args[1], user, known))
+                        }
+                    }
+                    // A dword of a raw buffer the handle names, at an
+                    // offset made of what the host may have too.
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad") && args.len() >= 3 =>
+                    {
+                        MadeOf::ConstantBuffer
+                            .max(self.handle_made_of(args[1], user, known))
+                            .max(self.made_of_in(args[2], user, known))
+                    }
+                    _ => MadeOf::Other,
+                },
+                _ => MadeOf::Other,
+            },
+            _ => MadeOf::Other,
+        };
+        known.insert(v, x);
+        x
+    }
+
+    /// Mac (prep115, host read marks): the i32 value `v` as programs the
+    /// host can run at a draw (`super::host_slot`), one for each value it
+    /// may take: integer arithmetic over constants and the fields of the
+    /// user data's `cbufferLoadLegacy` (`user`, at constant rows), a select
+    /// or a phi giving each of its values (none of them a loop's). None
+    /// where anything else goes in (loads, lanes, divisions, shifts by
+    /// amounts not constant below 32, other types), or past
+    /// [`super::HOST_SLOT_CHOICES`] programs or [`super::HOST_SLOT_WORDS`]
+    /// words a program.
+    pub fn slot_programs(&self, v: V, user: Option<V>) -> Option<Vec<Vec<u32>>> {
+        let (mut on_path, mut known) = (Vec::new(), HashMap::new());
+        self.slot_programs_in(v, user, &mut on_path, &mut known)
+    }
+
+    fn slot_programs_in(
+        &self,
+        v: V,
+        user: Option<V>,
+        on_path: &mut Vec<V>,
+        known: &mut HashMap<V, Vec<Vec<u32>>>,
+    ) -> Option<Vec<Vec<u32>>> {
+        // Programs found for a value hold no loop's phi (one ends the walk
+        // with none), so they hold wherever the value is met again.
+        if let Some(x) = known.get(&v) {
+            return Some(x.clone());
+        }
+        let out = self.slot_programs_of(v, user, on_path, known)?;
+        let fits = out.len() <= super::HOST_SLOT_CHOICES as usize
+            && out.iter().all(|p| p.len() <= super::HOST_SLOT_WORDS as usize);
+        if !fits {
+            return None;
+        }
+        known.insert(v, out.clone());
+        Some(out)
+    }
+
+    fn slot_programs_of(
+        &self,
+        v: V,
+        user: Option<V>,
+        on_path: &mut Vec<V>,
+        known: &mut HashMap<V, Vec<Vec<u32>>>,
+    ) -> Option<Vec<Vec<u32>>> {
+        use super::host_slot as op;
+        let i32_ty = |m: &Self, t: Ty| m.types[t.0 as usize] == TypeDef::Int(32);
+        if !i32_ty(self, self.type_of(v)) {
+            return None;
+        }
+        let i = match v {
+            V::Const(i) => {
+                return match self.consts[i as usize].1 {
+                    Const::Int(x) => Some(vec![vec![op::CONST, x as u32]]),
+                    _ => None,
+                };
+            }
+            V::Inst(i) => i,
+            _ => return None,
+        };
+        // A value that reaches itself is a loop's: no program.
+        if on_path.contains(&v) {
+            return None;
+        }
+        on_path.push(v);
+        let cap = super::HOST_SLOT_CHOICES as usize;
+        let out = (|| match &self.insts[i as usize].op {
+            Op::Bin(b, x, y) => {
+                let code = match b {
+                    Bin::Add => op::ADD,
+                    Bin::Sub => op::SUB,
+                    Bin::Mul => op::MUL,
+                    Bin::And => op::AND,
+                    Bin::Or => op::OR,
+                    Bin::Xor => op::XOR,
+                    Bin::Shl | Bin::LShr | Bin::AShr => {
+                        // Only by a constant below 32: the GPU's answer for
+                        // other amounts is the driver's.
+                        self.int_value(*y).filter(|&n| (0..32).contains(&n))?;
+                        match b {
+                            Bin::Shl => op::SHL,
+                            Bin::LShr => op::LSHR,
+                            _ => op::ASHR,
+                        }
+                    }
+                    Bin::UDiv | Bin::SDiv | Bin::URem => return None,
+                };
+                let (xs, ys) = (self.slot_programs_in(*x, user, on_path, known)?, self.slot_programs_in(*y, user, on_path, known)?);
+                if xs.len() * ys.len() > cap {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for a in &xs {
+                    for c in &ys {
+                        out.push([a.as_slice(), c.as_slice(), &[code]].concat());
+                    }
+                }
+                Some(out)
+            }
+            // An i32 from an i32 (a bitcast of the same bits).
+            Op::Cast(Cast::Bitcast, x) => self.slot_programs_in(*x, user, on_path, known),
+            Op::Select(_, t, f) => {
+                let mut out = self.slot_programs_in(*t, user, on_path, known)?;
+                out.extend(self.slot_programs_in(*f, user, on_path, known)?);
+                (out.len() <= cap).then_some(out)
+            }
+            Op::Phi(incoming) => {
+                let mut out: Vec<Vec<u32>> = Vec::new();
+                for &(x, _) in incoming {
+                    for p in self.slot_programs_in(x, user, on_path, known)? {
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                    if out.len() > cap {
+                        return None;
+                    }
+                }
+                Some(out)
+            }
+            Op::Extract(agg, field) => match *agg {
+                V::Inst(j) => match &self.insts[j as usize].op {
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                            && args.len() == 3
+                            && Some(args[1]) == user =>
+                    {
+                        let row = self.int_value(args[2]).and_then(|r| u32::try_from(r).ok())?;
+                        Some(vec![vec![op::USER, row * 4 + field]])
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })();
+        on_path.pop();
+        out
+    }
+
+    /// Tests (mac, the marks census): `v`'s definition to `depth` levels,
+    /// as text.
+    #[cfg(test)]
+    pub fn describe(&self, v: V, depth: u32) -> String {
+        let V::Inst(i) = v else {
+            return match v {
+                V::Const(i) => format!("{:?}", self.consts[i as usize].1),
+                _ => format!("{v:?}"),
+            };
+        };
+        if depth == 0 {
+            return "..".into();
+        }
+        let d = |x: V| self.describe(x, depth - 1);
+        match &self.insts[i as usize].op {
+            Op::Bin(b, x, y) => format!("{b:?}({}, {})", d(*x), d(*y)),
+            Op::Cmp(p, x, y) => format!("Cmp{p}({}, {})", d(*x), d(*y)),
+            Op::Cast(c, x) => format!("{c:?}({})", d(*x)),
+            Op::Select(c, t, f) => format!("Select({}, {}, {})", d(*c), d(*t), d(*f)),
+            Op::Extract(a, k) => format!("Extract{k}({})", d(*a)),
+            Op::Call(f, args) => format!(
+                "{}({})",
+                self.funcs[*f as usize].name,
+                args.iter().map(|&a| d(a)).collect::<Vec<_>>().join(", ")
+            ),
+            Op::Phi(inc) => format!("Phi[{}]({})", inc.len(), inc.iter().map(|&(x, _)| d(x)).collect::<Vec<_>>().join(", ")),
+            Op::Load(x) => format!("Load({})", d(*x)),
+            other => format!("{:?}", std::mem::discriminant(other)),
+        }
+    }
+
+    /// Tests (mac, the marks census): a handle as [`Module::made_of`] sees
+    /// it: a binding (a root view or constant buffer) is constant, a heap
+    /// handle is made of its index; anything else is other.
+    #[cfg(test)]
+    fn handle_made_of(&self, h: V, user: Option<V>, known: &mut HashMap<V, MadeOf>) -> MadeOf {
+        let V::Inst(i) = h else { return MadeOf::Other };
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name.starts_with("dx.op.annotateHandle") {
+                    self.handle_made_of(args[1], user, known)
+                } else if name.starts_with("dx.op.createHandleFromBinding") {
+                    // Title root views only (the host's own tables are in
+                    // other spaces).
+                    match self.binding(args[1]) {
+                        Some([low, _, space, _])
+                            if space == u64::from(super::ROOT_CBV_SPACE) && low != u64::from(super::VIEW_STRIDES) =>
+                        {
+                            MadeOf::Constants
+                        }
+                        _ => MadeOf::Other,
+                    }
+                } else if name.starts_with("dx.op.createHandleFromHeap") {
+                    self.made_of_in(args[1], user, known)
+                } else {
+                    MadeOf::Other
+                }
+            }
+            _ => MadeOf::Other,
+        }
+    }
+
+    /// Mac: a `createHandleFromBinding`'s binding constant: lower and
+    /// upper register, space and class.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn binding(&self, bind: V) -> Option<[u64; 4]> {
+        let V::Const(i) = bind else { return None };
+        let Const::Aggregate(fields) = &self.consts[i as usize].1 else { return None };
+        let mut out = [0u64; 4];
+        for (o, &f) in out.iter_mut().zip(fields.iter()) {
+            *o = self.int_value(V::Const(f))? as u64;
+        }
+        (fields.len() == 4).then_some(out)
     }
 
     /// `v` as [`Module::constant_call_args`] works an argument out.

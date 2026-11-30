@@ -2083,8 +2083,26 @@ pub(crate) fn take_reads() -> Vec<u32> {
         // (one submission runs at a time).
         .map(|b| unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(first), words) })
         .collect();
-    if maps.is_empty() {
+    // mac (prep115, `READ_MARKS=host`): the reads the host marked
+    // for the submissions handed over since (`crate::marks`), also when no
+    // shader binds a bitmap.
+    let host = crate::marks::take_for_reads();
+    crate::marks::maybe_line();
+    if maps.is_empty() && host.is_empty() {
         return Vec::new();
+    }
+    // mac (prep115, `READ_MARKS=verify`): the shaders' marks of
+    // those reads, checked against the host's, then taken as read marks.
+    if crate::marks::read_marks() == crate::marks::ReadMarks::Verify {
+        let at = (gdkrt_shader::emit::VIEW_READS_VERIFY / 32) as usize;
+        for (b, bits) in [false, true].into_iter().filter_map(bitmap).zip(maps.iter_mut()) {
+            // SAFETY: the mapped bitmap's verify read marks, past the lock
+            // words; the GPU is done with them, as with the marks above.
+            let verify = unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(at), words) };
+            for slot in crate::marks::check(verify) {
+                bits[(slot / 32) as usize] |= 1 << (slot % 32);
+            }
+        }
     }
     let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
     let (seen, forgotten) = &mut *reads;
@@ -2103,6 +2121,15 @@ pub(crate) fn take_reads() -> Vec<u32> {
         while fresh != 0 {
             new.push(w as u32 * 32 + fresh.trailing_zeros());
             fresh &= fresh - 1;
+        }
+    }
+    // mac (prep115): the host's, as the shaders' marks are seen: new only
+    // once until forgotten.
+    for slot in host {
+        let (w, bit) = ((slot / 32) as usize, 1u32 << (slot % 32));
+        if w < words && seen[w] & bit == 0 {
+            seen[w] |= bit;
+            new.push(slot);
         }
     }
     new
@@ -2128,6 +2155,8 @@ pub(crate) fn reads_since() -> Vec<u32> {
             }
         }
     }
+    // mac (prep115, `READ_MARKS=host`): and those the host marked.
+    slots.extend(crate::marks::take_since());
     slots.sort_unstable();
     slots.dedup();
     slots

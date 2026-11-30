@@ -72,6 +72,7 @@ fn host_shader(stage: &'static str, hw_stage: gdkrt_shader::HwStage, bytes: &[u8
             heap: false,
             heap_writes: false,
             view_marks: false,
+            host_reads: Vec::new(),
         },
         used: Vec::new(),
     }));

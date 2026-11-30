@@ -230,7 +230,16 @@
 //!   the host makes for the draw) also sets bit
 //!   [`VIEW_READS`] + the view's heap index in the same bitmap, after the
 //!   written pages, where still clear: the host makes views it left null
-//!   until a shader reads them (textures the title placed itself).
+//!   until a shader reads them (textures the title placed itself). Mac
+//!   (prep115): [`Options::no_read_marks`] leaves them out, and
+//!   [`Options::no_write_marks`] the write marks, each on its own. With
+//!   [`Options::host_read_marks`] a read whose heap index is made of the
+//!   program's user data and constants alone is not marked by the shader:
+//!   [`HostShader::host_reads`] holds a [`host_slot`] program for each
+//!   value the index may take, which the host runs over the user data it
+//!   binds at each draw and marks for the draw's submission; with
+//!   [`Options::read_marks_verify`] the shader marks it too, at bit
+//!   [`VIEW_READS_VERIFY`] + the index, for the host to check.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -347,9 +356,96 @@ pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
-    VIEW_WRITES_BYTES,
+    VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
+    VIEW_WRITES, VIEW_WRITES_BYTES,
 };
+
+/// Mac (prep115, [`Options::host_read_marks`]): most programs a read mark's
+/// heap index gives ([`HostShader::host_reads`]: one for each value a
+/// select or phi on the way may give); past it the mark stays in the
+/// shader.
+pub const HOST_SLOT_CHOICES: u32 = 8;
+/// Mac (prep115): most words of one such program; past it the mark stays in
+/// the shader.
+pub const HOST_SLOT_WORDS: u32 = 64;
+
+/// Mac (prep115, [`Options::host_read_marks`]): the programs that give the
+/// heap index of a read mark the host sets for a draw
+/// ([`HostShader::host_reads`]), in postfix words: [`CONST`] or [`USER`]
+/// and an operand push a value; the others pop two (`a` then `b` on top)
+/// and push `a op b` in 32-bit wrapping arithmetic, shifts by the
+/// translation's constants below 32. [`run`] runs one over a draw's user
+/// data as the shader computes it.
+pub mod host_slot {
+    /// Pushes the next word.
+    pub const CONST: u32 = 0;
+    /// Pushes the user-data dword the next word names (missing: 0, as the
+    /// host binds them).
+    pub const USER: u32 = 1;
+    pub const ADD: u32 = 2;
+    pub const SUB: u32 = 3;
+    pub const MUL: u32 = 4;
+    pub const AND: u32 = 5;
+    pub const OR: u32 = 6;
+    pub const XOR: u32 = 7;
+    pub const SHL: u32 = 8;
+    pub const LSHR: u32 = 9;
+    pub const ASHR: u32 = 10;
+
+    /// The value of `program` over the user-data dwords `user`; None for a
+    /// program that is not well formed.
+    pub fn run(program: &[u32], user: &[u32]) -> Option<u32> {
+        let mut stack: Vec<u32> = Vec::with_capacity(8);
+        let mut words = program.iter().copied();
+        while let Some(word) = words.next() {
+            let x = match word {
+                CONST => words.next()?,
+                USER => user.get(words.next()? as usize).copied().unwrap_or(0),
+                _ => {
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    match word {
+                        ADD => a.wrapping_add(b),
+                        SUB => a.wrapping_sub(b),
+                        MUL => a.wrapping_mul(b),
+                        AND => a & b,
+                        OR => a | b,
+                        XOR => a ^ b,
+                        SHL if b < 32 => a << b,
+                        LSHR if b < 32 => a >> b,
+                        ASHR if b < 32 => ((a as i32) >> b) as u32,
+                        _ => return None,
+                    }
+                }
+            };
+            stack.push(x);
+        }
+        (stack.len() == 1).then(|| stack[0])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The words are postfix, in 32-bit wrapping arithmetic, and a
+        /// program that is not well formed gives nothing.
+        #[test]
+        fn programs_run_postfix_in_wrapping_arithmetic() {
+            let user = [7, 0xFFFF_FFE0, 3];
+            assert_eq!(run(&[CONST, 5], &user), Some(5));
+            assert_eq!(run(&[USER, 0, CONST, 2, MUL, USER, 2, ADD], &user), Some(17));
+            assert_eq!(run(&[USER, 1, CONST, 64, ADD, CONST, 5, LSHR], &user), Some(1), "wraps");
+            assert_eq!(run(&[USER, 1, CONST, 4, ASHR], &user), Some(0xFFFF_FFFE));
+            assert_eq!(run(&[CONST, 1, CONST, 31, SHL, CONST, 1, SUB], &user), Some(0x7FFF_FFFF));
+            assert_eq!(run(&[CONST, 6, CONST, 3, XOR, CONST, 12, OR, CONST, 13, AND], &user), Some(13));
+            assert_eq!(run(&[USER, 9], &user), Some(0), "a dword past the user data reads 0");
+            assert_eq!(run(&[CONST, 1, CONST, 32, SHL], &user), None, "a shift past 31");
+            assert_eq!(run(&[CONST, 1, ADD], &user), None, "an operand short");
+            assert_eq!(run(&[CONST, 1, CONST, 2], &user), None, "two values left");
+            assert_eq!(run(&[CONST], &user), None, "a constant short");
+            assert_eq!(run(&[99, 0], &user), None, "an unknown word");
+        }
+    }
+}
 
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -437,8 +533,15 @@ pub struct HostShader {
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
-    /// marks").
+    /// marks"). Also for read marks and the locks of 64-bit atomics, which
+    /// are in that bitmap.
     pub view_marks: bool,
+    /// Mac (prep115, [`Options::host_read_marks`]): the read marks the host
+    /// sets for each draw instead of the shader: [`host_slot`] programs
+    /// that give, from the draw's user data, the heap index of every
+    /// texture view the program may read through the heap at an index made
+    /// of user data and constants alone (module notes, "Read marks").
+    pub host_reads: Vec<Vec<u32>>,
 }
 
 impl HostShader {
@@ -740,6 +843,29 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// notmytempo's `FAST_MATH`). The shader cache keys on it.
     pub fast_flush: bool,
+    /// With [`Options::view_marks`]: no read marks (module notes, "Read
+    /// marks"); write marks as before. The host then never learns which
+    /// texture views a program takes from the heap reads, so views left
+    /// null until read stay null: for measurements. The shader cache keys
+    /// on it. Mac.
+    pub no_read_marks: bool,
+    /// With [`Options::view_marks`]: no write marks (module notes, "Write
+    /// marks"); read marks as before. Shaders' writes through heap buffer
+    /// views then go back into title memory only where a list declared
+    /// them: for measurements. The shader cache keys on it. Mac.
+    pub no_write_marks: bool,
+    /// With [`Options::view_marks`] (mac, prep115): a read mark whose heap
+    /// index is made of the program's user data and constants alone is
+    /// left to the host, which works the index out at each draw from the
+    /// user data it binds ([`HostShader::host_reads`]) and marks it before
+    /// the draw's submission runs: the same slots or more, no later. The
+    /// others stay in the shader. The shader cache keys on it.
+    pub host_read_marks: bool,
+    /// With [`Options::host_read_marks`] (mac, prep115): the marks left to
+    /// the host are set by the shader as well, in their own bits from
+    /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
+    /// out. The shader cache keys on it.
+    pub read_marks_verify: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1282,6 +1408,10 @@ fn emit_form(
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             fast_flush: options.fast_flush,
+            no_read_marks: options.no_read_marks,
+            no_write_marks: options.no_write_marks,
+            host_read_marks: options.host_read_marks,
+            read_marks_verify: options.host_read_marks && options.read_marks_verify,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {
@@ -1322,6 +1452,7 @@ fn emit_form(
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: l.host_reads,
     })
 }
 
@@ -1973,6 +2104,7 @@ mod tests {
             heap: false,
             heap_writes: false,
             view_marks: false,
+            host_reads: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1991,6 +2123,7 @@ mod tests {
                 heap: false,
                 heap_writes: false,
                 view_marks: false,
+                host_reads: Vec::new(),
             })
         };
         let ps = file("REF_PS", crate::HwStage::Ps).unwrap_or(ps);

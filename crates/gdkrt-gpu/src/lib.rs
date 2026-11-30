@@ -171,6 +171,11 @@ mod nmt_pages;
 // their line; plain std, so its tests run everywhere.
 mod prep_cut;
 mod mac_switches;
+// mac (prep115): the read and write marks' switches (`READ_MARKS`,
+// `WRITE_MARKS`) and the read marks the host sets; plain std, so
+// its tests run everywhere.
+#[cfg(any(windows, test))]
+mod marks;
 mod memory_kinds;
 mod sync_census;
 mod switch;

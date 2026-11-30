@@ -1591,6 +1591,10 @@ struct Deferred {
     /// through ([`HostList::defer_heap`]; not [`HostList::defer_heap_reads`]),
     /// each once.
     heap_writers: Vec<std::sync::Arc<crate::bindless::Viewed>>,
+    /// mac (prep115, `READ_MARKS=host`): the heap slots the list's
+    /// shaders read texture views at that the host marks for them
+    /// ([`HostList::note_host_reads`]), handed over at each submission.
+    host_reads: std::collections::BTreeSet<u32>,
 }
 
 /// Features reported by the D3D12 device used for rendering. A failed
@@ -2021,6 +2025,14 @@ impl Host {
             relay::settle(lander::Why::Evict);
         }
         crate::resource::evict_unused();
+        // mac (prep115, `READ_MARKS=host`): the read marks the host
+        // sets for this submission's shaders, after the eviction pass took
+        // the marks before it (as the shaders' own marks would be).
+        if crate::marks::host_on() {
+            for run in runs {
+                crate::marks::submitted(&run.host_reads());
+            }
+        }
         lap(&mut part, Part::Evict);
         // The first shader writing through a heap may run in this
         // submission: unordered views left null are made again first.
@@ -4078,6 +4090,24 @@ impl HostList {
     /// whether its shaders read title memory with no copy.
     pub(crate) fn defer_missed(&self, check: impl Fn() -> bool + Send + 'static) {
         self.deferred().missed.push(Box::new(check));
+    }
+
+    /// mac (prep115, `READ_MARKS=host`): a draw or dispatch whose
+    /// shader leaves read marks to the host (`HostShader::host_reads`),
+    /// with the user-data dwords `user` it binds: the slots those programs
+    /// give are read by the list, for every submission of it
+    /// ([`HostList::host_reads`]).
+    pub(crate) fn note_host_reads(&self, programs: &[Vec<u32>], user: &[u32]) {
+        let slots = crate::marks::host_slots(programs, user);
+        if !slots.is_empty() {
+            self.deferred().host_reads.extend(slots);
+        }
+    }
+
+    /// mac (prep115): the slots [`HostList::note_host_reads`] noted since
+    /// the list's reset.
+    pub(crate) fn host_reads(&self) -> Vec<u32> {
+        self.deferred().host_reads.iter().copied().collect()
     }
 
     /// Runs `work` once the list has run (each submission), before its

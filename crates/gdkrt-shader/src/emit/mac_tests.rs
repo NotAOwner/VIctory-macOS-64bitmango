@@ -145,6 +145,10 @@ const EARLY: Mac = Mac {
     fast_math: false,
     fast_first: false,
     fast_flush: false,
+    no_read_marks: false,
+    no_write_marks: false,
+    host_read_marks: false,
+    read_marks_verify: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -312,6 +316,10 @@ const WRITERS: Mac = Mac {
     fast_math: false,
     fast_first: false,
     fast_flush: false,
+    no_read_marks: false,
+    no_write_marks: false,
+    host_read_marks: false,
+    read_marks_verify: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

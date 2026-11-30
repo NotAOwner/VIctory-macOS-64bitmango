@@ -767,3 +767,83 @@ fn compare_ops() {
         }
     }
 }
+
+/// Mac (prep115, the marks census): what the read marks of the programs in
+/// `COMPARE_LIST` (or every n-th container, as [`compare_dump`]) index by,
+/// translated with the run's options ([`run_options`]): one line a program
+/// to `COMPARE_OUT/marks.tsv`: hash, stage, the read marks whose heap index
+/// is made of constants, of user data, of constant-buffer dwords and of
+/// anything else ([`crate::emit::bitcode::MadeOf`]), the write marks,
+/// whether the program binds the bitmap (marks or 64-bit atomic locks) and
+/// takes descriptors from the heap itself, or the refusal. Game-derived
+/// counts only (no code); keep `COMPARE_OUT` outside the repository. Usage
+/// as [`capture_scan`], with `capture_scan::marks_census`.
+#[test]
+#[ignore]
+fn marks_census() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let hashes: Vec<String> = match std::env::var("COMPARE_LIST") {
+        Ok(list) => std::fs::read_to_string(list)
+            .unwrap()
+            .lines()
+            .map(|l| l.split_whitespace().next().unwrap_or("").to_string())
+            .filter(|h| h.len() == 16)
+            .collect(),
+        Err(_) => {
+            let every: usize =
+                std::env::var("CAPTURE_SCAN_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+                .map(|p| p.file_stem().unwrap().to_string_lossy().to_string())
+                .collect();
+            files.sort();
+            files.into_iter().step_by(every.max(1)).collect()
+        }
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let lines = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(hash) = hashes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+                        lines.lock().unwrap().push(format!("{hash}\t-\tmissing"));
+                        continue;
+                    };
+                    let _ = crate::emit::lower::take_mark_sites();
+                    let made = catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, run_options(hash))));
+                    let sites = crate::emit::lower::take_mark_sites();
+                    let line = match made {
+                        Ok(Ok(h)) => format!(
+                            "{hash}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            h.stage,
+                            sites[0],
+                            sites[1],
+                            sites[2],
+                            sites[3],
+                            sites[4],
+                            u8::from(h.view_marks),
+                            u8::from(h.heap)
+                        ),
+                        Ok(Err(e)) => format!("{hash}\t-\trefused: {e}").replace('\n', " "),
+                        Err(_) => format!("{hash}\t-\tpanicked"),
+                    };
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+    });
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    let mut f = std::fs::File::create(out.join("marks.tsv")).unwrap();
+    for l in &lines {
+        writeln!(f, "{l}").unwrap();
+    }
+    println!("programs {}", lines.len());
+}

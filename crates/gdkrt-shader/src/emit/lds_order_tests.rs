@@ -40,6 +40,10 @@ const ORDER: Mac = Mac {
     fast_math: false,
     fast_first: false,
     fast_flush: false,
+    no_read_marks: false,
+    no_write_marks: false,
+    host_read_marks: false,
+    read_marks_verify: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.
@@ -683,6 +687,7 @@ mod gpu {
             heap: l.heap,
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
+            host_reads: Vec::new(),
         };
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),

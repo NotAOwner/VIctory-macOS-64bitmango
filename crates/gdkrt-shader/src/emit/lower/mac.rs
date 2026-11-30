@@ -241,6 +241,21 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// With [`Parts::view_marks`](super::Parts): image reads of texture
+    /// views taken from the heap set no read marks
+    /// (`emit::Options::no_read_marks`; the module notes, "Read marks").
+    pub no_read_marks: bool,
+    /// With [`Parts::view_marks`](super::Parts): stores and atomics through
+    /// heap buffer views set no write marks
+    /// (`emit::Options::no_write_marks`; the module notes, "Write marks").
+    pub no_write_marks: bool,
+    /// Read marks whose heap index is made of user data and constants are
+    /// left to the host (`emit::Options::host_read_marks`,
+    /// [`Lower::mark_view_read`](super::Lower)).
+    pub host_read_marks: bool,
+    /// With [`Mac::host_read_marks`]: those are set in the shader too, from
+    /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
+    pub read_marks_verify: bool,
 }
 
 thread_local! {
