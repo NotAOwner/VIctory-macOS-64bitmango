@@ -3002,6 +3002,9 @@ mod tests {
             let mut b = vec![0u8; 4096 * 6];
             let c = vec![0u8; 4096];
             let _exclusive = Exclusive::enter(true, false, false);
+            // verify2's counts are the process's: read under the lock, so
+            // that no other test's findings fall between the two readings.
+            let found = crate::host::relay::verify_found();
             crate::host::lander::FORCED.store(mode, Relaxed);
             let mut backs = Vec::new();
             for k in 0..6u8 {
@@ -3015,16 +3018,16 @@ mod tests {
             settle(By::Signal);
             drop(backs);
             drop(take_done());
-            (a, b, c)
+            ((a, b, c), crate::host::relay::verify_found() == found)
         };
-        let plain = run(1);
-        assert_eq!(plain, run(2), "with the lander");
-        assert_eq!(plain, run(4), "with the relay");
+        let plain = run(1).0;
+        assert_eq!(plain, run(2).0, "with the lander");
+        assert_eq!(plain, run(4).0, "with the relay");
         // The plain finish with the relay's bookkeeping: the same bytes,
         // nothing written outside a plan (the landings' memory is planned).
-        let found = crate::host::relay::verify_found();
-        assert_eq!(plain, run(5), "with verify2");
-        assert_eq!(crate::host::relay::verify_found(), found, "verify2 found nothing");
+        let (bytes, nothing) = run(5);
+        assert_eq!(plain, bytes, "with verify2");
+        assert!(nothing, "verify2 found nothing");
     }
 
     /// mac (`LANDER=2` and `=1`; `notes/lander.md`, "Verify
