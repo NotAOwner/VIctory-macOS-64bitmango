@@ -826,7 +826,7 @@ pub(crate) fn refresh_all(work: &[(Arc<Staging>, Arc<crate::resource::HostTextur
     // mac (`crate::host::lander`): not from memory a landing still writes
     // (all of them: one whose memory it writes looks unchanged until then).
     // mac (`crate::host::relay::textures_ahead`): counted first.
-    crate::host::relay::textures_ahead::before_refresh(work.iter().map(|(staging, _)| staging.title_range()));
+    crate::host::relay::textures_ahead::before_refresh(work.iter().map(|(staging, _)| (staging, staging.title_range())));
     // mac: its wall time on the thread that prepares (`crate::serial_clocks`).
     let started = (!work.is_empty()).then(crate::serial_clocks::now).flatten();
     // Most find nothing changed (their trackers' clean bits say so): those
@@ -852,6 +852,20 @@ pub(crate) enum WorkerRefresh {
     Unchanged,
     /// Title memory is currently unmapped/unreadable or staging allocation failed.
     Unreadable,
+}
+
+/// mac (`RELAY_TEXTURES_AHEAD`, `crate::host::relay::textures_ahead`):
+/// a refresh read `[from, to)` of its memory ahead of a flight whose exact
+/// write set touched it there: its tracker's pages there count as changed
+/// again; with no tracker, or one with untracked parts, the whole texture is
+/// refreshed next.
+impl crate::host::relay::textures_ahead::Stale for Staging {
+    fn stale(&self, from: usize, to: usize) {
+        match &self.tracked {
+            Some(t) if t.bit().is_some() => t.retry(&[(from, to)]),
+            _ => self.force_refresh.store(true, std::sync::atomic::Ordering::Release),
+        }
+    }
 }
 
 impl Staging {

@@ -648,6 +648,7 @@ fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
     work();
     // (A landing that told nothing: read-ahead checked here.)
     ahead::landed(seq);
+    textures_ahead::landed(seq);
     STATS[LANDINGS].fetch_add(1, Relaxed);
     STATS[LANDING_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     let mut l = line();
@@ -672,6 +673,9 @@ pub(crate) fn tell(seq: u64, mut set: impl FnMut(usize, u64, Instant)) {
     // mac (`RELAY_READ_AHEAD`): what was read ahead of it, before
     // The title is told.
     ahead::landed(seq);
+    // mac (`RELAY_TEXTURES_AHEAD`): texture refreshes gone ahead of
+    // it, made stale where it wrote.
+    textures_ahead::landed(seq);
     loop {
         let more = {
             let mut l = line();
