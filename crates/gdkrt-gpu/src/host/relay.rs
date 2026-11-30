@@ -107,6 +107,11 @@ pub(crate) struct Plan {
     /// It may set marks in the shared written-pages bitmaps (taken whole
     /// by a look, `crate::shadow::take_marks`).
     pub(crate) marks: bool,
+    /// mac (`RELAY_MARKS`, [`marks`]): with [`Plan::marks`], the
+    /// marks slot it took: its lists are followed by the slot's tail, which
+    /// moves the bitmaps' written pages into the slot, and its look reads
+    /// them there.
+    pub(crate) marks_slot: Option<usize>,
     /// Per copy, what its shaders may write (declared; in whole pages where
     /// marked).
     pub(crate) copies: ByCopy,
@@ -1128,9 +1133,13 @@ pub(crate) fn take_refresh_upto() -> u64 {
 
 /// Before submission `plan` is given: the cap on lists in the air, and
 /// the shared bitmaps (a flight that may mark is not given while another
-/// that may mark has not been looked at: its look takes all marks).
-/// Under the submission lock.
-pub(crate) fn before_give(plan: &Plan) {
+/// that may mark has not been looked at: its look takes all marks; with
+/// `RELAY_MARKS` one that may mark takes a marks slot, and only
+/// such a flight without one is waited for). Under the submission lock.
+pub(crate) fn before_give(plan: &mut Plan) {
+    if plan.marks {
+        plan.marks_slot = marks::take();
+    }
     if !in_air() {
         return;
     }
@@ -1150,8 +1159,10 @@ pub(crate) fn before_give(plan: &Plan) {
         upto
     };
     wait_upto(Why::Cap, upto);
+    // (A flight with a slot has its marks moved out by its tail: only one
+    // without a slot, whose look takes the shared marks, is waited for.)
     if plan.marks
-        && let Some(seq) = last(|f| f.plan.marks && !f.looked)
+        && let Some(seq) = last(|f| f.plan.marks && f.plan.marks_slot.is_none() && !f.looked)
         && let Some(host) = crate::host::host()
     {
         let started = Instant::now();

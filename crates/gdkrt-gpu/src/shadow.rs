@@ -2061,8 +2061,8 @@ pub(crate) fn view_writes(memory: bool) -> Option<u64> {
     bitmap(memory).map(|b| b.gpu)
 }
 
-/// Tests: the buffer of [`view_writes`].
-#[cfg(test)]
+/// The buffer of [`view_writes`] (made if not yet): the tests, and the
+/// marks slots' tails (`crate::host::relay::marks`, `RELAY_MARKS`).
 pub(crate) fn view_writes_buffer(memory: bool) -> Option<ID3D12Resource> {
     bitmap(memory).map(|b| b._buffer.clone())
 }
@@ -2071,12 +2071,25 @@ thread_local! {
     /// mac (`crate::host::relay::marks`): the next [`take_marks`] on this
     /// thread takes nothing and leaves the marks set.
     static LEAVE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// mac (`crate::host::relay::marks`, `RELAY_MARKS`): the next
+    /// [`take_marks`] on this thread reads the written pages from these
+    /// mappings (a marks slot's copies of each bitmap's), not the bitmaps.
+    static TAKE_COPIES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 /// mac (`crate::host::relay::marks`): whether the next [`take_marks`] on
 /// this thread leaves the bitmaps' marks set for a later look.
 pub(crate) fn leave_marks(leave: bool) {
     LEAVE_MARKS.with(|l| l.set(leave));
+}
+
+/// mac (`crate::host::relay::marks`, `RELAY_MARKS`): the next
+/// [`take_marks`] on this thread reads (and clears) the written pages in
+/// `copies` (mapped, each [`gdkrt_shader::emit::VIEW_WRITE_BITS`] bits;
+/// one per bitmap, other shaders' first), not in the bitmaps. `[0; 2]`:
+/// the bitmaps.
+pub(crate) fn take_copies(copies: [usize; 2]) {
+    TAKE_COPIES.with(|c| c.set(copies));
 }
 
 /// Frees the lock words of emulated 64-bit atomics (`gdkrt_shader::emit`,
@@ -2421,6 +2434,9 @@ pub(crate) type Marked = Vec<(Arc<Shadow>, Vec<usize>)>;
 /// mix with these). Pages of `withheld` ranges are left out; held-back
 /// memory marks are dropped from their copies here, as before.
 pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) -> Marked {
+    // mac (`crate::host::relay::marks`, `RELAY_MARKS`): a marks
+    // slot's copies instead of the bitmaps.
+    let copies = TAKE_COPIES.with(|c| c.replace([0; 2]));
     // mac (`crate::host::relay::marks`): a later flight's look takes them.
     if LEAVE_MARKS.with(|l| l.replace(false)) {
         return Vec::new();
@@ -2430,10 +2446,15 @@ pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withhe
         let Some(b) = bitmap(memory) else {
             continue;
         };
+        let data = match copies[usize::from(memory)] {
+            0 => b.data,
+            copy => copy,
+        };
         let words = (gdkrt_shader::emit::VIEW_WRITE_BITS / 32) as usize;
-        // SAFETY: the mapped bitmap; the GPU is done with it (one submission
-        // runs at a time).
-        let bits = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, words) };
+        // SAFETY: the mapped bitmap, or a slot's mapped copy of its written
+        // pages; the GPU is done with it (one submission runs at a time, or
+        // the flight whose tail wrote the copy has run).
+        let bits = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
         // Marks of offsets past the bitmap land in its last bit, no copy's.
         bits[words - 1] = 0;
         let used = (marks().end as usize).div_ceil(32).min(words);
