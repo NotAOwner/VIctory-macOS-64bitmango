@@ -90,12 +90,7 @@ impl Compositor {
         let (root, pso) = crate::compute::pipeline(SOURCE, s!("composite"), 0, &params)?;
         // SAFETY: plain object creation.
         unsafe {
-            let heap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 3,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                ..Default::default()
-            })?;
+            let heap = heap(device)?;
             let step =
                 device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             Ok(Self {
@@ -119,9 +114,27 @@ impl Compositor {
         result: &ID3D12Resource,
         format: DXGI_FORMAT,
     ) {
-        // SAFETY: live resources and our heap of three views.
+        self.record_in(&self.heap, device, list, picture, overlay, result, format);
+    }
+
+    /// mac (`LANDER=2`, the present sent ahead, 30 November):
+    /// [`Compositor::record`] with its three views in `heap` ([`heap`]), so
+    /// that a pass can be recorded while an earlier one, with its views in
+    /// another heap, may still run.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_in(
+        &self,
+        heap: &ID3D12DescriptorHeap,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        picture: (&ID3D12Resource, DXGI_FORMAT),
+        overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+        result: &ID3D12Resource,
+        format: DXGI_FORMAT,
+    ) {
+        // SAFETY: live resources and a heap of three views.
         unsafe {
-            let at = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let at = heap.GetCPUDescriptorHandleForHeapStart();
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: at.ptr + (i * self.step) as usize,
             };
@@ -152,13 +165,26 @@ impl Compositor {
                 (d.Width as u32, d.Height)
             });
             let constants = [p.Width as u32, p.Height, ow, oh, out.Width as u32, out.Height];
-            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetComputeRootDescriptorTable(0, self.heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
             list.SetComputeRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.Dispatch((out.Width as u32).div_ceil(8), out.Height.div_ceil(8), 1);
         }
+    }
+}
+
+/// A shader-visible heap for the pass's three views.
+pub(crate) fn heap(device: &ID3D12Device) -> Result<ID3D12DescriptorHeap> {
+    // SAFETY: plain object creation.
+    unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        })
     }
 }
 

@@ -1205,6 +1205,7 @@ pub(crate) fn line_part(frames: f64) -> String {
     ) + &ahead::line_part(frames)
         + &gpu_copies::line_part(frames)
         + &programs::line_part(frames)
+        + &super::present_ahead::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".

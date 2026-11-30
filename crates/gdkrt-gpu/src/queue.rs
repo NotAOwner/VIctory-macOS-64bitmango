@@ -792,8 +792,11 @@ extern "system" fn present(
     // shows the frame as far as it ran); the frame line names such work.
     pump_held(Why::Present);
     // What ran is finished, before the picture and its state are looked at.
+    // mac (`LANDER=2`, 30 November): with the relay only where
+    // something at the present reads what the flights write; else the
+    // picture's copy goes behind them on the GPU (`Host::present`).
     #[cfg(windows)]
-    unwaited::settle(unwaited::By::Present);
+    crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // mac: the frame's draws, for `KEYS=menu:` (`last_presented`).
     #[cfg(windows)]
@@ -849,6 +852,8 @@ extern "system" fn present(
     {
         crate::capture::presented(frame);
         if crate::capture::listed(frame) || crate::capture::has_targets() {
+            // mac (`LANDER=2`): the targets as the flights left them.
+            crate::host::present_ahead::settle_late(crate::host::present_ahead::S_CAPTURE);
             crate::capture::dump_targets(frame);
         }
     }

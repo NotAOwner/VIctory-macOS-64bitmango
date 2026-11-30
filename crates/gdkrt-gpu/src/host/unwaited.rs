@@ -4018,6 +4018,60 @@ mod tests {
         assert_eq!(r, vec![(0, 1), (5, 6)], "within the count: unchanged");
     }
 
+    /// mac (`LANDER=2`, the present sent ahead, 30 November): with
+    /// a flight in the air the present settles only for what reads the
+    /// flights' results at it (here retired objects due), counted as a
+    /// present; otherwise it goes on at once. Without the relay it settles
+    /// as before. The present lists go to the queue without a wait, at most
+    /// `MOST` in the air, the next waiting for the oldest; every one runs.
+    #[test]
+    fn relay_present_goes_behind_the_flights_and_settles_only_for_what_reads_results() {
+        use crate::host::lander::{Why, waits};
+        use crate::host::present_ahead::{self as ahead, FORCED_DUE, MOST, Ring};
+        use crate::host::relay::{self, Plan};
+        let _exclusive = Exclusive::enter(true, false, false);
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        crate::host::lander::FORCED.store(1, Relaxed);
+        FORCED_DUE.store(1, Relaxed);
+        assert!(!ahead::goes_ahead(1), "without the relay: as before");
+        crate::host::lander::FORCED.store(4, Relaxed);
+        assert!(ahead::goes_ahead(1), "with the relay, nothing reading results: sent ahead");
+        for due in [false, true] {
+            FORCED_DUE.store(if due { 2 } else { 1 }, Relaxed);
+            assert_eq!(ahead::goes_ahead(1), !due, "retired objects due {due}");
+            let before = waits(Why::Present);
+            let seq = relay::fly(u64::MAX, Plan::default());
+            let landing = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                relay::land_by_hand(seq);
+            });
+            let started = Instant::now();
+            ahead::settle_for_present(1 << 40);
+            let waited = started.elapsed() >= Duration::from_millis(100);
+            landing.join().unwrap();
+            assert_eq!((waited, waits(Why::Present) > before), (due, due), "retired objects due {due}");
+        }
+        FORCED_DUE.store(0, Relaxed);
+        // The ring: empty lists sent without a wait, reused once run.
+        let queue = host.queue();
+        let mut ring = Ring::default();
+        let sent = ahead::ahead_all();
+        for n in 0..MOST + 3 {
+            let i = ring.slot(host, n % 2 == 1).expect("a present list");
+            assert!(n % 2 == 0 || ring.heap(i).is_some(), "a blend pass's heap of its own");
+            let list = ring.list(i);
+            list.reset();
+            list.close();
+            assert!(ring.send(host, &queue, i, Vec::new()), "sent");
+        }
+        assert!(ring.made() <= MOST, "at most {MOST} lists: {}", ring.made());
+        assert_eq!(ahead::ahead_all(), sent + (MOST + 3) as u64, "counted as sent ahead");
+        assert!(ring.ran(ring.sent()), "every copy sent ahead runs");
+        drop(ring);
+    }
+
     /// mac (verify2, the brief's item 2): the landing merges the GPU's
     /// changed bytes into title memory as it reads it, so a title write
     /// before a relay landing matters where it overlaps those bytes, or
