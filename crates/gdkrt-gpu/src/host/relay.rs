@@ -46,6 +46,7 @@ mod ahead;
 pub(crate) mod gpu_copies;
 pub(crate) mod outside_views;
 pub(crate) mod heaps;
+pub(crate) mod marks;
 mod programs;
 pub(crate) mod textures_ahead;
 pub(crate) mod uploads;
@@ -1234,6 +1235,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         + &super::present_ahead::line_part(frames)
         + &uploads::line_part(frames)
         + &textures_ahead::line_part(frames)
+        + &marks::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".
