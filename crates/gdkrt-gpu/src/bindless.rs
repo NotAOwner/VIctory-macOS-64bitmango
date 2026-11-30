@@ -1620,6 +1620,25 @@ pub(crate) fn slot_writes(viewed: &Viewed, indices: &[u32], mut each: impl FnMut
     }
 }
 
+/// mac (`LANDER=verify2`, marks past a view's end at the boat, 30
+/// November): each unordered buffer view the census's slots hold that
+/// meets title range `[from, to)` (`true`), or ends in `(below, from]`
+/// (`false`): its slot, title address and bytes. Under the census lock,
+/// walking every slot (verify2's detail, once a run).
+pub(crate) fn unordered_near(viewed: &Viewed, below: u64, from: u64, to: u64, mut each: impl FnMut(u32, u64, u64, bool)) {
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    for (&slot, seen) in &inner.slots {
+        if let Seen::Buffer(_, address, len, true) = seen {
+            let end = address + len;
+            if *address < to && from < end {
+                each(slot, *address, *len, true);
+            } else if below < end && end <= from {
+                each(slot, *address, *len, false);
+            }
+        }
+    }
+}
+
 /// Past this many unordered ranges in one copy, [`written_ranges`] gives
 /// their hull (the walk is done under the heap's lock, per submission).
 const UNION_MAX: usize = 4096;
