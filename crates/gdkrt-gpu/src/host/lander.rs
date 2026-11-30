@@ -1070,7 +1070,7 @@ pub(crate) fn differing() -> u64 {
 pub(crate) fn log(frames: f64) {
     if mode() == Mode::VerifyRelay {
         let outside = STATS[OUTSIDE].swap(0, Relaxed) as f64 / frames.max(1.0);
-        tracing::info!("{}", super::relay::verify_line(frames, outside));
+        tracing::info!("{}", super::relay::verify_line(frames, outside) + &super::relay::textures_ahead::verify_part(frames));
         return;
     }
     if !on() {

@@ -3756,6 +3756,46 @@ mod tests {
         crate::watch::tests::free(p);
     }
 
+    /// mac (texture refreshes ahead, 30 November): verify2 counts a texture
+    /// refresh that meets a submission only through the heaps' unordered
+    /// views as one that could go ahead, and a range of it that the
+    /// submission's exact write set touches as one to refresh again; one met
+    /// through a declared range or land (a render target's copy-back)
+    /// would still wait.
+    #[test]
+    fn relay_verify2_counts_texture_refreshes_that_could_go_ahead() {
+        use crate::host::lander::WriteSet;
+        use crate::host::relay::{self, KIND_DECLARED, KIND_HEAPS, Plan, textures_ahead};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let p = crate::watch::tests::pool(4);
+        let plan = |kind| Plan { lands: vec![(p, p + 4 * PAGE)], kinds: vec![(p, p + 4 * PAGE, kind)], ..Default::default() };
+        // What other tests left given is dropped (landed in order past it).
+        relay::verify_landed(u64::MAX, WriteSet::default(), Duration::ZERO);
+        let (could, redone) = textures_ahead::counts(1);
+        relay::verify_give(u64::MAX - 18, &plan(KIND_HEAPS));
+        textures_ahead::before_refresh([(p + 0x100, 64), (p + 2 * PAGE, 64)].into_iter());
+        assert_eq!(textures_ahead::counts(1), (could + 1, redone), "could go ahead");
+        let mut set = WriteSet::default();
+        set.lands(p + 2 * PAGE, p + 2 * PAGE + 16);
+        relay::verify_landed(u64::MAX - 18, set, Duration::ZERO);
+        assert_eq!(textures_ahead::counts(1), (could + 1, redone + 1), "the range the landing wrote, touched");
+        // Its exact write set beside it: nothing to do.
+        relay::verify_give(u64::MAX - 17, &plan(KIND_HEAPS));
+        textures_ahead::before_refresh([(p + 0x100, 64)].into_iter());
+        let mut set = WriteSet::default();
+        set.lands(p + 3 * PAGE, p + 3 * PAGE + 16);
+        relay::verify_landed(u64::MAX - 17, set, Duration::ZERO);
+        assert_eq!(textures_ahead::counts(1), (could + 2, redone + 1), "exact: nothing to refresh again");
+        // Through a declared range or a land: it would still wait.
+        relay::verify_give(u64::MAX - 16, &plan(KIND_DECLARED));
+        textures_ahead::before_refresh([(p + 0x100, 64)].into_iter());
+        relay::verify_landed(u64::MAX - 16, WriteSet::default(), Duration::ZERO);
+        assert_eq!(textures_ahead::counts(1), (could + 2, redone + 1), "a declared range would still wait");
+        crate::watch::tests::free(p);
+    }
+
     /// mac (verify2 runs 29 November): shaders that take views from the heap
     /// itself write through its unordered views with no list declaring it;
     /// the relay's plan has what those views reach in each such copy, in
