@@ -742,7 +742,10 @@ mod wide_load_tests {
 /// host's conversion rounds to nearest even and keeps f16 denormals, apart
 /// from a fused multiply-add whose f32 sum lands on an f16 midpoint (one
 /// f16 ulp). D3DMetal's conversion is measured by
-/// `tools/macos/f16-host-probe.sh`.
+/// `tools/macos/f16-host-probe.sh`. Measured 30 Nov on the M4 Pro: D3DMetal's
+/// f32-to-f16 conversion truncates (217,095 of about 508,000 probed inputs
+/// one f16 step toward zero), so the switch is not exact here and must stay
+/// off (`notes/shader-compare.md`, last section).
 pub(crate) fn f16_host() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
