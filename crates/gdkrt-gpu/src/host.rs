@@ -2331,7 +2331,7 @@ impl Host {
                     relay::verify_give(*submitted + 1, &plan);
                     return None;
                 }
-                relay::before_give(&plan);
+                relay::before_give(&mut plan);
                 Some(plan)
             });
             let ran = Ran { gpu: Duration::ZERO, removed_in, batch, heaps, traced };

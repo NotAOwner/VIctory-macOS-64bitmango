@@ -1561,6 +1561,12 @@ impl Tracked {
         }
     }
 
+    /// mac (`RELAY_DECLARE_ALL`): whether page `page` (a page
+    /// number) has bytes saved ([`Tracked::saved`] without taking them).
+    pub(crate) fn has_saved(&self, page: usize) -> bool {
+        self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.contains_key(&page)
+    }
+
     /// No shader writes the copy any more: nothing is armed or kept.
     pub(crate) fn disarm(&self) {
         let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());

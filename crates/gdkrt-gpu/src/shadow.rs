@@ -587,6 +587,14 @@ impl Shadow {
             }
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
         }
+        // mac (`RELAY_DECLARE_ALL`): an earlier flight's landing
+        // while the page is armed for a later submission: what our write
+        // saved there takes what title memory holds now.
+        if let Some(t) = &self.tracked
+            && crate::host::relay::declare_all::later(std::ptr::from_ref(self) as usize, 1)
+        {
+            t.refreshed(from, host);
+        }
         crate::alias_verify::gpu_wrote(self, from, n);
         #[cfg(test)]
         crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, from);
@@ -1168,8 +1176,13 @@ impl Shadow {
         // mac: the relay still waits for a flight writing a copy that is
         // not aliased (`crate::host::relay::declare`), so a count here is 1.
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        release_pending(&mut pending, (address, address + len));
+        if release_pending(&mut pending, (address, address + len)) {
+            // mac (`RELAY_DECLARE_ALL`): must not be an earlier
+            // flight's on a copy armed ahead for a later one.
+            crate::host::relay::declare_all::released(std::ptr::from_ref(self) as usize);
+        }
         if pending.is_empty() {
+            crate::host::relay::declare_all::clear(std::ptr::from_ref(self) as usize);
             compared.clear();
             for (_, bytes) in segments.drain(..) {
                 give_back(bytes);
@@ -1249,13 +1262,17 @@ impl Shadow {
         // mac: `COPY_BACK_RACE_COUNT` (`crate::copy_back_race`): what
         // the look saw of each page, for the checks at the write and re-guard.
         let looks = crate::copy_back_race::on().then(crate::copy_back_race::Looks::default);
+        // mac (`RELAY_DECLARE_ALL`): an earlier flight's landing
+        // while the pages are armed for a later submission: left armed,
+        // their saved bytes the later one's (`marked_pages`).
+        let later = crate::host::relay::declare_all::later(std::ptr::from_ref(self) as usize, pages.len());
         let (writes, taken) = if split {
             let parts = pages.len().div_ceil(SPLIT_MIN_PAGES / 2).min(SPLIT_PARTS);
             let each = pages.len().div_ceil(parts);
             let done: Vec<Mutex<(crate::watch::Runs, Vec<usize>)>> = (0..parts).map(|_| Mutex::default()).collect();
             crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
                 let part = &pages[(k * each).min(pages.len())..((k + 1) * each).min(pages.len())];
-                *done[k].lock().unwrap_or_else(|e| e.into_inner()) = self.marked_pages(t, part, start, end, looks.as_ref());
+                *done[k].lock().unwrap_or_else(|e| e.into_inner()) = self.marked_pages(t, part, start, end, looks.as_ref(), later);
             });
             let (mut writes, mut taken) = (Vec::new(), Vec::new());
             for part in done {
@@ -1265,7 +1282,7 @@ impl Shadow {
             }
             (writes, taken)
         } else {
-            self.marked_pages(t, pages, start, end, looks.as_ref())
+            self.marked_pages(t, pages, start, end, looks.as_ref(), later)
         };
         let write = |(from, to): (usize, usize)| {
             let len = to - from;
@@ -1284,6 +1301,13 @@ impl Shadow {
                 }
             }
             crate::host::write_mapped(from as *mut u8, src, len);
+            // mac (`RELAY_DECLARE_ALL`): the pages it saved as our
+            // write began (armed for the later submission) take what title
+            // memory holds now, as its arming after this landing would see.
+            if later {
+                // SAFETY: as above.
+                t.refreshed(from, unsafe { std::slice::from_raw_parts(src, len) });
+            }
             crate::alias_verify::gpu_wrote(self, from, len);
             len
         };
@@ -1326,6 +1350,7 @@ impl Shadow {
         start: usize,
         end: usize,
         looks: Option<&crate::copy_back_race::Looks>,
+        later: bool,
     ) -> (crate::watch::Runs, Vec<usize>) {
         let mut writes: crate::watch::Runs = Vec::new();
         let mut taken = Vec::new();
@@ -1339,9 +1364,20 @@ impl Shadow {
             if self.kept_early(page) {
                 continue;
             }
-            // Our own write below must not save the page for this copy again.
-            t.unarm(page / PAGE);
-            let saved = t.saved(page / PAGE);
+            // mac (`RELAY_DECLARE_ALL`): armed for a later
+            // submission, not for this one: seen as the plain order sees it
+            // (nothing armed, nothing saved), the arming and any saved bytes
+            // left for the later one's landing.
+            let saved = if later {
+                if t.changed(page / PAGE) && t.has_saved(page / PAGE) {
+                    crate::host::relay::declare_all::kept();
+                }
+                None
+            } else {
+                // Our own write below must not save the page for this copy again.
+                t.unarm(page / PAGE);
+                t.saved(page / PAGE)
+            };
             if saved.is_none() && t.changed(page / PAGE) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::MarkedKept, 1);
@@ -1746,6 +1782,22 @@ impl Shadow {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&(from, to)).map_or(0, |p| p.0)
     }
 
+    /// mac (`RELAY_DECLARE_ALL`): whether no submission but `by`
+    /// holds a pending range here (none in the air declared on the copy).
+    pub(crate) fn held_only_by(&self, by: u64) -> bool {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).values().all(|&(n, last)| n == 1 && last == by)
+    }
+
+    /// mac (`RELAY_DECLARE_ALL`): the pages submission `by` arms
+    /// here are armed ahead of flights in the air that may write the copy
+    /// ([`crate::host::relay::declare_all`]). Under `widened_source`, which
+    /// a copy-back of marked pages holds throughout: it sees this whole or
+    /// not at all.
+    pub(crate) fn arm_ahead(&self, by: u64) {
+        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+        crate::host::relay::declare_all::note_armed(std::ptr::from_ref(self) as usize, by);
+    }
+
     /// Whether the copy may be brought up to date while a submission still
     /// runs on the host GPU ([`Shadow::update_early`]): its memory is
     /// tracked, and no submitted list declared that its shaders write it
@@ -1881,6 +1933,7 @@ pub(crate) fn forget_early() {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::host::relay::declare_all::clear(std::ptr::from_ref(self) as usize);
         if let Some(slice) = self.slice {
             arena().give_back(slice);
         }
@@ -2008,8 +2061,8 @@ pub(crate) fn view_writes(memory: bool) -> Option<u64> {
     bitmap(memory).map(|b| b.gpu)
 }
 
-/// Tests: the buffer of [`view_writes`].
-#[cfg(test)]
+/// The buffer of [`view_writes`] (made if not yet): the tests, and the
+/// marks slots' tails (`crate::host::relay::marks`, `RELAY_MARKS`).
 pub(crate) fn view_writes_buffer(memory: bool) -> Option<ID3D12Resource> {
     bitmap(memory).map(|b| b._buffer.clone())
 }
@@ -2018,12 +2071,25 @@ thread_local! {
     /// mac (`crate::host::relay::marks`): the next [`take_marks`] on this
     /// thread takes nothing and leaves the marks set.
     static LEAVE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// mac (`crate::host::relay::marks`, `RELAY_MARKS`): the next
+    /// [`take_marks`] on this thread reads the written pages from these
+    /// mappings (a marks slot's copies of each bitmap's), not the bitmaps.
+    static TAKE_COPIES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 /// mac (`crate::host::relay::marks`): whether the next [`take_marks`] on
 /// this thread leaves the bitmaps' marks set for a later look.
 pub(crate) fn leave_marks(leave: bool) {
     LEAVE_MARKS.with(|l| l.set(leave));
+}
+
+/// mac (`crate::host::relay::marks`, `RELAY_MARKS`): the next
+/// [`take_marks`] on this thread reads (and clears) the written pages in
+/// `copies` (mapped, each [`gdkrt_shader::emit::VIEW_WRITE_BITS`] bits;
+/// one per bitmap, other shaders' first), not in the bitmaps. `[0; 2]`:
+/// the bitmaps.
+pub(crate) fn take_copies(copies: [usize; 2]) {
+    TAKE_COPIES.with(|c| c.set(copies));
 }
 
 /// Frees the lock words of emulated 64-bit atomics (`gdkrt_shader::emit`,
@@ -2368,6 +2434,9 @@ pub(crate) type Marked = Vec<(Arc<Shadow>, Vec<usize>)>;
 /// mix with these). Pages of `withheld` ranges are left out; held-back
 /// memory marks are dropped from their copies here, as before.
 pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) -> Marked {
+    // mac (`crate::host::relay::marks`, `RELAY_MARKS`): a marks
+    // slot's copies instead of the bitmaps.
+    let copies = TAKE_COPIES.with(|c| c.replace([0; 2]));
     // mac (`crate::host::relay::marks`): a later flight's look takes them.
     if LEAVE_MARKS.with(|l| l.replace(false)) {
         return Vec::new();
@@ -2377,10 +2446,15 @@ pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withhe
         let Some(b) = bitmap(memory) else {
             continue;
         };
+        let data = match copies[usize::from(memory)] {
+            0 => b.data,
+            copy => copy,
+        };
         let words = (gdkrt_shader::emit::VIEW_WRITE_BITS / 32) as usize;
-        // SAFETY: the mapped bitmap; the GPU is done with it (one submission
-        // runs at a time).
-        let bits = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, words) };
+        // SAFETY: the mapped bitmap, or a slot's mapped copy of its written
+        // pages; the GPU is done with it (one submission runs at a time, or
+        // the flight whose tail wrote the copy has run).
+        let bits = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
         // Marks of offsets past the bitmap land in its last bit, no copy's.
         bits[words - 1] = 0;
         let used = (marks().end as usize).div_ceil(32).min(words);

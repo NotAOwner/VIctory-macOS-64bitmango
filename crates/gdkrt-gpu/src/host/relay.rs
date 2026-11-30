@@ -43,6 +43,7 @@ use super::lander::{self, Why, join, touches};
 use crate::shadow::Shadow;
 
 mod ahead;
+pub(crate) mod declare_all;
 pub(crate) mod gpu_copies;
 pub(crate) mod outside_views;
 pub(crate) mod heaps;
@@ -106,6 +107,11 @@ pub(crate) struct Plan {
     /// It may set marks in the shared written-pages bitmaps (taken whole
     /// by a look, `crate::shadow::take_marks`).
     pub(crate) marks: bool,
+    /// mac (`RELAY_MARKS`, [`marks`]): with [`Plan::marks`], the
+    /// marks slot it took: its lists are followed by the slot's tail, which
+    /// moves the bitmaps' written pages into the slot, and its look reads
+    /// them there.
+    pub(crate) marks_slot: Option<usize>,
     /// Per copy, what its shaders may write (declared; in whole pages where
     /// marked).
     pub(crate) copies: ByCopy,
@@ -646,7 +652,9 @@ fn thread() {
 /// Runs flight `seq`'s landing; then it leaves the line.
 fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
     let started = Instant::now();
+    declare_all::landing(seq);
     work();
+    declare_all::landing(0);
     // (A landing that told nothing: read-ahead checked here.)
     ahead::landed(seq);
     textures_ahead::landed(seq);
@@ -1007,6 +1015,11 @@ pub(crate) fn declare(copy: &Arc<Shadow>, marked: bool) -> u64 {
         DECLARE_ALL[0].fetch_add(1, Relaxed);
         return by;
     }
+    // mac (`RELAY_DECLARE_ALL=1`, `declare_all`): no flight in the
+    // air declared on the copy; its landing leaves the armed pages alone.
+    if declare_all::ahead(copy, marked, by) {
+        return by;
+    }
     DECLARE[if marked { D_WAIT_ARMED } else { D_WAIT_SNAPSHOT }].fetch_add(1, Relaxed);
     DECLARE[D_WAIT_HEAPS].fetch_add(u64::from(heaps), Relaxed);
     DECLARE[D_WAIT_EVERYWHERE].fetch_add(u64::from(everywhere), Relaxed);
@@ -1120,9 +1133,13 @@ pub(crate) fn take_refresh_upto() -> u64 {
 
 /// Before submission `plan` is given: the cap on lists in the air, and
 /// the shared bitmaps (a flight that may mark is not given while another
-/// that may mark has not been looked at: its look takes all marks).
-/// Under the submission lock.
-pub(crate) fn before_give(plan: &Plan) {
+/// that may mark has not been looked at: its look takes all marks; with
+/// `RELAY_MARKS` one that may mark takes a marks slot, and only
+/// such a flight without one is waited for). Under the submission lock.
+pub(crate) fn before_give(plan: &mut Plan) {
+    if plan.marks {
+        plan.marks_slot = marks::take();
+    }
     if !in_air() {
         return;
     }
@@ -1142,8 +1159,10 @@ pub(crate) fn before_give(plan: &Plan) {
         upto
     };
     wait_upto(Why::Cap, upto);
+    // (A flight with a slot has its marks moved out by its tail: only one
+    // without a slot, whose look takes the shared marks, is waited for.)
     if plan.marks
-        && let Some(seq) = last(|f| f.plan.marks && !f.looked)
+        && let Some(seq) = last(|f| f.plan.marks && f.plan.marks_slot.is_none() && !f.looked)
         && let Some(host) = crate::host::host()
     {
         let started = Instant::now();
@@ -1236,6 +1255,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         + &uploads::line_part(frames)
         + &textures_ahead::line_part(frames)
         + &marks::line_part(frames)
+        + &declare_all::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".
