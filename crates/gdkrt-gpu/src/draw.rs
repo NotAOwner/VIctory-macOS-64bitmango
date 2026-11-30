@@ -1055,6 +1055,18 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                // mac (prep115, `READ_MARKS=host`): the read marks
+                // left to the host, from the user data the shader gets, and
+                // for those that read title memory what it is read through,
+                // for the submission.
+                if !t.host.host_reads.is_empty() {
+                    if t.host.host_reads.iter().any(|p| gdkrt_shader::emit::host_slot::loads(p)) {
+                        let draw = self.host_draw(t, &values, compute);
+                        list.note_host_draw(draw);
+                    } else {
+                        list.note_host_reads(&t.host.host_reads, &values);
+                    }
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -1063,6 +1075,10 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+            } else if !t.host.host_reads.is_empty() {
+                // mac (prep115): marks of constant indices and memory alone.
+                let draw = self.host_draw(t, &[], compute);
+                list.note_host_draw(draw);
             }
             for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
                 for &(slot, param) in views {
@@ -1742,6 +1758,44 @@ impl State {
             drop_for(Cause::DrawNotRun);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "mesh");
+        }
+    }
+
+    /// mac (prep115, `READ_MARKS=host`): what the host read marks of
+    /// translation `t` are worked out from at the submission, for a draw or
+    /// dispatch binding the user-data dwords `values`: its root views' title
+    /// addresses, its view heap, and the title address of the first byte of
+    /// each view made for a root view (the root address less its offset in
+    /// the view).
+    fn host_draw(&self, t: &crate::pipeline::Translated, values: &[u32], compute: bool) -> crate::marks::HostDraw {
+        let roots = self.roots_ref(compute);
+        let address = |slot: u8| match roots.get(usize::from(slot)) {
+            Some(&Root::View(address)) if address != 0 => Some(address),
+            _ => None,
+        };
+        let value = |u: &gdkrt_shader::emit::UserData| values.get(u.index as usize).copied();
+        let dynamic = t
+            .host
+            .user_data
+            .iter()
+            .filter(|u| is_root_view(u) && !is_root_view_offset(u))
+            .filter_map(|u| {
+                let offset = t
+                    .host
+                    .user_data
+                    .iter()
+                    .find(|o| is_root_view_offset(o) && o.slot == u.slot)
+                    .and_then(value)
+                    .unwrap_or(0);
+                Some((value(u)?, address(u.slot)?.checked_sub(u64::from(offset))?))
+            })
+            .collect();
+        crate::marks::HostDraw {
+            programs: t.host.host_reads.clone(),
+            user: values.to_vec(),
+            roots: t.host.root_cbvs.iter().filter_map(|&p| Some((u32::from(p), address(p)?))).collect(),
+            heap: self.heaps[0],
+            dynamic,
         }
     }
 

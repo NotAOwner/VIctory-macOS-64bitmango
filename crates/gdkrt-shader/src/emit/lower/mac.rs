@@ -190,6 +190,16 @@ pub(crate) struct Mac {
     /// (64bitMango 759c4d6b measured it, and Metal's bounds-checked pool
     /// views). Table and heap views on Metal are not measured.
     pub wide_loads: bool,
+    /// 16-bit float results through the host's conversion, and the fused
+    /// `v_fma_f16` as an f32 multiply-add ([`super::host16`],
+    /// `emit::Options::f16_host`; from notmytempo): the exact forms' results
+    /// where the host rounds to nearest even and keeps f16 denormals, but
+    /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
+    pub f16_host: bool,
+    /// Quad permutations that are a swap, a broadcast or the identity as
+    /// one quad operation or none ([`super::quad_swap`],
+    /// `emit::Options::quad_swap`; from notmytempo). Exact.
+    pub quad_swap: bool,
     /// Every BVH node test misses without reading the node
     /// (`lower::bvh`, `emit::Options::bvh_miss`): a box node gives no
     /// child, a triangle node the triangle miss. For a title whose
@@ -241,6 +251,21 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// With [`Parts::view_marks`](super::Parts): image reads of texture
+    /// views taken from the heap set no read marks
+    /// (`emit::Options::no_read_marks`; the module notes, "Read marks").
+    pub no_read_marks: bool,
+    /// With [`Parts::view_marks`](super::Parts): stores and atomics through
+    /// heap buffer views set no write marks
+    /// (`emit::Options::no_write_marks`; the module notes, "Write marks").
+    pub no_write_marks: bool,
+    /// Read marks whose heap index is made of user data and constants are
+    /// left to the host (`emit::Options::host_read_marks`,
+    /// [`Lower::mark_view_read`](super::Lower)).
+    pub host_read_marks: bool,
+    /// With [`Mac::host_read_marks`]: those are set in the shader too, from
+    /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
+    pub read_marks_verify: bool,
 }
 
 thread_local! {

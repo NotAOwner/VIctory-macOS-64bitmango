@@ -413,6 +413,26 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And f16 results through the host's conversion (`F16_HOST=1`);
+    // off, nothing.
+    let key = if options.f16_host {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 host");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And quad permutations as one quad operation (`QUAD_SWAP=1`);
+    // off, nothing.
+    let key = if options.quad_swap {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"quad swap");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -563,6 +583,10 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And the marks left out or left to the host (mac, prep115:
+    // `READ_MARKS=0|host|verify`, `WRITE_MARKS=0`); both
+    // in the shader, as before, nothing.
+    let key = marks_key(key, options);
     if key == *build {
         return build;
     }
@@ -588,6 +612,10 @@ pub(crate) fn exact_options(thread_counts: bool) -> gdkrt_shader::emit::Options 
         halves_local: false,
         halves_shared_lds: false,
         thread_counts,
+        // mac (prep115): its dispatches bind their own user data, so their
+        // read marks stay in the shader.
+        host_read_marks: false,
+        read_marks_verify: false,
         ..runtime_options()
     }
 }
@@ -624,6 +652,8 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
+        f16_host: crate::mac_switches::f16_host(),
+        quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
@@ -643,6 +673,11 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
         fast_flush: crate::mac_switches::fast_flush(),
+        // mac (prep115): `READ_MARKS`, `WRITE_MARKS`.
+        no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
+        no_write_marks: !crate::marks::write_marks(),
+        host_read_marks: crate::marks::host_on(),
+        read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
     }
 }
 
@@ -677,6 +712,32 @@ pub(crate) fn host_shader_with(
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
     }
+}
+
+/// [`translation_build`]'s part for the marks (mac, prep115): each kind of
+/// mark left out, and read marks left to the host (and checked), add their
+/// own words; both kept in the shader, as before, nothing.
+fn marks_key(key: [u8; 32], options: gdkrt_shader::emit::Options) -> [u8; 32] {
+    let host = options.host_read_marks;
+    let verify = host && options.read_marks_verify;
+    if !options.no_read_marks && !options.no_write_marks && !host {
+        return key;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&key);
+    if options.no_read_marks {
+        h.update(b"no read marks");
+    }
+    if options.no_write_marks {
+        h.update(b"no write marks");
+    }
+    if host {
+        h.update(b"host read marks");
+    }
+    if verify {
+        h.update(b"read marks verify");
+    }
+    *h.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -824,6 +885,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         heap,
         heap_writes,
         view_marks,
+        host_reads,
     } = s;
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
@@ -880,6 +942,14 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5,
     );
+    // mac (prep115): the read marks the host sets at a draw.
+    word(&mut out, host_reads.len() as u32);
+    for program in host_reads.iter() {
+        word(&mut out, program.len() as u32);
+        for &w in program {
+            word(&mut out, w);
+        }
+    }
     out
 }
 
@@ -946,6 +1016,12 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         root_srv_bytes.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let memory = r.word()?;
+    let n = r.word()? as usize;
+    let mut host_reads = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let len = r.word()? as usize;
+        host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
+    }
     r.0.is_empty().then_some(Ok(HostShader {
         stage,
         dxil,
@@ -962,6 +1038,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
+        host_reads: std::sync::Arc::new(host_reads),
     }))
 }
 
@@ -1087,6 +1164,33 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { halves_uniform_strict: false, ..off }));
     }
 
+    /// f16 results through the host's conversion (`Options::f16_host`)
+    /// change translations, so the cache keys on them; off, the key is the
+    /// one without.
+    #[test]
+    fn the_cache_keys_on_f16_host() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { f16_host: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let wide = gdkrt_shader::emit::Options { wide_loads: true, ..off };
+        assert_ne!(translation_build(wide), translation_build(gdkrt_shader::emit::Options { f16_host: true, ..wide }));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { f16_host: false, ..off }));
+    }
+
+    /// Quad permutations as one quad operation (`Options::quad_swap`)
+    /// change translations, so the cache keys on them, apart from the f16
+    /// switch's; off, the key is the one without.
+    #[test]
+    fn the_cache_keys_on_quad_swap() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { quad_swap: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let f16 = gdkrt_shader::emit::Options { f16_host: true, ..off };
+        assert_ne!(translation_build(f16), translation_build(on));
+        assert_ne!(translation_build(f16), translation_build(gdkrt_shader::emit::Options { quad_swap: true, ..f16 }));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { quad_swap: false, ..off }));
+    }
+
     /// The UAV order across 32-lane halves (`Options::halves_order`)
     /// changes translations, so the cache keys on it; off, the key is the
     /// one without it.
@@ -1138,6 +1242,30 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { fast_flush: false, ..off }));
     }
 
+    /// Each kind of mark left out (mac, prep115: `READ_MARKS=0`,
+    /// `WRITE_MARKS=0`), and read marks left to the host
+    /// (`READ_MARKS=host`, `verify`), change translations, so the
+    /// cache keys on each apart; both kept in the shader, the key is the
+    /// one before the switches.
+    #[test]
+    fn the_cache_keys_on_the_marks_left_out() {
+        let marks = gdkrt_shader::emit::Options { view_marks: true, ..Default::default() };
+        let no_read = gdkrt_shader::emit::Options { no_read_marks: true, ..marks };
+        let no_write = gdkrt_shader::emit::Options { no_write_marks: true, ..marks };
+        let neither = gdkrt_shader::emit::Options { no_read_marks: true, ..no_write };
+        let host = gdkrt_shader::emit::Options { host_read_marks: true, ..marks };
+        let verify = gdkrt_shader::emit::Options { read_marks_verify: true, ..host };
+        let keys = [marks, no_read, no_write, neither, host, verify].map(translation_build);
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j], "{i} and {j}");
+            }
+        }
+        assert_eq!(marks_key(*build(), marks), *build(), "both kept: the key before the switches");
+        let lone_verify = gdkrt_shader::emit::Options { read_marks_verify: true, ..marks };
+        assert_eq!(translation_build(lone_verify), translation_build(marks), "verify alone is nothing");
+    }
+
     fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
@@ -1165,6 +1293,8 @@ mod tests {
             heap: true,
             heap_writes: true,
             view_marks: true,
+            // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
+            host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),
         }
     }
 

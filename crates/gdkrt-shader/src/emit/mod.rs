@@ -230,7 +230,17 @@
 //!   the host makes for the draw) also sets bit
 //!   [`VIEW_READS`] + the view's heap index in the same bitmap, after the
 //!   written pages, where still clear: the host makes views it left null
-//!   until a shader reads them (textures the title placed itself).
+//!   until a shader reads them (textures the title placed itself). Mac
+//!   (prep115): [`Options::no_read_marks`] leaves them out, and
+//!   [`Options::no_write_marks`] the write marks, each on its own. With
+//!   [`Options::host_read_marks`] a read whose heap index is made of the
+//!   program's user data, constants and title memory the draw names is
+//!   not marked by the shader: [`HostShader::host_reads`] holds a
+//!   [`host_slot`] program for each value the index may take, which the
+//!   host runs over the user data it binds at each draw and the memory at
+//!   the submission, and marks for that submission; with
+//!   [`Options::read_marks_verify`] the shader marks it too, at bit
+//!   [`VIEW_READS_VERIFY`] + the index, for the host to check.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -276,6 +286,10 @@ mod flow_tests;
 mod f64_tests;
 #[cfg(test)]
 mod fast_math_tests;
+#[cfg(test)]
+mod f16_host_tests;
+#[cfg(test)]
+mod quad_swap_tests;
 #[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
@@ -347,9 +361,223 @@ pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
-    VIEW_WRITES_BYTES,
+    VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
+    VIEW_WRITES, VIEW_WRITES_BYTES,
 };
+
+/// Mac (prep115, [`Options::host_read_marks`]): most programs a read mark's
+/// heap index gives ([`HostShader::host_reads`]: one for each value a
+/// select or phi on the way may give); past it the mark stays in the
+/// shader.
+pub const HOST_SLOT_CHOICES: u32 = 8;
+/// Mac (prep115): most words of one such program; past it the mark stays in
+/// the shader.
+pub const HOST_SLOT_WORDS: u32 = 512;
+
+/// Mac (prep115, [`Options::host_read_marks`]): the programs that give the
+/// heap index of a read mark the host sets for a draw
+/// ([`HostShader::host_reads`]), in postfix words: [`CONST`] or [`USER`]
+/// and an operand push a value; [`SEL`] pops three (condition, then, else);
+/// [`LOAD_ROOT`] and its operand pop one, [`STRIDE`] one, [`LOAD_HEAP`] two;
+/// [`CMP`] and an
+/// LLVM integer predicate (32 to 41) pop two and push 0 or 1; the others
+/// pop two (`a` then `b` on top) and push `a op b` in 32-bit wrapping
+/// arithmetic, shifts by the translation's constants below 32. [`run`]
+/// runs one over a draw's user data as the shader computes it, and
+/// [`run_with`] with the title memory the draw's views name.
+pub mod host_slot {
+    /// Pushes the next word.
+    pub const CONST: u32 = 0;
+    /// Pushes the user-data dword the next word names (missing: 0, as the
+    /// host binds them).
+    pub const USER: u32 = 1;
+    pub const ADD: u32 = 2;
+    pub const SUB: u32 = 3;
+    pub const MUL: u32 = 4;
+    pub const AND: u32 = 5;
+    pub const OR: u32 = 6;
+    pub const XOR: u32 = 7;
+    pub const SHL: u32 = 8;
+    pub const LSHR: u32 = 9;
+    pub const ASHR: u32 = 10;
+    /// Pops the else value, the then value and the condition: then where
+    /// the condition is not 0.
+    pub const SEL: u32 = 11;
+    /// With the next word an LLVM integer predicate (`pred::EQ` 32 to
+    /// `pred::SLE` 41): 1 where it holds of `a` and `b`, else 0.
+    pub const CMP: u32 = 12;
+    /// Pops a byte offset: the dword there in the title memory of the root
+    /// constant buffer of the root parameter the next word names (the
+    /// draw's root view address).
+    pub const LOAD_ROOT: u32 = 13;
+    /// Pops a byte offset and below it a resource-heap index: the dword at
+    /// that offset of the buffer view in that heap slot, in title memory
+    /// (0 past the view's end, as the shader reads it).
+    pub const LOAD_HEAP: u32 = 14;
+    /// Pops a byte offset: the dword there of the host's view-stride table
+    /// (`t`[`super::VIEW_STRIDES`]: per heap slot, the stride and format
+    /// kind of the buffer view it holds, 0 for none).
+    pub const STRIDE: u32 = 15;
+    /// The smaller of `a` and `b`, unsigned (a select on their compare).
+    pub const UMIN: u32 = 16;
+    /// The larger of `a` and `b`, unsigned.
+    pub const UMAX: u32 = 17;
+
+    /// A dword a program reads from title memory.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Load {
+        /// Of root parameter `param`'s root view, at byte `offset`.
+        Root { param: u32, offset: u32 },
+        /// Of the buffer view in heap slot `index`, at byte `offset`.
+        Heap { index: u32, offset: u32 },
+        /// Of the view-stride table, at byte `offset`.
+        Stride { offset: u32 },
+    }
+
+    /// The value of `program` over the user-data dwords `user`; None for a
+    /// program that is not well formed or reads title memory.
+    pub fn run(program: &[u32], user: &[u32]) -> Option<u32> {
+        run_with(program, user, &mut |_| None)
+    }
+
+    /// Whether `program` reads title memory ([`LOAD_ROOT`], [`LOAD_HEAP`]).
+    pub fn loads(program: &[u32]) -> bool {
+        let mut words = program.iter().copied();
+        while let Some(word) = words.next() {
+            match word {
+                LOAD_ROOT | LOAD_HEAP | STRIDE => return true,
+                CONST | USER | CMP => {
+                    words.next();
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// [`run`] with `memory` answering the program's title-memory dwords
+    /// (None: unknown, and so is the value).
+    pub fn run_with(program: &[u32], user: &[u32], memory: &mut dyn FnMut(Load) -> Option<u32>) -> Option<u32> {
+        let mut stack: Vec<u32> = Vec::with_capacity(8);
+        let mut words = program.iter().copied();
+        while let Some(word) = words.next() {
+            let x = match word {
+                CONST => words.next()?,
+                USER => user.get(words.next()? as usize).copied().unwrap_or(0),
+                SEL => {
+                    let (f, t, c) = (stack.pop()?, stack.pop()?, stack.pop()?);
+                    if c != 0 { t } else { f }
+                }
+                LOAD_ROOT => {
+                    let param = words.next()?;
+                    let offset = stack.pop()?;
+                    memory(Load::Root { param, offset })?
+                }
+                LOAD_HEAP => {
+                    let (offset, index) = (stack.pop()?, stack.pop()?);
+                    memory(Load::Heap { index, offset })?
+                }
+                STRIDE => {
+                    let offset = stack.pop()?;
+                    memory(Load::Stride { offset })?
+                }
+                CMP => {
+                    let pred = words.next()?;
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    let (sa, sb) = (a as i32, b as i32);
+                    u32::from(match pred {
+                        32 => a == b,
+                        33 => a != b,
+                        34 => a > b,
+                        35 => a >= b,
+                        36 => a < b,
+                        37 => a <= b,
+                        38 => sa > sb,
+                        39 => sa >= sb,
+                        40 => sa < sb,
+                        41 => sa <= sb,
+                        _ => return None,
+                    })
+                }
+                _ => {
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    match word {
+                        ADD => a.wrapping_add(b),
+                        SUB => a.wrapping_sub(b),
+                        MUL => a.wrapping_mul(b),
+                        AND => a & b,
+                        OR => a | b,
+                        XOR => a ^ b,
+                        SHL if b < 32 => a << b,
+                        LSHR if b < 32 => a >> b,
+                        ASHR if b < 32 => ((a as i32) >> b) as u32,
+                        UMIN => a.min(b),
+                        UMAX => a.max(b),
+                        _ => return None,
+                    }
+                }
+            };
+            stack.push(x);
+        }
+        (stack.len() == 1).then(|| stack[0])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The words are postfix, in 32-bit wrapping arithmetic, and a
+        /// program that is not well formed gives nothing.
+        #[test]
+        fn programs_run_postfix_in_wrapping_arithmetic() {
+            let user = [7, 0xFFFF_FFE0, 3];
+            assert_eq!(run(&[CONST, 5], &user), Some(5));
+            assert_eq!(run(&[USER, 0, CONST, 2, MUL, USER, 2, ADD], &user), Some(17));
+            assert_eq!(run(&[USER, 1, CONST, 64, ADD, CONST, 5, LSHR], &user), Some(1), "wraps");
+            assert_eq!(run(&[USER, 1, CONST, 4, ASHR], &user), Some(0xFFFF_FFFE));
+            assert_eq!(run(&[CONST, 1, CONST, 31, SHL, CONST, 1, SUB], &user), Some(0x7FFF_FFFF));
+            assert_eq!(run(&[CONST, 6, CONST, 3, XOR, CONST, 12, OR, CONST, 13, AND], &user), Some(13));
+            assert_eq!(run(&[USER, 9], &user), Some(0), "a dword past the user data reads 0");
+            assert_eq!(run(&[CONST, 1, CONST, 32, SHL], &user), None, "a shift past 31");
+            assert_eq!(run(&[CONST, 1, ADD], &user), None, "an operand short");
+            assert_eq!(run(&[CONST, 1, CONST, 2], &user), None, "two values left");
+            assert_eq!(run(&[CONST], &user), None, "a constant short");
+            assert_eq!(run(&[99, 0], &user), None, "an unknown word");
+        }
+
+        /// Compares and selects as LLVM's `icmp` and `select`; loads ask
+        /// the memory, and without one the value is unknown.
+        #[test]
+        fn programs_compare_select_and_load() {
+            let user = [0x20_0005u32, 3];
+            // umin(user[0], 2097151) as the heap index clamp is written.
+            let clamp = [USER, 0, CONST, 2_097_151, CMP, 34, CONST, 2_097_151, USER, 0, SEL];
+            assert_eq!(run(&clamp, &user), Some(2_097_151));
+            assert_eq!(run(&clamp, &[5]), Some(5));
+            assert_eq!(run(&[USER, 0, CONST, 2_097_151, UMIN], &user), Some(2_097_151));
+            assert_eq!(run(&[CONST, 3, CONST, 9, UMAX], &user), Some(9));
+            assert_eq!(run(&[CONST, u32::MAX, CONST, 1, CMP, 40], &user), Some(1), "signed less");
+            assert_eq!(run(&[CONST, u32::MAX, CONST, 1, CMP, 36], &user), Some(0), "unsigned less");
+            // The dword at user[1] * 4 + 8 of heap slot 7, then of root view 2 at 16.
+            let heap = [CONST, 7, USER, 1, CONST, 4, MUL, CONST, 8, ADD, LOAD_HEAP];
+            let root = [CONST, 16, LOAD_ROOT, 2, CONST, 5, LSHR];
+            assert!(loads(&heap) && loads(&root) && !loads(&clamp) && !loads(&[CONST, LOAD_HEAP]));
+            assert_eq!(run(&heap, &user), None, "no memory");
+            let mut asked = Vec::new();
+            let mut memory = |l: Load| {
+                asked.push(l);
+                Some(0x40)
+            };
+            assert_eq!(run_with(&heap, &user, &mut memory), Some(0x40));
+            assert_eq!(run_with(&root, &user, &mut memory), Some(2));
+            assert_eq!(asked, [Load::Heap { index: 7, offset: 20 }, Load::Root { param: 2, offset: 16 }]);
+            assert_eq!(run_with(&heap, &user, &mut |_| None), None, "unknown memory");
+            let stride = [CONST, 9, CONST, 4, MUL, STRIDE];
+            assert!(loads(&stride));
+            assert_eq!(run_with(&stride, &user, &mut |l| (l == Load::Stride { offset: 36 }).then_some(16)), Some(16));
+        }
+    }
+}
 
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -437,8 +665,16 @@ pub struct HostShader {
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
-    /// marks").
+    /// marks"). Also for read marks and the locks of 64-bit atomics, which
+    /// are in that bitmap.
     pub view_marks: bool,
+    /// Mac (prep115, [`Options::host_read_marks`]): the read marks the host
+    /// sets for each draw instead of the shader: [`host_slot`] programs
+    /// that give, from the draw's user data and the title memory its views
+    /// name, the heap index of every texture view the program may read
+    /// through the heap at an index made of these (module notes, "Read
+    /// marks").
+    pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
 }
 
 impl HostShader {
@@ -600,6 +836,23 @@ pub struct Options {
     /// (`lower::Mac::wide_loads`; after 64bitMango 759c4d6b and
     /// fxceless/gdkrt-fork c36971b2). The shader cache keys on it. Mac.
     pub wide_loads: bool,
+    /// 16-bit float results are the host's conversion
+    /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
+    /// program's MODE asks for that) instead of rounded in integer code,
+    /// and the fused `v_fma_f16` an f32 multiply-add before it
+    /// (`lower::host16`; from notmytempo, credit ryriiiigh). The same
+    /// results where the host's conversion rounds to nearest even and keeps
+    /// f16 denormals, apart from a fused multiply-add whose f32 sum lands
+    /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
+    /// The shader cache keys on it. Mac.
+    pub f16_host: bool,
+    /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
+    /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
+    /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
+    /// every lane reads the same one, and no read for the identity, instead
+    /// of four reads and a select (`lower::quad_swap`; from notmytempo,
+    /// credit ryriiiigh). Exact. The shader cache keys on it. Mac.
+    pub quad_swap: bool,
     /// Every BVH node test (`image_bvh_intersect_ray`, `_bvh64_`) misses
     /// without reading the node: a box node gives no child, a triangle
     /// node the triangle miss (`lower::bvh`; after trustno1-coder
@@ -740,6 +993,35 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// notmytempo's `FAST_MATH`). The shader cache keys on it.
     pub fast_flush: bool,
+    /// With [`Options::view_marks`]: no read marks (module notes, "Read
+    /// marks"); write marks as before. The host then never learns which
+    /// texture views a program takes from the heap reads, so views left
+    /// null until read stay null: for measurements. The shader cache keys
+    /// on it. Mac.
+    pub no_read_marks: bool,
+    /// With [`Options::view_marks`]: no write marks (module notes, "Write
+    /// marks"); read marks as before. Shaders' writes through heap buffer
+    /// views then go back into title memory only where a list declared
+    /// them: for measurements. The shader cache keys on it. Mac.
+    pub no_write_marks: bool,
+    /// With [`Options::view_marks`] (mac, prep115): a read mark whose heap
+    /// index is made of the program's user data, constants, and dwords of
+    /// title memory the draw names (root constant buffers at constant rows,
+    /// heap buffer views at indices and offsets made of these) is left to
+    /// the host ([`HostShader::host_reads`]), which works the index out for
+    /// each draw from the user data it binds and that memory at the draw's
+    /// submission, and marks it before the submission runs. Every slot the
+    /// shader would mark, or more, where title memory then holds what the
+    /// shader reads (not where the GPU writes it first: the verify mode
+    /// counts those). A mark repeated in the same block with no branch
+    /// since is left out (exact). The others stay in the shader. The
+    /// shader cache keys on it.
+    pub host_read_marks: bool,
+    /// With [`Options::host_read_marks`] (mac, prep115): the marks left to
+    /// the host are set by the shader as well, in their own bits from
+    /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
+    /// out. The shader cache keys on it.
+    pub read_marks_verify: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1269,6 +1551,8 @@ fn emit_form(
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,
+            f16_host: options.f16_host,
+            quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
@@ -1282,6 +1566,10 @@ fn emit_form(
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             fast_flush: options.fast_flush,
+            no_read_marks: options.no_read_marks,
+            no_write_marks: options.no_write_marks,
+            host_read_marks: options.host_read_marks,
+            read_marks_verify: options.host_read_marks && options.read_marks_verify,
         },
     };
     let l = match lower::lower_pruned(&parts(st, res), keep) {
@@ -1322,6 +1610,7 @@ fn emit_form(
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: std::sync::Arc::new(l.host_reads),
     })
 }
 
@@ -1973,6 +2262,7 @@ mod tests {
             heap: false,
             heap_writes: false,
             view_marks: false,
+            host_reads: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1991,6 +2281,7 @@ mod tests {
                 heap: false,
                 heap_writes: false,
                 view_marks: false,
+                host_reads: Default::default(),
             })
         };
         let ps = file("REF_PS", crate::HwStage::Ps).unwrap_or(ps);

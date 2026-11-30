@@ -150,9 +150,15 @@ pub const ATOMIC_LOCKS_AT: u32 = (VIEW_READS + HEAP_VIEWS) / 8;
 /// without the lock (`emit`, "Atomic locks"); the host reads and clears it
 /// after a submission.
 pub const ATOMIC_LOCKS_GAVE_UP_AT: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
+/// Mac (prep115, `Options::read_marks_verify`): the first bit of the
+/// second set of read marks, past the count of lanes that gave up: one bit
+/// per resource-heap index, set by the reads whose marks the host sets
+/// (`HostShader::host_reads`), so it can count those it did not work out.
+pub const VIEW_READS_VERIFY: u32 = (ATOMIC_LOCKS_GAVE_UP_AT + 4) * 8;
 /// The bytes of the buffer bound at `u`[`VIEW_WRITES`]: the written pages,
-/// the read marks, the lock words, then the count of lanes that gave up.
-pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_GAVE_UP_AT + 4;
+/// the read marks, the lock words, the count of lanes that gave up, then
+/// the verify read marks.
+pub const VIEW_WRITES_BYTES: u32 = (VIEW_READS_VERIFY + HEAP_VIEWS) / 8;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -243,6 +249,9 @@ pub(crate) struct Shader {
     /// lowered uses.
     pub texture_index: std::collections::HashMap<V, V>,
     pub texture_reads: Vec<V>,
+    /// Mac (prep115): the read marks left to the host
+    /// (`HostShader::host_reads`), each program once.
+    pub host_reads: Vec<Vec<u32>>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -315,6 +324,7 @@ impl Shader {
             view_index: std::collections::HashMap::new(),
             texture_index: std::collections::HashMap::new(),
             texture_reads: Vec::new(),
+            host_reads: Default::default(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,

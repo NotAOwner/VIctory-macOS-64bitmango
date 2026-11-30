@@ -165,6 +165,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -331,6 +332,7 @@ fn program() -> HostShader {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -585,6 +587,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -730,6 +733,7 @@ fn writes_through_views_mark_their_pages() {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -904,7 +908,7 @@ fn typed_store_marks_use_the_element_stride_at_page_boundaries() {
 /// table read makes its slot on the host).
 #[test]
 fn heap_direct_texture_reads_mark_their_heap_index() {
-    let lower_with = |root: RootType, used: Vec<UsedResource>, offset: u32| {
+    let lower_mac = |root: RootType, used: Vec<UsedResource>, offset: u32, mac: lower::Mac| {
         let mut w = vec![s_mov_b32(5, ZERO as u8)];
         w.extend(s_load(3, 12, 4, offset));
         w.push(S_WAITCNT_ALL);
@@ -954,10 +958,11 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             bias_as_gradients: false,
             narrow_waves: false,
             halves_local: Default::default(),
-            mac: Default::default(),
+            mac,
         })
         .expect("lower")
     };
+    let lower_with = |root, used, offset| lower_mac(root, used, offset, Default::default());
     let table = lower_with(
         RootType::Table,
         vec![UsedResource {
@@ -975,6 +980,32 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     assert!(!table.view_marks, "a table read marks nothing");
     let l = lower_with(RootType::ResourceHeap, Vec::new(), 32);
     assert!(l.view_marks && l.heap, "a heap-direct read is marked");
+    assert_eq!(l.shape.atomics.len(), 1, "one guarded atomic: the read mark");
+    // mac (prep115): without read marks (`Options::no_read_marks`) the read
+    // binds no bitmap and has no atomic; without write marks it keeps its
+    // read mark.
+    let no_read = lower_mac(RootType::ResourceHeap, Vec::new(), 32, lower::Mac { no_read_marks: true, ..Default::default() });
+    assert!(!no_read.view_marks && no_read.heap && no_read.shape.atomics.is_empty(), "no read mark");
+    let no_write = lower_mac(RootType::ResourceHeap, Vec::new(), 32, lower::Mac { no_write_marks: true, ..Default::default() });
+    assert!(no_write.view_marks && no_write.shape.atomics.len() == 1, "the read mark stays without write marks");
+    // mac (prep115): left to the host (`Options::host_read_marks`), the
+    // read of heap byte 32 has no mark and binds no bitmap; its program
+    // gives index 1 over the host's user data. With verify the shader marks
+    // it too, once.
+    let host = lower_mac(RootType::ResourceHeap, Vec::new(), 32, lower::Mac { host_read_marks: true, ..Default::default() });
+    assert!(!host.view_marks && host.shape.atomics.is_empty(), "no mark in the shader");
+    assert_eq!(host.host_reads.len(), 1, "{:?}", host.host_reads);
+    let user = vec![0u32; 8];
+    assert_eq!(super::host_slot::run(&host.host_reads[0], &user), Some(1), "{:?}", host.host_reads);
+    let verify = lower_mac(
+        RootType::ResourceHeap,
+        Vec::new(),
+        32,
+        lower::Mac { host_read_marks: true, read_marks_verify: true, ..Default::default() },
+    );
+    assert!(verify.view_marks && verify.shape.atomics.len() == 1, "verify marks in the shader too");
+    assert_eq!(verify.host_reads, host.host_reads);
+    assert!(lower_with(RootType::ResourceHeap, Vec::new(), 32).host_reads.is_empty(), "none by default");
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
@@ -991,6 +1022,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -1107,6 +1139,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -1310,6 +1343,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         heap: vs_lowered.heap,
         heap_writes: vs_lowered.heap_writes,
         view_marks: vs_lowered.view_marks,
+        host_reads: Default::default(),
     };
 
     let ps_words: [u32; 12] = [
@@ -1389,6 +1423,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         heap: ps_lowered.heap,
         heap_writes: ps_lowered.heap_writes,
         view_marks: ps_lowered.view_marks,
+        host_reads: Default::default(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1864,6 +1899,7 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
+        host_reads: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");

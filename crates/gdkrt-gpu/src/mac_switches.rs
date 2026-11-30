@@ -735,6 +735,45 @@ mod wide_load_tests {
     }
 }
 
+/// From notmytempo (credit ryriiiigh): whether 16-bit float results are the
+/// host's conversion and the fused `v_fma_f16` an f32 multiply-add before it
+/// (`gdkrt_shader::emit::Options::f16_host`, `lower::host16` there): only
+/// with `F16_HOST=1`. The results are the exact forms' where the
+/// host's conversion rounds to nearest even and keeps f16 denormals, apart
+/// from a fused multiply-add whose f32 sum lands on an f16 midpoint (one
+/// f16 ulp). D3DMetal's conversion is measured by
+/// `tools/macos/f16-host-probe.sh`. Measured 30 Nov on the M4 Pro: D3DMetal's
+/// f32-to-f16 conversion truncates (217,095 of about 508,000 probed inputs
+/// one f16 step toward zero), so the switch is not exact here and must stay
+/// off (`notes/shader-compare.md`, last section).
+pub(crate) fn f16_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("F16_HOST").ok().as_deref(), false);
+        if on {
+            tracing::info!("F16_HOST=1: 16-bit float results go through the host's conversion, fused f16 multiply-adds through an f32 multiply-add");
+        }
+        on
+    })
+}
+
+/// From notmytempo's `quad_pick` (credit ryriiiigh): whether quad
+/// permutations in pixel and mesh programs that swap lanes across X, Y or
+/// the diagonal, read one lane or none are one quad operation instead of
+/// four quad reads and a select
+/// (`gdkrt_shader::emit::Options::quad_swap`, `lower::quad_swap` there):
+/// only with `QUAD_SWAP=1`. Exact.
+pub(crate) fn quad_swap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("QUAD_SWAP").ok().as_deref(), false);
+        if on {
+            tracing::info!("QUAD_SWAP=1: quad swaps and broadcasts are one quad operation");
+        }
+        on
+    })
+}
+
 /// `DISPATCH_CLAMPS`'s rule: on only for `1`.
 fn dispatch_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")

@@ -31,11 +31,13 @@ mod f64_cvt;
 mod f64_sum;
 mod fast_math;
 mod halves;
+mod host16;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
 mod mesh;
+mod quad_swap;
 mod thread_counts;
 mod together;
 pub(crate) mod uav_order;
@@ -49,6 +51,8 @@ pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]
 pub(crate) use mac::early_depth as early_depth_rule;
 pub(crate) use mac::take_uav_size_queries;
+#[cfg(test)]
+pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use uav_order::take_halves_order;
 use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
@@ -104,8 +108,11 @@ pub(crate) struct Lowered {
     pub heap: bool,
     pub heap_writes: bool,
     /// Marks the pages it writes through buffer views (`emit`, "Write
-    /// marks").
+    /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
     pub view_marks: bool,
+    /// Mac (prep115): the read marks left to the host
+    /// (`HostShader::host_reads`).
+    pub host_reads: Vec<Vec<u32>>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -127,6 +134,12 @@ pub(crate) struct Lowered {
     /// "Lock writers").
     #[cfg(test)]
     pub lock_calls: [usize; 3],
+    /// Written f32-to-f16 conversions and f32 multiply-adds (`host16`).
+    #[cfg(test)]
+    pub f16_calls: [usize; 2],
+    /// Written quad reads and quad swaps (`quad_swap`).
+    #[cfg(test)]
+    pub quad_calls: [usize; 2],
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
@@ -226,6 +239,23 @@ thread_local! {
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests (mac, the marks census): the read marks this thread's
+    /// translations wrote, by what their heap index is made of
+    /// ([`super::bitcode::MadeOf`], in its order), then the write marks,
+    /// then the read marks left out as set already in the same block, then
+    /// those left to the host (both with host read marks). Counted per
+    /// lowering attempt;
+    /// [`take_mark_sites`] clears them.
+    pub(crate) static MARK_SITES: std::cell::Cell<[u32; 7]> = const { std::cell::Cell::new([0; 7]) };
+    /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
+    /// other kinds shown so far on this thread.
+    pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests (mac): [`MARK_SITES`] since the last call, cleared.
+#[cfg(test)]
+pub(crate) fn take_mark_sites() -> [u32; 7] {
+    MARK_SITES.with(|m| m.replace([0; 7]))
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -245,6 +275,9 @@ pub(crate) fn lower_pruned(
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
         #[cfg(test)]
         let kept = fresh.as_ref().unwrap_or(&kept);
+        // Tests: the marks census counts the last attempt's marks.
+        #[cfg(test)]
+        MARK_SITES.set([0; 7]);
         match Lower::new(parts, &bad, keep, &kept).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -371,6 +404,11 @@ struct Lower<'a> {
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
+    /// last, by heap index, and the block the code went on in after each
+    /// ([`Lower::mark_view_read`]): a read of the same index while the code
+    /// is still in that block needs none.
+    read_marked: Vec<(V, usize)>,
     /// Handles of root SRVs and UAVs read as bounded views, by user-data
     /// dword ([`Lower::root_view`]).
     root_views: Map<u32, V>,
@@ -988,6 +1026,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
@@ -1848,6 +1887,7 @@ impl<'a> Lower<'a> {
             heap: self.heap[0],
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
+            host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -1865,6 +1905,12 @@ impl<'a> Lower<'a> {
                 "dx.op.atomicCompareExchange.i32",
             ]
             .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            f16_calls: ["dx.op.legacyF32ToF16", "dx.op.tertiary.f32"]
+                .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
+                .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
                 loads: [
@@ -2885,6 +2931,9 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
+        if self.f16_host() {
+            return self.narrow16_host(f);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -3648,9 +3697,13 @@ impl<'a> Lower<'a> {
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    fn quad_pick(&mut self, x: V, src: V) -> V {
+    /// lane must be a constant; `pattern`, where the permutation is a
+    /// constant one, for its quad form (`quad_swap`).
+    fn quad_pick(&mut self, x: V, src: V, pattern: Option<u8>) -> V {
         self.s.flags |= flags::WAVE_OPS;
+        if let Some(r) = self.quad_swap_pick(x, pattern) {
+            return r;
+        }
         let c = self.cur;
         let three = self.s.m.i32(3);
         let q = self.s.m.bin(c, Bin::And, src, three);
@@ -3742,13 +3795,14 @@ impl<'a> Lower<'a> {
         src: V,
         guard: Option<V>,
         mesh_quad: bool,
+        pattern: Option<u8>,
     ) -> Option<V> {
         let c = self.cur;
         if self.s.pixel {
             let g = guard?;
             let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
             let active_i32 = self.s.m.select(c, g, one, zero);
-            let picked = self.quad_pick(active_i32, src);
+            let picked = self.quad_pick(active_i32, src, pattern);
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
         if !mesh_quad
@@ -3863,9 +3917,10 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
             let use_quad = mesh_quad || self.helpers_read(quad);
-            let src_ok = self.src_lane_active(inst, src, guard, mesh_quad);
+            let pattern = quad_swap::swizzle_pattern(offset);
+            let src_ok = self.src_lane_active(inst, src, guard, mesh_quad, pattern);
             let mut r = if use_quad {
-                self.quad_pick(x, src)
+                self.quad_pick(x, src, pattern)
             } else {
                 let safe_src = match src_ok {
                     Some(ok) => self.s.m.select(c, ok, src, lane),
@@ -5319,6 +5374,20 @@ impl<'a> Lower<'a> {
         (self.as_int(a), self.as_int(b))
     }
 
+    /// Whether stores and atomics through heap buffer views set write marks
+    /// (module notes, "Write marks"): [`Parts::view_marks`] without
+    /// [`Mac::no_write_marks`].
+    pub(crate) fn write_marks(&self) -> bool {
+        self.x.view_marks && !self.x.mac.no_write_marks
+    }
+
+    /// Whether image reads of texture views taken from the heap set read
+    /// marks (module notes, "Read marks"): [`Parts::view_marks`] without
+    /// [`Mac::no_read_marks`].
+    pub(crate) fn read_marks(&self) -> bool {
+        self.x.view_marks && !self.x.mac.no_read_marks
+    }
+
     /// Marks the pages a write of `bytes` bytes at byte `x` of the unordered
     /// buffer view `h` touches, in the lanes `guard` lets through (module
     /// notes, "Write marks"): the bits of its first and last byte, set only
@@ -5326,12 +5395,18 @@ impl<'a> Lower<'a> {
     /// nearly always do). Nothing for handles that are no heap view, or
     /// without [`Parts::view_marks`].
     fn mark_view_write(&mut self, h: V, x: V, bytes: V, guard: Option<V>) {
-        if !self.x.view_marks {
+        if !self.write_marks() {
             return;
         }
         let Some(&index) = self.s.view_index.get(&h) else {
             return;
         };
+        #[cfg(test)]
+        MARK_SITES.with(|m| {
+            let mut x = m.get();
+            x[4] += 1;
+            m.set(x);
+        });
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let table = self.s.view_marks_handle();
         let c = self.cur;
@@ -6627,17 +6702,24 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl, fi)
             }
         };
+        let pattern = match dpp {
+            Dpp::Row {
+                ctrl: ctrl @ 0..=0xFF,
+                ..
+            } => Some(ctrl as u8),
+            _ => None,
+        };
         let src_active = if fi {
             None
         } else {
-            self.src_lane_active(inst, src, guard, mesh_quad)
+            self.src_lane_active(inst, src, guard, mesh_quad, pattern)
         };
         let valid = match (inside, src_active) {
             (Some(in_b), Some(act)) => Some(self.s.m.bin(c, Bin::And, in_b, act)),
             (a, b) => a.or(b),
         };
         let mut r = if use_quad {
-            self.quad_pick(x, src)
+            self.quad_pick(x, src, pattern)
         } else {
             let safe_src = match valid {
                 Some(ok) => self.s.m.select(c, ok, src, lane),
@@ -7839,7 +7921,7 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_fsrc(inst, 2)?
             };
-            if name == "v_fma_f16" && self.mode16 != Some(3) {
+            if name == "v_fma_f16" && self.mode16 != Some(3) && !self.f16_host() {
                 if v.omod != 0 {
                     return Err("an output modifier on a 16-bit operation");
                 }
@@ -7848,7 +7930,7 @@ impl<'a> Lower<'a> {
             }
             let r = match name {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
+                // product is exact; the sum rounds twice; `host16`).
                 "v_fma_f16" | "v_fmac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
@@ -9237,14 +9319,77 @@ impl<'a> Lower<'a> {
     /// "Read marks") where it is still clear. Nothing without
     /// [`Parts::view_marks`].
     fn mark_view_read(&mut self, index: V) {
-        if !self.x.view_marks {
+        if !self.read_marks() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let made = self.s.m.made_of(index, self.user_data) as usize;
+            if made == 3 && MARK_SHOWN.get() < 3 && std::env::var_os("MARKS_CENSUS_SHOW").is_some() {
+                MARK_SHOWN.set(MARK_SHOWN.get() + 1);
+                eprintln!("marks census: other index {}", self.s.m.describe(index, std::env::var("MARKS_CENSUS_SHOW").ok().and_then(|d| d.parse().ok()).unwrap_or(7)));
+            }
+            MARK_SITES.with(|m| {
+                let mut x = m.get();
+                x[made] += 1;
+                m.set(x);
+            });
+        }
+        // Mac (prep115): an index made of user data, constants and title
+        // memory the draw names (root constant buffers, heap buffer views)
+        // is left to the host (`HostShader::host_reads`), which works it out
+        // for each draw from the user data it binds and that memory at the
+        // submission; with verify the shader also marks it, in the bits the
+        // host checks them against.
+        let mut first = super::VIEW_READS;
+        if self.x.mac.host_read_marks
+            && let Some(programs) = self.s.m.slot_programs(index, self.user_data, &self.s.root_cbvs)
+        {
+            #[cfg(test)]
+            {
+                MARK_SITES.with(|m| {
+                    let mut x = m.get();
+                    x[6] += 1;
+                    m.set(x);
+                });
+                if MARK_SHOWN.get() < 3 && std::env::var_os("MARKS_CENSUS_SHOW").is_some() {
+                    MARK_SHOWN.set(MARK_SHOWN.get() + 1);
+                    eprintln!("marks census: host programs {programs:?} for {}", self.s.m.describe(index, 14));
+                }
+            }
+            for p in programs {
+                if !self.s.host_reads.contains(&p) {
+                    self.s.host_reads.push(p);
+                }
+            }
+            if !self.x.mac.read_marks_verify {
+                return;
+            }
+            first = super::VIEW_READS_VERIFY;
+        } else {
+            #[cfg(test)]
+            if self.x.mac.host_read_marks && std::env::var_os("MARKS_CENSUS_SHOW_MISSED").is_some() {
+                eprintln!("marks census: not the host's: {}", self.s.m.describe(index, 16));
+            }
+        }
+        // Mac (prep115, with host read marks): a mark of the index this
+        // block already set, with no branch since, is set again by the same
+        // threads, so none is written (its bit is set by then).
+        let once = self.x.mac.host_read_marks;
+        if once && self.read_marked.iter().any(|&(v, b)| v == index && b == self.cur) {
+            #[cfg(test)]
+            MARK_SITES.with(|m| {
+                let mut x = m.get();
+                x[5] += 1;
+                m.set(x);
+            });
             return;
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let bitmap = self.s.view_writes_handle();
         let c = self.cur;
         let (base, k5, k2, k31, one, zero) =
-            (k(self, super::VIEW_READS), k(self, 5), k(self, 2), k(self, 31), k(self, 1), k(self, 0));
+            (k(self, first), k(self, 5), k(self, 2), k(self, 31), k(self, 1), k(self, 0));
         let n = self.s.m.bin(c, Bin::Add, index, base);
         let word = self.s.m.bin(c, Bin::LShr, n, k5);
         let word = self.s.m.bin(c, Bin::Shl, word, k2);
@@ -9259,6 +9404,11 @@ impl<'a> Lower<'a> {
         // Operation 2 is OR.
         self.atomic_bin_op(self.cur, &[bitmap, k2, word, iu, iu, bit]);
         self.end_guarded(at, &[]);
+        if once {
+            let cur = self.cur;
+            self.read_marked.retain(|&(_, b)| b == cur);
+            self.read_marked.push((index, cur));
+        }
     }
 
     fn image_op(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

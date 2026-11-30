@@ -27,6 +27,8 @@ const ORDER: Mac = Mac {
     walk: false,
     across: false,
     wide_loads: false,
+    f16_host: false,
+    quad_swap: false,
     bvh_miss: false,
     lds_rounds: false,
     descriptor_as_data: false,
@@ -40,6 +42,10 @@ const ORDER: Mac = Mac {
     fast_math: false,
     fast_first: false,
     fast_flush: false,
+    no_read_marks: false,
+    no_write_marks: false,
+    host_read_marks: false,
+    read_marks_verify: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.
@@ -683,6 +689,7 @@ mod gpu {
             heap: l.heap,
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
+            host_reads: Default::default(),
         };
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),
