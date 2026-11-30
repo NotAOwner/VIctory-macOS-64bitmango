@@ -47,6 +47,7 @@ pub(crate) mod gpu_copies;
 pub(crate) mod outside_views;
 pub(crate) mod heaps;
 mod programs;
+pub(crate) mod textures_ahead;
 pub(crate) mod uploads;
 #[cfg(test)]
 pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
@@ -1228,6 +1229,7 @@ pub(crate) fn line_part(frames: f64) -> String {
         + &heaps::line_part(frames)
         + &super::present_ahead::line_part(frames)
         + &uploads::line_part(frames)
+        + &textures_ahead::line_part(frames)
 }
 
 /// [`HITS`] of `gate` a frame, taken: "a/b/c/d/e".
@@ -1655,6 +1657,8 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
     // What this landing took from the GPU (also any waited finish's before).
     let changed = std::mem::take(&mut verify().changed);
     let by_table = std::mem::take(&mut verify().by_table);
+    // mac (30 November): texture refreshes that could have gone ahead of it.
+    textures_ahead::verify_landed(value, &set.copies, &set.extra, &by_table);
     VSTATS[V_LANDING_NS].fetch_add(landing.as_nanos() as u64, Relaxed);
     let planned = {
         let mut v = verify();
