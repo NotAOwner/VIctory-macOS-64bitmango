@@ -292,6 +292,8 @@ mod lds_order_tests;
 mod lds_rounds_tests;
 mod lower;
 #[cfg(test)]
+mod clean_tests;
+#[cfg(test)]
 mod mac_tests;
 #[cfg(test)]
 mod mark_tests;
@@ -698,6 +700,35 @@ pub struct Options {
     /// of trustno1-coder/gdkrt-NVIDIA #2421 (steven-seagull27, 8be4a73f).
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
+    /// The clean-up passes run over each translated module before it is
+    /// written ([`clean`]: a set of its bits; 0, the default: none, the
+    /// module as lowering made it). Every pass is exact: the program
+    /// computes the same values and has the same effects for every input,
+    /// with fewer instructions (unread values and duplicates left out,
+    /// integer constants folded, guards a branch already decided taken as
+    /// decided). From notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. The
+    /// shader cache keys on it. Mac.
+    pub shader_clean: u32,
+}
+
+/// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
+/// from notmytempo's `emit/bitcode/opt.rs`).
+pub mod clean {
+    /// Instructions without an effect that nothing reads are left out.
+    pub const DEAD: u32 = super::bitcode::opt::DEAD;
+    /// Integer arithmetic on constants is done, identities give their
+    /// operand, a branch on a constant goes one way.
+    pub const FOLD: u32 = super::bitcode::opt::FOLD;
+    /// An instruction without an effect that repeats one every path to it
+    /// ran gives that one's result.
+    pub const REUSE: u32 = super::bitcode::opt::REUSE;
+    /// Behind a branch, its condition (and what it was made of) is known.
+    pub const FACTS: u32 = super::bitcode::opt::FACTS;
+    /// Within a block, a read of a place read before gives that read's
+    /// value while nothing is stored between.
+    pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Every pass.
+    pub const ALL: u32 = super::bitcode::opt::ALL;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1090,6 +1121,9 @@ fn emit_pruned(
     options: Options,
     keep: Option<&lower::KeptOutputs>,
 ) -> Result<HostShader, ShaderError> {
+    // Mac (`Options::shader_clean`): the modules made from here on get the
+    // clean-up passes.
+    let _clean = shader::CleanScope::new(options.shader_clean);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none()

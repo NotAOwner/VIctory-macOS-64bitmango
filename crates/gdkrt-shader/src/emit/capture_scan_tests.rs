@@ -330,3 +330,136 @@ fn halves_scan() {
         println!("{what}: {n}");
     }
 }
+
+/// Mac (prep110): the clean-up passes (`Options::shader_clean`, from
+/// notmytempo's `emit/bitcode/opt.rs`) over the recorded containers. Each is
+/// translated with the run's options and every pass; for the module it
+/// keeps, `bitcode::opt::check` gives the written instructions (joins
+/// included), blocks and conditional branches and the bitcode's bytes
+/// without and with the passes, whether the module is in SSA form, and
+/// whether it does what it did on made-up inputs. One line per program to
+/// `CAPTURE_SCAN_OUT`; totals by stage printed. Usage as [`capture_scan`],
+/// with `capture_scan::shader_clean_scan`; `CAPTURE_SCAN_THREADS` (default 4).
+#[test]
+#[ignore]
+fn shader_clean_scan() {
+    use super::bitcode::opt::check;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::env::var("CAPTURE_SCAN_OUT").unwrap();
+    let threads: usize = std::env::var("CAPTURE_SCAN_THREADS")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(4);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    files.sort();
+    let next = AtomicUsize::new(0);
+    let lines = Mutex::new(Vec::<(String, String)>::new());
+    let tally = Mutex::new(BTreeMap::<String, [usize; 8]>::new());
+    let add = |key: String, v: [usize; 8]| {
+        let mut t = tally.lock().unwrap();
+        let e = t.entry(key).or_default();
+        for (a, b) in e.iter_mut().zip(v) {
+            *a += b;
+        }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(sc, || {
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = files.get(k) else { break };
+                        let hash = path.file_stem().unwrap().to_string_lossy().to_string();
+                        let bytes = std::fs::read(path).unwrap();
+                        let r = catch_unwind(AssertUnwindSafe(|| {
+                            check::arm(true);
+                            let options = crate::emit::Options {
+                                shader_clean: crate::emit::clean::ALL,
+                                ..run_options(&hash)
+                            };
+                            let t = crate::emit::translate_with(&bytes, options);
+                            let found = t.as_ref().ok().map(|s| (s.stage, check::take(&s.dxil)));
+                            check::arm(false);
+                            found
+                        }));
+                        let line = match r {
+                            Err(_) => {
+                                add("panicked".into(), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                "panicked".to_string()
+                            }
+                            Ok(None) => {
+                                add("refused".into(), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                continue;
+                            }
+                            Ok(Some((stage, None))) => {
+                                add(format!("{stage:?} no report"), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                format!("{stage:?} no report")
+                            }
+                            Ok(Some((stage, Some(rep)))) => {
+                                let (b, a) = (rep.before, rep.after);
+                                let v = [1, b.1, a.1, b.0, a.0, b.2, a.2, 0];
+                                add(format!("{stage:?}"), v);
+                                add("all".into(), [1, b.1, a.1, b.0, a.0, b.2, a.2, 0]);
+                                add("all bytes".into(), [1, rep.bytes_before, rep.bitcode.0, 0, 0, 0, 0, 0]);
+                                let mut flags = Vec::new();
+                                if let Some(d) = &rep.differs {
+                                    add("differs".into(), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                    flags.push(format!("DIFFERS {d}"));
+                                }
+                                if let Some(e) = &rep.ssa_before {
+                                    add("ssa before".into(), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                    flags.push(format!("ssa_before {e}"));
+                                }
+                                if let Some(e) = &rep.ssa_after {
+                                    add("ssa after".into(), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                    flags.push(format!("SSA_AFTER {e}"));
+                                }
+                                if rep.cut {
+                                    add("cut".into(), [1, 0, 0, 0, 0, 0, 0, 0]);
+                                    flags.push("cut".into());
+                                }
+                                format!(
+                                    "{stage:?} insts {} {} blocks {} {} branches {} {} bytes {} {} {}",
+                                    b.1, a.1, b.0, a.0, b.2, a.2, rep.bytes_before, rep.bitcode.0,
+                                    flags.join(" ")
+                                )
+                            }
+                        };
+                        lines.lock().unwrap().push((hash, line));
+                    }
+                })
+                .unwrap();
+        }
+    });
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    let mut per = std::fs::File::create(&out).unwrap();
+    writeln!(per, "hash stage insts_before insts_after blocks_before blocks_after branches_before branches_after bytes_before bytes_after flags").unwrap();
+    for (hash, line) in &lines {
+        writeln!(per, "{hash} {line}").unwrap();
+    }
+    println!("containers {}", files.len());
+    for (what, v) in tally.into_inner().unwrap() {
+        if what == "all bytes" {
+            let cut = 100.0 * (v[1] as f64 - v[2] as f64) / v[1].max(1) as f64;
+            println!("bitcode bytes: {} -> {} (-{cut:.1} %)", v[1], v[2]);
+        } else if v[1] > 0 {
+            let pct = |x: usize, y: usize| 100.0 * (x as f64 - y as f64) / x.max(1) as f64;
+            println!(
+                "{what}: {} programs, instructions {} -> {} (-{:.1} %), blocks {} -> {} (-{:.1} %), branches {} -> {} (-{:.1} %)",
+                v[0], v[1], v[2], pct(v[1], v[2]), v[3], v[4], pct(v[3], v[4]), v[5], v[6], pct(v[5], v[6])
+            );
+        } else {
+            println!("{what}: {}", v[0]);
+        }
+    }
+}

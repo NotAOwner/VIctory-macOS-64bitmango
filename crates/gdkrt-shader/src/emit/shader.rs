@@ -2,9 +2,60 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V, pred};
+use super::bitcode::{Attr, Md, Module, Ty, V, opt, pred};
 use super::container::{self, Binding, Psv, SigElement};
 use crate::native::HwStage;
+
+thread_local! {
+    /// The clean-up passes ([`opt`]) that [`Shader::new`] gives the programs
+    /// this thread makes, while a [`CleanScope`] says so (mac).
+    static CLEAN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Gives the programs this thread makes the clean-up passes `passes`
+/// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
+/// passes before it are back (mac).
+pub(crate) struct CleanScope(u32);
+
+impl CleanScope {
+    pub(crate) fn new(passes: u32) -> Self {
+        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+    }
+}
+
+impl Drop for CleanScope {
+    fn drop(&mut self) {
+        CLEAN.with(|c| c.set(self.0));
+    }
+}
+
+/// Tests only: `SHADER_CLEAN_TESTS=1` (or a mask of [`opt`]'s
+/// passes) gives every program a test makes the clean-up passes, and each
+/// one is checked: the module after them must be in SSA form and do what it
+/// did before on made-up inputs (`opt::check`), or the test fails. For
+/// running the whole suite with the passes on.
+#[cfg(test)]
+pub(crate) fn clean_in_tests() -> u32 {
+    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PASSES.get_or_init(|| {
+        let v = std::env::var("SHADER_CLEAN_TESTS").unwrap_or_default();
+        let v = v.trim();
+        let n = match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        };
+        match n {
+            Some(1) => opt::ALL,
+            Some(n) => n & opt::MODULE,
+            None => 0,
+        }
+    })
+}
+
+#[cfg(not(test))]
+const fn clean_in_tests() -> u32 {
+    0
+}
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -204,6 +255,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The clean-up passes run over the module before it is written
+    /// ([`opt`], mac; 0: none, the module as lowering made it). From the
+    /// thread's [`CleanScope`] when made.
+    pub clean: u32,
 }
 
 impl Shader {
@@ -268,6 +323,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            clean: CLEAN.with(std::cell::Cell::get) | clean_in_tests(),
         }
     }
 
@@ -629,6 +685,17 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Mac: the clean-up passes, before anything is declared about the
+        // code (from notmytempo's `finish_linked`); `uses` below then sees
+        // what they left. Exact: the module computes the same values and
+        // has the same effects for every input. Off by default.
+        let passes = self.clean;
+        #[cfg(test)]
+        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
+            .then(|| opt::check::before(&self.m));
+        if passes != 0 {
+            self.m.optimise(passes);
+        }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses();
@@ -974,6 +1041,10 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         let bitcode = self.m.write();
+        #[cfg(test)]
+        if let Some(before) = check {
+            opt::check::after(&self.m, before, &bitcode, clean_in_tests() != 0);
+        }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());

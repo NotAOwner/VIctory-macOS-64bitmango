@@ -523,6 +523,17 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And the clean-up passes over each module (`SHADER_CLEAN=1`,
+    // which of them); off, nothing.
+    let key = if options.shader_clean != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"shader clean");
+        h.update(&options.shader_clean.to_le_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -599,6 +610,7 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         halves_order: crate::mac_switches::halves_order(),
+        shader_clean: crate::mac_switches::shader_clean(),
     }
 }
 
@@ -966,6 +978,18 @@ mod tests {
         let on = gdkrt_shader::emit::Options { halves_whole_wave: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { halves_whole_wave: false, ..off }));
+    }
+
+    /// `SHADER_CLEAN` changes translations, so the cache keys on it
+    /// and on which passes; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_shader_clean() {
+        let off = gdkrt_shader::emit::Options::default();
+        let all = gdkrt_shader::emit::Options { shader_clean: gdkrt_shader::emit::clean::ALL, ..off };
+        let dead = gdkrt_shader::emit::Options { shader_clean: gdkrt_shader::emit::clean::DEAD, ..off };
+        assert_ne!(translation_build(off), translation_build(all));
+        assert_ne!(translation_build(all), translation_build(dead));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { shader_clean: 0, ..all }));
     }
 
     /// The whole-wave switch without its LDS part is another translation,
