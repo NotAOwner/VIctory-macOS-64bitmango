@@ -44,6 +44,7 @@ use crate::shadow::Shadow;
 
 mod ahead;
 pub(crate) mod gpu_copies;
+pub(crate) mod outside_views;
 mod programs;
 pub(crate) mod uploads;
 #[cfg(test)]
@@ -120,6 +121,11 @@ pub(crate) struct Plan {
     /// of the plan each range is ([`KIND_DECLARED`], [`KIND_MARKED`],
     /// [`KIND_HEAPS`]), from, to; cleared at the look.
     pub(crate) kinds: Vec<(usize, usize, u8)>,
+    /// mac (`verify2` only, marks past a view's end at the boat, 30
+    /// November): the censuses its lists' `Step::Slot` and `Step::Heap`
+    /// name, each with the table slots its lists read
+    /// ([`outside_views::log`]).
+    pub(crate) censuses: outside_views::Censuses,
 }
 
 /// [`Plan::kinds`]: a declared range or a land (the exact range).
@@ -1279,6 +1285,8 @@ struct Planned {
     programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
     /// It may set marks.
     marks: bool,
+    /// [`Plan::censuses`].
+    censuses: outside_views::Censuses,
 }
 
 /// Bits of 4-byte words of a 64 KiB page.
@@ -1411,7 +1419,7 @@ pub(crate) fn verify_give(value: u64, plan: &Plan) {
     join(&mut written, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
     let declared = plan.declared.clone();
     let mut v = verify();
-    v.given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, programs: plan.programs.clone(), marks: plan.marks });
+    v.given.push_back(Planned { value, written, declared, kinds: plan.kinds.clone(), everywhere: plan.memory, programs: plan.programs.clone(), marks: plan.marks, censuses: plan.censuses.clone() });
     v.last = plan.copies.iter().map(|(c, _)| Arc::as_ptr(c) as usize).collect();
     v.last_everywhere = plan.memory;
     // The copy-backs before this hand-over: with the relay they come after
@@ -1743,6 +1751,9 @@ pub(crate) fn verify_landed(value: u64, set: lander::WriteSet, landing: std::tim
                     runs,
                     "LANDER=verify2: a submission wrote outside what the relay planned for it"
                 );
+            }
+            if outside > 0 {
+                outside_views::log(value, first, &planned.censuses);
             }
         }
     }

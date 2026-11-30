@@ -1480,6 +1480,11 @@ impl Host {
         if !heaps.is_empty() {
             super::relay::heaps_planned(started);
         }
+        // mac (marks past a view's end at the boat, 30 November): what
+        // verify2's detail of a page outside looks up.
+        if super::relay::verifying() {
+            plan.censuses = super::relay::outside_views::censuses(slots, heaps);
+        }
         plan
     }
 
