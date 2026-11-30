@@ -196,6 +196,10 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// Quad permutations that are a swap, a broadcast or the identity as
+    /// one quad operation or none ([`super::quad_swap`],
+    /// `emit::Options::quad_swap`; from notmytempo). Exact.
+    pub quad_swap: bool,
     /// Every BVH node test misses without reading the node
     /// (`lower::bvh`, `emit::Options::bvh_miss`): a box node gives no
     /// child, a triangle node the triangle miss. For a title whose

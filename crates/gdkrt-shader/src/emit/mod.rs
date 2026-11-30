@@ -289,6 +289,8 @@ mod fast_math_tests;
 #[cfg(test)]
 mod f16_host_tests;
 #[cfg(test)]
+mod quad_swap_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -844,6 +846,13 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
+    /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
+    /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
+    /// every lane reads the same one, and no read for the identity, instead
+    /// of four reads and a select (`lower::quad_swap`; from notmytempo,
+    /// credit ryriiiigh). Exact. The shader cache keys on it. Mac.
+    pub quad_swap: bool,
     /// Every BVH node test (`image_bvh_intersect_ray`, `_bvh64_`) misses
     /// without reading the node: a box node gives no child, a triangle
     /// node the triangle miss (`lower::bvh`; after trustno1-coder
@@ -1543,6 +1552,7 @@ fn emit_form(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,

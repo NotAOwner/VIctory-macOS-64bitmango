@@ -754,6 +754,23 @@ pub(crate) fn f16_host() -> bool {
     })
 }
 
+/// From notmytempo's `quad_pick` (credit ryriiiigh): whether quad
+/// permutations in pixel and mesh programs that swap lanes across X, Y or
+/// the diagonal, read one lane or none are one quad operation instead of
+/// four quad reads and a select
+/// (`gdkrt_shader::emit::Options::quad_swap`, `lower::quad_swap` there):
+/// only with `QUAD_SWAP=1`. Exact.
+pub(crate) fn quad_swap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("QUAD_SWAP").ok().as_deref(), false);
+        if on {
+            tracing::info!("QUAD_SWAP=1: quad swaps and broadcasts are one quad operation");
+        }
+        on
+    })
+}
+
 /// `DISPATCH_CLAMPS`'s rule: on only for `1`.
 fn dispatch_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")

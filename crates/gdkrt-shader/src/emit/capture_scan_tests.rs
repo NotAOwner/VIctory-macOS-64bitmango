@@ -188,7 +188,7 @@ fn scan_one(container: &[u8]) -> Option<One> {
 /// The translation options of a run with `shared/play.sh`'s defaults under
 /// Wine (D3DMetal, 32-lane waves), for [`halves_scan`]; `hash` names the
 /// container (its file name) for the per-program lists.
-fn run_options(hash: &str) -> crate::emit::Options {
+pub(super) fn run_options(hash: &str) -> crate::emit::Options {
     const WHOLE_WAVE_LDS: [&str; 7] = [
         "03e3e26783a5799b",
         "fd8393c7f4e0e3da",

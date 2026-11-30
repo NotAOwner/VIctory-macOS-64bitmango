@@ -423,6 +423,16 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And quad permutations as one quad operation (`QUAD_SWAP=1`);
+    // off, nothing.
+    let key = if options.quad_swap {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"quad swap");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -643,6 +653,7 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
@@ -1164,6 +1175,20 @@ mod tests {
         let wide = gdkrt_shader::emit::Options { wide_loads: true, ..off };
         assert_ne!(translation_build(wide), translation_build(gdkrt_shader::emit::Options { f16_host: true, ..wide }));
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { f16_host: false, ..off }));
+    }
+
+    /// Quad permutations as one quad operation (`Options::quad_swap`)
+    /// change translations, so the cache keys on them, apart from the f16
+    /// switch's; off, the key is the one without.
+    #[test]
+    fn the_cache_keys_on_quad_swap() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { quad_swap: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let f16 = gdkrt_shader::emit::Options { f16_host: true, ..off };
+        assert_ne!(translation_build(f16), translation_build(on));
+        assert_ne!(translation_build(f16), translation_build(gdkrt_shader::emit::Options { quad_swap: true, ..f16 }));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { quad_swap: false, ..off }));
     }
 
     /// The UAV order across 32-lane halves (`Options::halves_order`)

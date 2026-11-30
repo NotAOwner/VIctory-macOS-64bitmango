@@ -37,6 +37,7 @@ pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
 mod mesh;
+mod quad_swap;
 mod thread_counts;
 mod together;
 pub(crate) mod uav_order;
@@ -50,6 +51,8 @@ pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]
 pub(crate) use mac::early_depth as early_depth_rule;
 pub(crate) use mac::take_uav_size_queries;
+#[cfg(test)]
+pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use uav_order::take_halves_order;
 use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
@@ -134,6 +137,9 @@ pub(crate) struct Lowered {
     /// Written f32-to-f16 conversions and f32 multiply-adds (`host16`).
     #[cfg(test)]
     pub f16_calls: [usize; 2],
+    /// Written quad reads and quad swaps (`quad_swap`).
+    #[cfg(test)]
+    pub quad_calls: [usize; 2],
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
@@ -1901,6 +1907,9 @@ impl<'a> Lower<'a> {
             .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             f16_calls: ["dx.op.legacyF32ToF16", "dx.op.tertiary.f32"]
+                .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
                 .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
@@ -3688,9 +3697,13 @@ impl<'a> Lower<'a> {
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    fn quad_pick(&mut self, x: V, src: V) -> V {
+    /// lane must be a constant; `pattern`, where the permutation is a
+    /// constant one, for its quad form (`quad_swap`).
+    fn quad_pick(&mut self, x: V, src: V, pattern: Option<u8>) -> V {
         self.s.flags |= flags::WAVE_OPS;
+        if let Some(r) = self.quad_swap_pick(x, pattern) {
+            return r;
+        }
         let c = self.cur;
         let three = self.s.m.i32(3);
         let q = self.s.m.bin(c, Bin::And, src, three);
@@ -3782,13 +3795,14 @@ impl<'a> Lower<'a> {
         src: V,
         guard: Option<V>,
         mesh_quad: bool,
+        pattern: Option<u8>,
     ) -> Option<V> {
         let c = self.cur;
         if self.s.pixel {
             let g = guard?;
             let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
             let active_i32 = self.s.m.select(c, g, one, zero);
-            let picked = self.quad_pick(active_i32, src);
+            let picked = self.quad_pick(active_i32, src, pattern);
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
         if !mesh_quad
@@ -3903,9 +3917,10 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
             let use_quad = mesh_quad || self.helpers_read(quad);
-            let src_ok = self.src_lane_active(inst, src, guard, mesh_quad);
+            let pattern = quad_swap::swizzle_pattern(offset);
+            let src_ok = self.src_lane_active(inst, src, guard, mesh_quad, pattern);
             let mut r = if use_quad {
-                self.quad_pick(x, src)
+                self.quad_pick(x, src, pattern)
             } else {
                 let safe_src = match src_ok {
                     Some(ok) => self.s.m.select(c, ok, src, lane),
@@ -6687,17 +6702,24 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl, fi)
             }
         };
+        let pattern = match dpp {
+            Dpp::Row {
+                ctrl: ctrl @ 0..=0xFF,
+                ..
+            } => Some(ctrl as u8),
+            _ => None,
+        };
         let src_active = if fi {
             None
         } else {
-            self.src_lane_active(inst, src, guard, mesh_quad)
+            self.src_lane_active(inst, src, guard, mesh_quad, pattern)
         };
         let valid = match (inside, src_active) {
             (Some(in_b), Some(act)) => Some(self.s.m.bin(c, Bin::And, in_b, act)),
             (a, b) => a.or(b),
         };
         let mut r = if use_quad {
-            self.quad_pick(x, src)
+            self.quad_pick(x, src, pattern)
         } else {
             let safe_src = match valid {
                 Some(ok) => self.s.m.select(c, ok, src, lane),
