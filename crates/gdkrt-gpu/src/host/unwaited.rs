@@ -3778,6 +3778,170 @@ mod tests {
         crate::watch::tests::free(p);
     }
 
+    /// mac (texture refreshes ahead, 30 November): verify2 counts a texture
+    /// refresh that meets a submission only through the heaps' unordered
+    /// views as one that could go ahead, and a range of it that the
+    /// submission's exact write set touches as one to refresh again; one met
+    /// through a declared range or land (a render target's copy-back)
+    /// would still wait.
+    #[test]
+    fn relay_verify2_counts_texture_refreshes_that_could_go_ahead() {
+        use crate::host::lander::WriteSet;
+        use crate::host::relay::{self, KIND_DECLARED, KIND_HEAPS, Plan, textures_ahead};
+        use crate::watch::PAGE;
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(5, Relaxed);
+        let p = crate::watch::tests::pool(4);
+        let plan = |kind| Plan { lands: vec![(p, p + 4 * PAGE)], kinds: vec![(p, p + 4 * PAGE, kind)], ..Default::default() };
+        // What other tests left given is dropped (landed in order past it).
+        relay::verify_landed(u64::MAX, WriteSet::default(), Duration::ZERO);
+        let (could, redone) = textures_ahead::counts(1);
+        let (t, u) = (FakeTexture::new(p + 0x100), FakeTexture::new(p + 2 * PAGE));
+        relay::verify_give(u64::MAX - 18, &plan(KIND_HEAPS));
+        textures_ahead::before_refresh([(&t, (p + 0x100, 64)), (&u, (p + 2 * PAGE, 64))].into_iter());
+        assert_eq!(textures_ahead::counts(1), (could + 1, redone), "could go ahead");
+        let mut set = WriteSet::default();
+        set.lands(p + 2 * PAGE, p + 2 * PAGE + 16);
+        relay::verify_landed(u64::MAX - 18, set, Duration::ZERO);
+        assert_eq!(textures_ahead::counts(1), (could + 1, redone + 1), "the range the landing wrote, touched");
+        // Its exact write set beside it: nothing to do.
+        relay::verify_give(u64::MAX - 17, &plan(KIND_HEAPS));
+        textures_ahead::before_refresh([(&t, (p + 0x100, 64))].into_iter());
+        let mut set = WriteSet::default();
+        set.lands(p + 3 * PAGE, p + 3 * PAGE + 16);
+        relay::verify_landed(u64::MAX - 17, set, Duration::ZERO);
+        assert_eq!(textures_ahead::counts(1), (could + 2, redone + 1), "exact: nothing to refresh again");
+        // Through a declared range or a land: it would still wait.
+        relay::verify_give(u64::MAX - 16, &plan(KIND_DECLARED));
+        textures_ahead::before_refresh([(&t, (p + 0x100, 64))].into_iter());
+        relay::verify_landed(u64::MAX - 16, WriteSet::default(), Duration::ZERO);
+        assert_eq!(textures_ahead::counts(1), (could + 2, redone + 1), "a declared range would still wait");
+        assert_eq!(t.stale.load(Relaxed) + u.stale.load(Relaxed), 0, "verify2 only counts");
+        crate::watch::tests::free(p);
+    }
+
+    /// mac (texture refreshes ahead): a texture for the relay's tests,
+    /// holding what its refreshes read of title memory (256 bytes); made
+    /// stale by the relay's check, then read again.
+    struct FakeTexture {
+        at: usize,
+        held: Mutex<Vec<u8>>,
+        stale: std::sync::atomic::AtomicU64,
+        due: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::host::relay::textures_ahead::Stale for FakeTexture {
+        fn stale(&self, _: usize, _: usize) {
+            self.stale.fetch_add(1, Relaxed);
+            self.due.store(true, Relaxed);
+        }
+    }
+
+    impl FakeTexture {
+        fn new(at: usize) -> std::sync::Arc<FakeTexture> {
+            std::sync::Arc::new(FakeTexture {
+                at,
+                held: Mutex::new(Vec::new()),
+                stale: std::sync::atomic::AtomicU64::new(0),
+                due: std::sync::atomic::AtomicBool::new(true),
+            })
+        }
+
+        /// Its refresh: title memory read if due (the first, or made stale).
+        fn refresh(&self) {
+            if self.due.swap(false, Relaxed) {
+                // SAFETY: the test's own buffer, alive while the texture is used.
+                let now = unsafe { std::slice::from_raw_parts(self.at as *const u8, 256) }.to_vec();
+                *self.held.lock().unwrap_or_else(|e| e.into_inner()) = now;
+            }
+        }
+
+        fn holds(&self, v: u8) -> bool {
+            let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.len() == 256 && held.iter().all(|&b| b == v)
+        }
+    }
+
+    /// mac (`RELAY_TEXTURES_AHEAD=1`, 30 November): with the relay,
+    /// a texture refresh over memory a flight in the air has only through
+    /// the heaps' unordered views goes ahead (no wait, none counted). At the
+    /// flight's landing its exact write set is tested: beside the texture,
+    /// the texture is left as refreshed; over it, the texture is made stale
+    /// (counted) and its next refresh holds the landed bytes. One met
+    /// through a declared range or a land (a render target's copy-back)
+    /// still waits for the landing.
+    #[test]
+    fn relay_texture_refreshes_go_ahead_and_are_done_again_where_the_landing_wrote() {
+        use crate::host::lander::{Why, WriteSet, waits};
+        use crate::host::relay::{self, KIND_DECLARED, KIND_HEAPS, Plan, textures_ahead};
+        let _exclusive = Exclusive::enter(true, false, false);
+        crate::host::lander::FORCED.store(4, Relaxed);
+        textures_ahead::FORCED.store(1, Relaxed);
+        let mut x = vec![1u8; 4096];
+        let at = x.as_mut_ptr() as usize;
+        let tex = FakeTexture::new(at);
+        tex.refresh();
+        let plan = |kind| Plan { lands: vec![(at, at + 4096)], kinds: vec![(at, at + 4096, kind)], ..Default::default() };
+        let refresh = |t: &std::sync::Arc<FakeTexture>| {
+            textures_ahead::before_refresh(std::iter::once((t, (t.at, 256))));
+            t.refresh();
+        };
+        // Its look and landing by hand (the landing writes `write` over the
+        // texture's bytes), on the relay's thread.
+        let land = |seq: u64, set: WriteSet, write: Option<u8>| {
+            let work = Box::new(move || {
+                if let Some(v) = write {
+                    // SAFETY: the test's buffer, alive until the end.
+                    unsafe { std::ptr::write_bytes(at as *mut u8, v, 256) };
+                }
+            });
+            relay::looked(seq, set, work, false, Instant::now());
+            let started = Instant::now();
+            while relay::in_air() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let before = waits(Why::Texture);
+        let (could, redone) = textures_ahead::counts(0);
+        // Goes ahead: no wait, none counted.
+        let seq = relay::fly(u64::MAX, plan(KIND_HEAPS));
+        let started = Instant::now();
+        refresh(&tex);
+        assert!(started.elapsed() < Duration::from_millis(60) && waits(Why::Texture) == before, "gone ahead, no wait");
+        assert_eq!(textures_ahead::counts(0), (could + 1, redone), "gone ahead, counted");
+        // Its exact write set beside the texture: left as refreshed.
+        let mut set = WriteSet::default();
+        set.lands(at + 2048, at + 2064);
+        land(seq, set, None);
+        assert!(!relay::in_air(), "landed");
+        assert_eq!((tex.stale.load(Relaxed), textures_ahead::counts(0).1), (0, redone), "exact: nothing to do");
+        // Over the texture: made stale; its next refresh holds the landed bytes.
+        let seq = relay::fly(u64::MAX, plan(KIND_HEAPS));
+        refresh(&tex);
+        let mut set = WriteSet::default();
+        set.lands(at, at + 256);
+        land(seq, set, Some(2));
+        assert_eq!(textures_ahead::counts(0), (could + 2, redone + 1), "touched, counted");
+        assert!(tex.holds(1) && tex.stale.load(Relaxed) == 1, "read ahead of the landing, then made stale");
+        tex.refresh();
+        assert!(tex.holds(2), "the next refresh holds the landed bytes");
+        assert_eq!(waits(Why::Texture), before, "no texture wait so far");
+        // Through a declared range or a land: it still waits.
+        let seq = relay::fly(u64::MAX, plan(KIND_DECLARED));
+        let landing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            relay::land_by_hand(seq);
+        });
+        let started = Instant::now();
+        refresh(&tex);
+        let waited = started.elapsed();
+        landing.join().unwrap();
+        assert!(waited >= Duration::from_millis(100) && waits(Why::Texture) > before, "a declared range still waits");
+        assert_eq!(textures_ahead::counts(0).0, could + 2, "it could not go ahead");
+        textures_ahead::FORCED.store(0, Relaxed);
+        drop(x);
+    }
+
     /// mac (verify2 runs 29 November): shaders that take views from the heap
     /// itself write through its unordered views with no list declaring it;
     /// the relay's plan has what those views reach in each such copy, in
