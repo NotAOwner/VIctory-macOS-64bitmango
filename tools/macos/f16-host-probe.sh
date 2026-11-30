@@ -54,10 +54,10 @@ if [[ -f "$LOCK" ]]; then
     fi
     print -r -- "f16-host-probe (pid $$) since $(date "+%Y-%m-%d %H:%M:%S")" > "$TOP/shared/game.owner"
 fi
-status=0
+rc=0
 "$WINE" "$EXE" --ignored --exact emit::f16_host_tests::gpu::host_f16_forms_on_this_gpu \
-    --test-threads=1 --nocapture > "$OUT/output.log" 2>&1 || status=$?
+    --test-threads=1 --nocapture > "$OUT/output.log" 2>&1 || rc=$?
 [[ -n "${FD:-}" ]] && zsystem flock -u "$FD"
 grep -v '^\(running\|test \|$\)' "$OUT/output.log" | head -120
-echo "f16-host-probe.sh: exit $status (0: D3DMetal's conversion is what the switch needs); log $OUT/output.log"
-exit $status
+echo "f16-host-probe.sh: exit $rc (0: D3DMetal's conversion is what the switch needs); log $OUT/output.log"
+exit $rc
