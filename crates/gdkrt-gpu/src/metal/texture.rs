@@ -684,9 +684,11 @@ static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 /// render target for render targets and depth, shader write for unordered
 /// access.
 fn usage_for(desc: &ResourceDesc) -> u64 {
+    let raw = pixel(desc);
+    let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
     1 | 0x10
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
-        | if desc.flags & UNORDERED != 0 { 2 } else { 0 }
+        | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
 }
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
@@ -719,20 +721,23 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         _ => return None,
     };
     // Shader read, pixel-format views; render target; shader write.
-    // Give single-sample render/depth/UAV/RGB9E5 textures `MTLTextureUsageShaderWrite`
-    // upfront so aliased UAVs never force a remake and depth-twin sync kernels can
-    // write depth/stencil textures directly, while letting plain read-only sampled
-    // textures keep Apple Silicon lossless texture compression.
+    // Give single-sample render/UAV/RGB9E5 textures `MTLTextureUsageShaderWrite`
+    // upfront so aliased UAVs never force a remake, while leaving depth/stencil
+    // and read-only sampled textures without ShaderWrite so Apple Silicon keeps
+    // lossless compression (and never requests invalid depth ShaderWrite).
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
     let upfront_write = if samples == 1
         && (target || raw_format == mtl::RGB9E5_FLOAT)
-        && (format::shader_writable(format) || format::has_depth(format))
+        && format::shader_writable(format)
     {
         2
     } else {
         0
     };
-    let usage = usage_for(desc) | more | upfront_write;
+    let mut usage = usage_for(desc) | more | upfront_write;
+    if !format::shader_writable(format) {
+        usage &= !2;
+    }
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };

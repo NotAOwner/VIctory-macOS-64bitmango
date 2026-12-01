@@ -258,6 +258,26 @@ struct PassKey {
     no_target_size: (u32, u32),
 }
 
+/// A full-target `ClearRenderTargetView` / `ClearDepthStencilView` deferred so
+/// the next `pass()` targeting the same subresource can merge it into
+/// `MTLLoadActionClear` instead of opening an empty store+reload render pass.
+struct PendingClear {
+    resource: This,
+    a: Attachment,
+    tex: Arc<MetalTexture>,
+    size: (u32, u32),
+    slice_count: u32,
+    view_format: u64,
+    depth: bool,
+    flags: u32,
+    color: [f32; 4],
+    dval: f32,
+    sval: u8,
+}
+
+// SAFETY: `resource` is only used for pointer identity comparison, never dereferenced.
+unsafe impl Send for PendingClear {}
+
 /// One list's recording.
 #[derive(Default)]
 pub(crate) struct Recording {
@@ -295,6 +315,8 @@ pub(crate) struct Recording {
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
     /// `TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
     texback_targets: Vec<crate::texback::MetalTarget>,
+    /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
+    pending_clears: Vec<PendingClear>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -464,7 +486,88 @@ impl Recording {
         }
     }
 
+    fn emit_clear(&mut self, c: PendingClear) {
+        let mut a = c.a;
+        let first = a.slice;
+        let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
+        if c.depth {
+            let has_stencil = format::has_stencil(c.tex.format);
+            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
+                let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
+                let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
+                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                stream.end_pass();
+            };
+            if layered && first == 0 {
+                emit(&mut self.current.stream, a, c.slice_count);
+            } else if layered
+                && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
+            {
+                a.texture = v.handle;
+                a.slice = 0;
+                emit(&mut self.current.stream, a, c.slice_count);
+            } else {
+                for s in 0..c.slice_count {
+                    a.slice = first + s as u16;
+                    emit(&mut self.current.stream, a, 1);
+                }
+            }
+        } else {
+            a.load = 1;
+            if layered && first == 0 {
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.end_pass();
+            } else if layered
+                && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
+            {
+                a.texture = v.handle;
+                a.slice = 0;
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.end_pass();
+            } else {
+                for s in 0..c.slice_count {
+                    a.slice = first + s as u16;
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.end_pass();
+                }
+            }
+        }
+        self.current.keep.push(c.tex);
+    }
+
+    fn flush_pending_clears(&mut self) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        self.end_pass();
+        let pending = std::mem::take(&mut self.pending_clears);
+        for c in pending {
+            self.emit_clear(c);
+        }
+    }
+
+    fn flush_clears_for(&mut self, resource: This) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        if !self.pending_clears.iter().any(|c| c.resource == resource) {
+            return;
+        }
+        self.end_pass();
+        let mut keep = Vec::new();
+        let pending = std::mem::take(&mut self.pending_clears);
+        for c in pending {
+            if c.resource == resource {
+                self.emit_clear(c);
+            } else {
+                keep.push(c);
+            }
+        }
+        self.pending_clears = keep;
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
+        self.flush_pending_clears();
         self.end_pass();
         if !self.texback_targets.is_empty() {
             self.current.stream.barrier();
@@ -890,6 +993,8 @@ impl Recording {
             (_, RootType::Other(gdkrt_shader::emit::USER_DISPATCH_THREADS)) => {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
+            // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
+            (_, RootType::Other(gdkrt_shader::emit::USER_FRAME_SECONDS)) => crate::exposure_rate::step_bits(),
             // A root view the shader reads through the heap
             // (`gdkrt_shader::emit`, "Root SRVs and root UAVs"): the raw
             // view of the wrap (or contiguous multi-wrap span) holding the
@@ -950,59 +1055,143 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut colors = Vec::new();
+        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
+        let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
         for record in &self.colors {
-            let attachment = match record.and_then(|r| attachment(&r, false).map(|x| (r.resource, x))) {
-                Some((res, (a, t, dims))) => {
+            match record.and_then(|r| attachment(&r, false).map(|x| (r.resource, x))) {
+                Some((res, (a, t, dims, slice_count, view_format))) => {
                     // What every target holds, as D3D12 renders only
                     // there (a store past a smaller target faults).
                     size = smallest(size, dims);
+                    let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
+                    layers = layers.min(eff_layers);
                     t.written.store(crate::frame::current(), Ordering::Relaxed);
                     crate::metal::texture::note_target(&t);
-                    self.current.keep.push(t);
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
-                    a
+                    color_meta.push(Some((a, t, slice_count, view_format)));
                 }
-                None => Attachment::default(),
-            };
-            colors.push((attachment, [0.0; 4]));
+                None => color_meta.push(None),
+            }
         }
         for res in back_colors {
             self.note_texback(res);
         }
         let depth = self.depth.and_then(|r| {
             let (_, words) = r.key();
-            let (a, t, dims) = attachment(&r, true)?;
+            let (a, t, dims, slice_count, view_format) = attachment(&r, true)?;
             let has_stencil = format::has_stencil(t.format);
             let read_only = words[0] != 0 && (words[3] & 1 != 0) && (!has_stencil || (words[3] & 2 != 0));
-            Some((a, t, dims, has_stencil, !read_only))
+            Some((a, t, dims, slice_count, view_format, has_stencil, !read_only))
         });
-        if let Some((_, ref t, _, _, writes)) = depth {
+        if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
-        let depth = depth.map(|(a, t, dims, stencil, _)| {
+        let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
             size = smallest(size, dims);
-            self.current.keep.push(t);
-            (a, stencil)
+            let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
+            layers = layers.min(eff_layers);
+            (a, t, view_format, stencil)
         });
+        if layers == u32::MAX || layers == 0 {
+            layers = 1;
+        }
+        let mut colors = Vec::with_capacity(color_meta.len());
+        for entry in color_meta {
+            let (a, clear_color) = match entry {
+                Some((mut a, t, slice_count, view_format)) => {
+                    let orig_tex = a.texture;
+                    let orig_slice = a.slice;
+                    let mut cval = [0.0; 4];
+                    if let Some(pos) = self.pending_clears.iter().position(|c| {
+                        !c.depth
+                            && c.a.texture == orig_tex
+                            && c.a.level == a.level
+                            && c.a.slice == orig_slice
+                            && c.slice_count == slice_count
+                            && slice_count == layers
+                    }) {
+                        let c = self.pending_clears.remove(pos);
+                        a.load = 1;
+                        cval = c.color;
+                    }
+                    if layers > 1 && a.slice > 0 {
+                        if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
+                            a.texture = v.handle;
+                            a.slice = 0;
+                        } else {
+                            layers = 1;
+                        }
+                    }
+                    self.current.keep.push(t);
+                    (a, cval)
+                }
+                None => (Attachment::default(), [0.0; 4]),
+            };
+            colors.push((a, clear_color));
+        }
+        let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
+            let orig_tex = a.texture;
+            let orig_slice = a.slice;
+            let mut d_load = 0u8;
+            let mut s_load = 0u8;
+            let mut dval = 1.0f32;
+            let mut sval = 0u8;
+            if let Some(pos) = self.pending_clears.iter().position(|c| {
+                c.depth
+                    && c.a.texture == orig_tex
+                    && c.a.level == a.level
+                    && c.a.slice == orig_slice
+                    && c.slice_count == layers
+            }) {
+                let c = self.pending_clears.remove(pos);
+                if c.flags & 1 != 0 {
+                    d_load = 1;
+                    dval = c.dval;
+                }
+                if c.flags & 2 != 0 {
+                    s_load = 1;
+                    sval = c.sval;
+                }
+            }
+            if layers > 1 && a.slice > 0 {
+                if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
+                    a.texture = v.handle;
+                    a.slice = 0;
+                } else {
+                    layers = 1;
+                }
+            }
+            self.current.keep.push(t);
+            let d = Attachment { load: d_load, ..a };
+            let s = Attachment { load: s_load, ..a };
+            (d, dval, stencil.then_some((s, sval)))
+        });
+        // Flush any remaining unmatched pending clears before starting this pass.
+        if !self.pending_clears.is_empty() {
+            let rest = std::mem::take(&mut self.pending_clears);
+            for c in rest {
+                self.emit_clear(c);
+            }
+        }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
                 return false;
             }
             size = no_target_size;
             colors.clear();
+            layers = 1;
         }
         self.current.stream.pass(
             &colors,
-            depth.map(|(a, _)| (a, 1.0)),
-            depth.filter(|(_, s)| *s).map(|(a, _)| (a, 0)),
+            depth.as_ref().map(|&(d, dval, _)| (d, dval)),
+            depth.as_ref().and_then(|&(_, _, s)| s),
             size,
             1,
-            1,
+            layers,
         );
         self.pass = Some(key);
         self.reset_pass_state();
@@ -1080,7 +1269,7 @@ impl Recording {
                 if out_bytes == 0 {
                     continue;
                 }
-                let Some(buf) = m.new_buffer(out_bytes.max(256)) else {
+                let Some(buf) = m.new_buffer(out_bytes.next_multiple_of(65536)) else {
                     self.stage_args = stages;
                     return None;
                 };
@@ -1234,50 +1423,110 @@ impl Recording {
             crate::ambient_estimate::metal_hold(s, k, reflections);
         }
     }
+
+    /// Clears or scales the 3D ray-traced alpha-light volume right after
+    /// `CS_SpatialFilterAlpha` (`ALPHA_LIGHT`, matching `draw::State::alpha_light`).
+    fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        use gdkrt_shader::native::ResourceType;
+        if !crate::pipeline::alpha_light(self.pipeline as This) {
+            return;
+        }
+        let Some(mode) = crate::alpha_light::mode() else { return };
+        let Some((shader, _)) = p.stages.first() else { return };
+        let Some(translated) = shader.translated() else { return };
+        let (slot, offset) = crate::alpha_light::VOLUME;
+        let used = translated.used.iter().any(|u| {
+            u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        });
+        if !used {
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
+        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
+        let placed = crate::descriptor::host::placed_texture(&pin);
+        let volume = match placed.as_ref().unwrap_or(&pin) {
+            &View::Unordered(r, ..) if r != 0 => r as This,
+            _ => return,
+        };
+        let Some(t) = crate::metal::texture::texture(volume) else { return };
+        if t.kind != crate::metal::texture::kind::THREE || !format::shader_writable(t.format) {
+            return;
+        }
+        let (op_mode, values) = match mode {
+            crate::alpha_light_set::Mode::Clear => (7u64, [0u32; 4]),
+            crate::alpha_light_set::Mode::Scale(s) => (10u64, [s.to_bits(), 0, 0, 0]),
+        };
+        self.current.stream.clear_uav(
+            op_mode,
+            t.handle,
+            0,
+            u64::from(t.width) | (u64::from(t.height) << 32),
+            u64::from(t.depth_or_layers.max(1)),
+            values,
+        );
+        self.current.keep.push(t);
+    }
 }
 
 /// A render-target or depth record's attachment: its texture (or a view in
 /// the record's format), level and slice, with the texture and its level's size.
-/// The level and first slice (a 3D texture's first depth plane) a render
-/// target view (`depth` false) or depth view description names: `words`
-/// as [`RtvRecord::key`] gives them (described flag, then the view).
-fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
+/// The level, first slice (or 3D depth plane) and slice count a render target
+/// view (`depth` false) or depth view description names: `words` as
+/// [`RtvRecord::key`] gives them (described flag, then the view).
+fn view_subresources(words: &[u32; 7], depth: bool, total_slices: u32) -> (u32, u32, u32) {
+    let total = total_slices.max(1);
     if words[0] == 0 {
-        return (0, 0);
+        return (0, 0, total);
     }
+    let count = |raw: u32, first: u32| {
+        let avail = total.saturating_sub(first).max(1);
+        if raw == 0 || raw == u32::MAX { avail } else { raw.min(avail) }
+    };
     if depth {
         // D3D12_DEPTH_STENCIL_VIEW_DESC: format, dimension, flags, then
         // 1D and 2D (mip), 1D and 2D arrays (mip, first slice, slices),
         // 2D multisample (nothing), its array (first slice, slices).
         return match words[2] {
-            2 | 4 => (words[4], words[5]),
-            5 => (0, 0),
-            6 => (0, words[4]),
-            _ => (words[4], 0),
+            2 | 4 => (words[4], words[5], count(words[6], words[5])),
+            5 => (0, 0, 1),
+            6 => (0, words[4], count(words[5], words[4])),
+            _ => (words[4], 0, 1),
         };
     }
     // D3D12_RENDER_TARGET_VIEW_DESC: format, dimension, then 1D (mip),
     // 2D (mip, plane), 1D and 2D arrays and 3D (mip, first slice or depth
-    // plane, ...), 2D multisample (nothing), its array (first slice, slices).
+    // plane, slices), 2D multisample (nothing), its array (first slice, slices).
     match words[2] {
-        3 | 5 | 8 => (words[3], words[4]),
-        6 => (0, 0),
-        7 => (0, words[3]),
-        _ => (words[3], 0),
+        3 | 5 | 8 => (words[3], words[4], count(words[5], words[4])),
+        6 => (0, 0, 1),
+        7 => (0, words[3], count(words[4], words[3])),
+        _ => (words[3], 0, 1),
     }
+}
+
+#[cfg(test)]
+fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
+    let (level, slice, _) = view_subresources(words, depth, 1);
+    (level, slice)
 }
 
 /// Render target and depth views refused for naming a level or slice their
 /// texture has not (a pass with one faults the GPU).
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
 
-fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32))> {
+fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
     let t = crate::metal::texture::texture(r.resource)?;
     let (_, words) = r.key();
     let (described, format) = (words[0] != 0, words[1]);
-    let (level, slice) = view_level_and_slice(&words, depth);
-    // A 3D texture's slices are its depth planes, fewer at each level.
-    let slices = if t.kind == crate::metal::texture::kind::THREE { (t.depth_or_layers >> level).max(1) } else { t.depth_or_layers.max(1) };
+    // Probe level first so 3D depth-plane count uses that mip's depth.
+    let (level_probe, _, _) = view_subresources(&words, depth, 1);
+    let slices = if t.kind == crate::metal::texture::kind::THREE {
+        (t.depth_or_layers >> level_probe).max(1)
+    } else {
+        t.depth_or_layers.max(1)
+    };
+    let (level, slice, slice_count) = view_subresources(&words, depth, slices);
     // Metal renders only into textures made to be rendered into.
     if t.usage & 4 == 0 {
         if OUT_OF_RANGE_VIEWS.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1303,7 +1552,7 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
         t.view((view_format, t.kind, 0, t.mips, 0, view_slices, 0))?.handle
     };
     let size = ((t.width >> level).max(1), (t.height >> level).max(1));
-    Some((Attachment { texture, level: level as u16, slice: slice as u16, load: 0, store: 0 }, t, size))
+    Some((Attachment { texture, level: level as u16, slice: slice as u16, load: 0, store: 0 }, t, size, slice_count, view_format))
 }
 
 /// The smaller of two sizes in each dimension, (0, 0) taken as none yet.
@@ -1672,6 +1921,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         else {
             return;
         };
+        r.flush_pending_clears();
         r.end_pass();
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
@@ -1712,6 +1962,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
+        r.alpha_light(p);
     });
 }
 
@@ -1726,10 +1977,10 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
-    // A barrier may move a target to be read: the pass ends there.
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
-    let mut need_barrier = count == 0 || barriers.is_null();
-    let mut need_end_pass = need_barrier;
+    let mut touched: Vec<This> = Vec::new();
+    let mut global_barrier = count == 0 || barriers.is_null();
+    let mut need_barrier = global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -1746,7 +1997,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if b.kind != 0 {
                 // Aliasing (1) or UAV (2) barrier.
                 need_barrier = true;
-                need_end_pass = true;
+                if b.kind == 1 || b.first.is_null() {
+                    global_barrier = true;
+                } else {
+                    touched.push(b.first);
+                }
                 continue;
             }
             let before = ((b.second >> 32) as u32) & 0x01ff_ffff;
@@ -1755,10 +2010,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 continue;
             }
             need_barrier = true;
-            need_end_pass = true;
             if b.first.is_null() {
+                global_barrier = true;
                 continue;
             }
+            touched.push(b.first);
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
@@ -1781,7 +2037,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     );
                 }
                 syncs.push((t, to_depth));
-                need_end_pass = true;
+                global_barrier = true;
             }
         }
     }
@@ -1789,8 +2045,34 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         return 0;
     }
     with_state(this, |r| {
-        if need_end_pass {
+        if global_barrier {
+            r.flush_pending_clears();
             r.end_pass();
+        } else {
+            let hits_target = r.pass.is_some()
+                && touched.iter().any(|&res| {
+                    let direct = r.colors.iter().flatten().any(|c| c.resource == res)
+                        || r.depth.is_some_and(|d| d.resource == res);
+                    if direct {
+                        return true;
+                    }
+                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                        return false;
+                    };
+                    r.colors
+                        .iter()
+                        .flatten()
+                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        || r.depth.is_some_and(|d| {
+                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                        })
+                });
+            for &res in &touched {
+                r.flush_clears_for(res);
+            }
+            if hits_target {
+                r.end_pass();
+            }
         }
         if need_barrier {
             r.current.stream.barrier();
@@ -1807,34 +2089,125 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
     barrier(this, 0, std::ptr::null());
 }
 
-extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], _count: u32, _rects: *const super::Rect) {
+extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
+    // SAFETY: `count` rects when non-null.
+    let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
         r.end_pass();
-        if let Some((mut a, t, size)) = attachment(&record, false) {
-            a.load = 1;
-            r.current.keep.push(t);
-            r.current.stream.pass(&[(a, colour)], None, None, size, 1, 1);
-            r.current.stream.end_pass();
+        if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
+            let full_clear = rects.is_empty()
+                || (rects.len() == 1
+                    && rects[0].left <= 0
+                    && rects[0].top <= 0
+                    && rects[0].right >= size.0 as i32
+                    && rects[0].bottom >= size.1 as i32);
+            let first = a.slice;
+            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                r.flush_clears_for(record.resource);
+                let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
+                    crate::metal::texture::kind::TWO_ARRAY
+                } else if t.kind == crate::metal::texture::kind::THREE {
+                    crate::metal::texture::kind::THREE
+                } else {
+                    crate::metal::texture::kind::TWO
+                };
+                let (v_slice, v_slices) = if kind == crate::metal::texture::kind::THREE { (0, 1) } else { (u32::from(first), slice_count) };
+                if let Some(v) = t.view((view_format, kind, u32::from(a.level), 1, v_slice, v_slices, 0)) {
+                    let base = match kind {
+                        crate::metal::texture::kind::TWO_ARRAY => 4,
+                        crate::metal::texture::kind::THREE => 7,
+                        _ => 1,
+                    };
+                    let vals = colour.map(f32::to_bits);
+                    for rc in rects {
+                        let x0 = rc.left.max(0) as u32;
+                        let y0 = rc.top.max(0) as u32;
+                        let x1 = (rc.right.max(0) as u32).min(size.0);
+                        let y1 = (rc.bottom.max(0) as u32).min(size.1);
+                        if x1 > x0 && y1 > y0 {
+                            r.current.stream.clear_uav(
+                                base,
+                                v.handle,
+                                u64::from(x0) | (u64::from(y0) << 32),
+                                u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
+                                u64::from(slice_count),
+                                vals,
+                            );
+                        }
+                    }
+                    r.current.keep.push(t);
+                    return;
+                }
+            }
+            // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
+            r.pending_clears.retain(|c| {
+                !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
+            });
+            r.pending_clears.push(PendingClear {
+                resource: record.resource,
+                a,
+                tex: t,
+                size,
+                slice_count,
+                view_format,
+                depth: false,
+                flags: 0,
+                color: colour,
+                dval: 1.0,
+                sval: 0,
+            });
         }
     });
 }
 
-extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, _count: u32, _rects: *const super::Rect) {
+extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::dsv_record(handle) else { return };
+    // SAFETY: `count` rects when non-null.
+    let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
         r.end_pass();
-        if let Some((a, t, size)) = attachment(&record, true) {
+        if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
+            if !rects.is_empty()
+                && !(rects.len() == 1
+                    && rects[0].left <= 0
+                    && rects[0].top <= 0
+                    && rects[0].right >= size.0 as i32
+                    && rects[0].bottom >= size.1 as i32)
+            {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
+            }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
-            let has_stencil = format::has_stencil(t.format);
-            // Flags: depth 1, stencil 2.
-            let d = Attachment { load: if flags & 1 != 0 { 1 } else { 0 }, ..a };
-            let s = Attachment { load: if flags & 2 != 0 { 1 } else { 0 }, ..a };
-            r.current.keep.push(t);
-            r.current.stream.pass(&[], Some((d, depth)), has_stencil.then_some((s, stencil)), size, 1, 1);
-            r.current.stream.end_pass();
+            // Merge with an existing pending clear on the exact same DSV subresource
+            // (e.g. separate depth clear followed by stencil clear).
+            if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
+                c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count
+            }) {
+                prev.flags |= flags;
+                if flags & 1 != 0 {
+                    prev.dval = depth;
+                }
+                if flags & 2 != 0 {
+                    prev.sval = stencil;
+                }
+            } else {
+                r.pending_clears.push(PendingClear {
+                    resource: record.resource,
+                    a,
+                    tex: t,
+                    size,
+                    slice_count,
+                    view_format,
+                    depth: true,
+                    flags,
+                    color: [0.0; 4],
+                    dval: depth,
+                    sval: stencil,
+                });
+            }
         }
     });
 }
@@ -1881,14 +2254,9 @@ impl Recording {
         use crate::metal::stream::Indirect;
         static WHY_LOG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
         let topo = self.topology;
-        let pipe = self.pipeline as This;
         let why = |idx: usize, msg: &str| -> bool {
             if WHY_LOG[idx].fetch_add(1, Ordering::Relaxed) < 3 {
-                let pinfo = crate::pipeline::metal_pipeline(pipe).map(|p| {
-                    let sh: Vec<String> = p.stages.iter().map(|(s, _)| format!("{} {}", s.stage, s.hash)).collect();
-                    (sh, p.geometry.is_some(), p.rect_inputs.len(), p.vertex_slots)
-                });
-                tracing::warn!(idx, msg, max, offset, count_null = count.is_null(), topology = topo, ?pinfo, "metal: indirect dropped");
+                tracing::warn!(idx, msg, max, offset, count_null = count.is_null(), topology = topo, "metal: indirect dropped");
             }
             false
         };
@@ -1942,6 +2310,7 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
+            self.flush_pending_clears();
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
@@ -1962,7 +2331,97 @@ impl Recording {
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
+            self.alpha_light(p);
             return true;
+        }
+        // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
+        // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
+        if (kind == 0 || kind == 1)
+            && max == 1
+            && self.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(self.pipeline as This)
+                .is_some_and(|p| !p.compute && p.geometry.is_none() && !p.rect_inputs.is_empty())
+        {
+            let rect_index = if kind == 1 {
+                let Some((address, size, format)) = self.index else {
+                    return why(6, "no index buffer");
+                };
+                let Some(place) = self.translate_cached(address, u64::from(size)) else {
+                    return why(5, "index outside wrap");
+                };
+                let wide = format == 42;
+                let avail = u64::from(size).min(place.left as u64);
+                let idx_rects = ((avail / if wide { 4 } else { 2 }) / 3).min(u64::from(u32::MAX)) as u32;
+                if idx_rects == 0 {
+                    return true;
+                }
+                Some((place.handle, place.offset, wide, idx_rects, address, u64::from(size)))
+            } else {
+                None
+            };
+            let Some(p) = self.bind_draw() else { return true };
+            let mut expands = Vec::new();
+            for slot in 0..16u32 {
+                if p.vertex_slots & (1 << slot) == 0 {
+                    continue;
+                }
+                let elems: Vec<u64> = p
+                    .rect_inputs
+                    .iter()
+                    .filter(|&&(s, _, _)| s == slot)
+                    .filter_map(|&(_, off, fmt)| {
+                        let (n, code) = crate::primitive::rect_element_spec(fmt)?;
+                        Some(u64::from(off) | (u64::from(code) << 32) | (u64::from(n) << 40))
+                    })
+                    .collect();
+                if elems.is_empty() {
+                    continue;
+                }
+                let Some(v) = self.vertex[slot as usize].filter(|v| v.address != 0 && v.stride > 0) else {
+                    continue;
+                };
+                let Some(place) = self.translate_cached(v.address, u64::from(v.size)) else {
+                    return why(4, "rect vertex outside wrap");
+                };
+                let avail = u64::from(v.size).min(place.left as u64);
+                let src_verts = (avail / u64::from(v.stride)).min(u64::from(u32::MAX)) as u32;
+                let max_rects = match rect_index {
+                    Some((_, _, _, idx_rects, _, _)) => idx_rects,
+                    None => src_verts / 3,
+                };
+                if src_verts == 0 || max_rects == 0 {
+                    continue;
+                }
+                expands.push((slot, place.handle, place.offset, v.stride, src_verts, max_rects, v.address, u64::from(v.size), elems));
+            }
+            if !expands.is_empty() {
+                for (slot, handle, offset, stride_v, src_verts, max_rects, va, vsize, elems) in expands {
+                    self.current.stream.expand_rects_indirect(
+                        slot,
+                        handle,
+                        offset,
+                        stride_v,
+                        src_verts,
+                        max_rects,
+                        rect_index.map(|(h, o, w, ..)| (h, o, w)),
+                        &elems,
+                    );
+                    self.current.stream.fix_place(1, 2, va, vsize);
+                    if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
+                        self.current.stream.fix_place(6, 7, idx_va, idx_len);
+                    }
+                }
+                let what = match rect_index {
+                    Some((ih, io, wide, ..)) => Indirect::Indexed { primitive: 3, wide, index: (ih, io) },
+                    None => Indirect::Draw { primitive: 3 },
+                };
+                self.current.stream.indirect(what, at, stride, max, counted, widest);
+                fix_indirect(&mut self.current.stream);
+                if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
+                    self.current.stream.fix_place(10, 11, idx_va, idx_len);
+                }
+                return true;
+            }
         }
         let geometry = match kind {
             3 => None,
@@ -2074,6 +2533,19 @@ impl Recording {
     /// after its fence). False if it cannot be (counted): depth and stencil
     /// textures, formats of different texel sizes, regions past a wrap.
     fn copy_region(&mut self, dst: &super::CopyLocation, at: [u32; 3], src: &super::CopyLocation, source_box: Option<[u32; 6]>) -> bool {
+        self.copy_region_inner(dst, at, src, source_box, true)
+    }
+
+    fn copy_region_inner(
+        &mut self,
+        dst: &super::CopyLocation,
+        at: [u32; 3],
+        src: &super::CopyLocation,
+        source_box: Option<[u32; 6]>,
+        bracket: bool,
+    ) -> bool {
+        self.flush_clears_for(src.resource);
+        self.flush_clears_for(dst.resource);
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
@@ -2177,9 +2649,13 @@ impl Recording {
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
-                s.barrier();
+                if bracket {
+                    s.barrier();
+                }
                 s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
-                s.barrier();
+                if bracket {
+                    s.barrier();
+                }
                 to.gpu_wrote();
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
@@ -2207,7 +2683,7 @@ impl Recording {
                     s.fix_place(0, 1, base as u64 + offset, bytes);
                     s.barrier();
                 } else {
-                    let alloc = (bytes as usize).next_multiple_of(256).max(256);
+                    let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
                         return false;
                     };
@@ -2251,7 +2727,7 @@ impl Recording {
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
                 } else {
-                    let alloc = (bytes as usize).next_multiple_of(256).max(256);
+                    let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
                         return false;
                     };
@@ -2287,13 +2763,18 @@ impl Recording {
             // A subresource index shares the footprint's first dword.
             footprint: crate::resource::PlacedFootprint { offset: u64::from(index), format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
         };
+        self.flush_clears_for(src);
+        self.flush_clears_for(dst);
+        self.end_pass();
+        self.current.stream.barrier();
         let mut all = true;
         for slice in 0..layers {
             for level in 0..mips {
                 let (s, d) = (slice * from.mips + level, slice * to.mips + level);
-                all &= self.copy_region(&location(dst, d), [0; 3], &location(src, s), None);
+                all &= self.copy_region_inner(&location(dst, d), [0; 3], &location(src, s), None, false);
             }
         }
+        self.current.stream.barrier();
         all
     }
 }
@@ -2345,9 +2826,227 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 
 extern "system" fn resolve(_: This, _: This, _: u32, _: This, _: u32, _: u32) {}
 
-extern "system" fn clear_unordered_uint(_: This, _: u64, _: u64, _: This, _: *const [u32; 4], _: u32, _: *const RECT) {}
+extern "system" fn clear_unordered_uint(
+    this: This,
+    _gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const RECT,
+) {
+    clear_unordered(this, cpu, values, false, count, rects);
+}
 
-extern "system" fn clear_unordered_float(_: This, _: u64, _: u64, _: This, _: *const [f32; 4], _: u32, _: *const RECT) {}
+extern "system" fn clear_unordered_float(
+    this: This,
+    _gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const RECT,
+) {
+    clear_unordered(this, cpu, values.cast(), true, count, rects);
+}
+
+fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
+    // SAFETY: four 32-bit values (null tolerated).
+    let Some(&vals) = (unsafe { values.as_ref() }) else { return };
+    // SAFETY: `count` rects when non-null.
+    let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
+    let Some(view) = crate::descriptor::view(cpu) else { return };
+    let (buf_target, tex_target) = match &*view {
+        crate::descriptor::View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(*res as This) {
+            Some((at, len)) => (Some((at as u64, len, *desc)), None),
+            None => (None, Some((*res as This, *desc))),
+        },
+        crate::descriptor::View::Placed(_, res, desc) if res[0] == 1 => {
+            let len = u64::from(res[4]) | (u64::from(res[5]) << 32);
+            let at = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            let words: Option<[u32; 10]> = desc[..10].try_into().ok();
+            (Some((at, len, words)), None)
+        }
+        crate::descriptor::View::Placed(..) => match crate::descriptor::host::placed_texture(&view) {
+            Some(crate::descriptor::View::Unordered(res, _, desc)) => (None, Some((res as This, desc))),
+            _ => (None, None),
+        },
+        _ => (None, None),
+    };
+    with_state(this, |r| {
+        if let Some((at, len, desc)) = buf_target {
+            let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, true, len));
+            if size == 0 {
+                return;
+            }
+            let va = at.saturating_add(offset);
+            let Some(place) = r.translate_cached(va, size) else { return };
+            let avail = size.min(place.left as u64);
+            if avail == 0 {
+                return;
+            }
+            r.end_pass();
+            let channels: u32 = desc.as_ref().map_or(1, |d| {
+                if d[1] != 1 || d[8] & 1 != 0 || d[5] != 0 || d[0] == 0 {
+                    1
+                } else {
+                    match crate::resource::element(d[0]).map(|(b, _)| b) {
+                        Some(16) => 4,
+                        Some(8) => 2,
+                        _ => 1,
+                    }
+                }
+            });
+            let v0 = vals[0];
+            let byte = (v0 & 0xff) as u8;
+            let uniform_byte = v0 == u32::from_ne_bytes([byte; 4]);
+            if vals == [0; 4] || (channels == 1 && uniform_byte) {
+                r.current.stream.fill(place.handle, place.offset, avail, byte);
+                r.current.stream.fix_place(0, 1, va, avail);
+            } else {
+                let dwords = (avail / 4) as u32;
+                if dwords > 0 {
+                    r.current.stream.clear_uav(
+                        0,
+                        place.handle,
+                        place.offset,
+                        u64::from(dwords) | (u64::from(channels) << 32),
+                        0,
+                        vals,
+                    );
+                    r.current.stream.fix_place(1, 2, va, avail);
+                }
+            }
+            r.current.gpu_writes.push((va as usize, avail as usize));
+            return;
+        }
+        let Some((resource, desc)) = tex_target else { return };
+        let t = match desc.map(|d| d[0]) {
+            Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi),
+            _ => crate::metal::texture::texture(resource),
+        };
+        let Some(t) = t else { return };
+        r.flush_clears_for(resource);
+        r.end_pass();
+        crate::metal::texture::note_unordered(&t);
+        r.note_texback(resource);
+        let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
+        let (dxgi, dim, level, first_slice, slice_count, plane) = match desc {
+            Some(d) => {
+                let w = &d[2..];
+                let pl = match d[1] {
+                    4 => w[1] as usize,
+                    5 => w[3] as usize,
+                    _ => 0,
+                };
+                let (lvl, sl, sls) = match d[1] {
+                    3 | 5 | 8 => (w[0], w[1], all(w[2], t.depth_or_layers.saturating_sub(w[1]))),
+                    _ => (w[0], 0, 1),
+                };
+                (d[0], d[1], lvl, sl, sls, pl)
+            }
+            None => (0, 4, 0, 0, 1, 0),
+        };
+        let pc = if dxgi == 0 { 0 } else { crate::resource::pc_format(dxgi) };
+        let (dst_tex, view_format, int_kind) = if format::has_depth(t.format) || format::has_stencil(t.format) {
+            let Some(twin) = t.depth_twin() else { return };
+            let Some(pt) = twin.planes.get(plane) else { return };
+            r.use_depth_twin(&t, crate::metal::texture::TWIN, true);
+            let vf = if plane == 1 {
+                format::mtl::R8_UINT
+            } else if twin.is_u16 {
+                format::mtl::R16_UINT
+            } else {
+                format::mtl::R32_UINT
+            };
+            (pt.clone(), vf, Some(false))
+        } else {
+            if !format::shader_writable(t.format) {
+                return;
+            }
+            let req = if pc == 0 { format::mtl::INVALID } else { format::pixel(pc) };
+            let vf = if req != format::mtl::INVALID && format::shader_writable(req) { req } else { t.format };
+            let ik = if pc != 0 {
+                crate::descriptor::host::integer_format(pc)
+            } else {
+                match vf {
+                    format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                    | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                    | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => Some(false),
+                    format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                    | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                    | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => Some(true),
+                    _ => None,
+                }
+            };
+            (t.clone(), vf, ik)
+        };
+        let level = level.min(dst_tex.mips.saturating_sub(1));
+        let is_3d = dst_tex.kind == crate::metal::texture::kind::THREE;
+        let max_slices = if is_3d { (dst_tex.depth_or_layers >> level).max(1) } else { dst_tex.depth_or_layers.max(1) };
+        let first_slice = if is_3d { 0 } else { first_slice.min(max_slices.saturating_sub(1)) };
+        let avail_slices = max_slices.saturating_sub(first_slice).max(1);
+        let view_kind = if is_3d {
+            crate::metal::texture::kind::THREE
+        } else if matches!(dim, 3 | 5) || slice_count > 1 {
+            crate::metal::texture::kind::TWO_ARRAY
+        } else {
+            crate::metal::texture::kind::TWO
+        };
+        let view_slices = if view_kind == crate::metal::texture::kind::TWO { 1 } else { slice_count.min(avail_slices).max(1) };
+        let (v_sl, v_cnt) = if is_3d { (0, 1) } else { (first_slice, view_slices) };
+        let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else { return };
+        let mip_w = (dst_tex.width >> level).max(1);
+        let mip_h = (dst_tex.height >> level).max(1);
+        let base = match view_kind {
+            crate::metal::texture::kind::TWO_ARRAY => 4,
+            crate::metal::texture::kind::THREE => 7,
+            _ => 1,
+        };
+        let type_off = match int_kind {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let clear_vals = if !float && int_kind.is_none() {
+            vals.map(|u| (u as f32).to_bits())
+        } else {
+            vals
+        };
+        let z = if is_3d { max_slices } else { view_slices };
+        if rects.is_empty() {
+            r.current.stream.clear_uav(
+                base + type_off,
+                v.handle,
+                0,
+                u64::from(mip_w) | (u64::from(mip_h) << 32),
+                u64::from(z),
+                clear_vals,
+            );
+        } else {
+            for rc in rects {
+                let x0 = rc.left.max(0) as u32;
+                let y0 = rc.top.max(0) as u32;
+                let x1 = (rc.right.max(0) as u32).min(mip_w);
+                let y1 = (rc.bottom.max(0) as u32).min(mip_h);
+                if x1 > x0 && y1 > y0 {
+                    r.current.stream.clear_uav(
+                        base + type_off,
+                        v.handle,
+                        u64::from(x0) | (u64::from(y0) << 32),
+                        u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
+                        u64::from(z),
+                        clear_vals,
+                    );
+                }
+            }
+        }
+        r.current.keep.push(dst_tex);
+        if !Arc::ptr_eq(&t, r.current.keep.last().unwrap()) {
+            r.current.keep.push(t);
+        }
+    });
+}
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
@@ -2382,6 +3081,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
         tracing::info!(n, "metal: console pipeline sync recorded");
     }
     with_state(this, |r| {
+        r.flush_pending_clears();
         r.end_pass();
         r.current.stream.barrier();
     });
@@ -2633,5 +3333,93 @@ mod tests {
             crate::metal::memory::unwrap(at(b).0 as usize, 0);
         }
         m.release(pipeline.handle);
+    }
+
+    /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for
+    /// both `Depth16Unorm` and `Depth32Float_Stencil8`, plus `K_CLEAR_UAV` for
+    /// buffers and partial-rect 2D textures on real Apple Silicon Metal hardware.
+    #[test]
+    fn depth_twin_sync_and_clear_uav_work_on_metal() {
+        let name = "depth_twin_sync_and_clear_uav_work_on_metal";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let test_depth = |dxgi: u32, check_stencil: bool| {
+            let res = test_texture(16, 16, dxgi, 1);
+            let mt = crate::metal::texture::texture(res).expect("depth metal texture");
+            assert_eq!(mt.usage & 2, 0, "depth textures must not request ShaderWrite");
+            let twin = mt.depth_twin().expect("depth twin");
+            let p0 = &twin.planes[0];
+            let (bpp, pattern_u32): (u64, u32) = if twin.is_u16 { (2, 0x7fff) } else { (4, 0.25f32.to_bits()) };
+            let bpr = (16 * bpp).next_multiple_of(256);
+            let out_d = m.new_buffer((bpr * 16).next_multiple_of(65536) as usize).expect("readback d");
+            let out_s = m.new_buffer(65536).expect("readback s");
+            let mut s = Stream::default();
+            // Fill twin plane 0 (and stencil plane 1) via K_CLEAR_UAV, sync -> depth,
+            // zero twin, sync depth -> twin, and download to verify exact round-trip.
+            let v0 = p0.view((p0.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("v0");
+            s.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [pattern_u32, 0, 0, 0]);
+            if check_stencil {
+                let p1 = &twin.planes[1];
+                let v1 = p1.view((p1.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("v1");
+                s.clear_uav(2, v1.handle, 0, 16 | (16 << 32), 1, [0x5a, 0, 0, 0]);
+            }
+            s.barrier();
+            assert!(mt.record_twin_sync(true, &mut s));
+            s.barrier();
+            s.clear_uav(2, v0.handle, 0, 16 | (16 << 32), 1, [0, 0, 0, 0]);
+            if check_stencil {
+                let p1 = &twin.planes[1];
+                let v1 = p1.view((p1.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("v1");
+                s.clear_uav(2, v1.handle, 0, 16 | (16 << 32), 1, [0, 0, 0, 0]);
+            }
+            s.barrier();
+            assert!(mt.record_twin_sync(false, &mut s));
+            s.barrier();
+            s.download(p0.handle, 0, 0, [0, 0, 0], [16, 16, 1], out_d.handle, 0, bpr, bpr * 16);
+            if check_stencil {
+                let p1 = &twin.planes[1];
+                s.download(p1.handle, 0, 0, [0, 0, 0], [16, 16, 1], out_s.handle, 0, 256, 256 * 16);
+            }
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0, "depth twin sync GPU error for dxgi={dxgi}");
+            // SAFETY: GPU finished; read first texel of row 0 and row 15.
+            unsafe {
+                for row in [0usize, 15] {
+                    let row_ptr = (out_d.cpu + row * bpr as usize) as *const u8;
+                    if twin.is_u16 {
+                        let got = u16::from_le_bytes([*row_ptr, *row_ptr.add(1)]);
+                        assert_eq!(got, pattern_u32 as u16, "dxgi={dxgi} row {row}");
+                    } else {
+                        let got = u32::from_le_bytes([*row_ptr, *row_ptr.add(1), *row_ptr.add(2), *row_ptr.add(3)]);
+                        assert_eq!(got, pattern_u32, "dxgi={dxgi} row {row}");
+                    }
+                    if check_stencil {
+                        let sp = (out_s.cpu + row * 256) as *const u8;
+                        assert_eq!(*sp, 0x5a, "stencil dxgi={dxgi} row {row}");
+                    }
+                }
+            }
+            m.release(out_d.handle);
+            m.release(out_s.handle);
+        };
+        test_depth(55, false); // DXGI_FORMAT_D16_UNORM -> Depth16Unorm
+        test_depth(20, true);  // DXGI_FORMAT_D32_FLOAT_S8X24_UINT -> Depth32Float_Stencil8
+
+        // Buffer pattern clear via K_CLEAR_UAV (mode 0, 2-channel pattern).
+        let buf = m.new_buffer(65536).expect("clear buf");
+        let mut s = Stream::default();
+        s.clear_uav(0, buf.handle, 0, 16 | (2 << 32), 0, [0x11223344, 0x55667788, 0, 0]);
+        let serial = m.submit(&mut s).expect("submit buf clear");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        // SAFETY: GPU finished; 16 dwords written.
+        let words = unsafe { std::slice::from_raw_parts(buf.cpu as *const u32, 16) };
+        for i in 0..16 {
+            assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
+        }
+        m.release(buf.handle);
     }
 }

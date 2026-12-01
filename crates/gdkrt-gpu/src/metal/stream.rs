@@ -21,7 +21,6 @@ pub(crate) enum Kind {
     /// source buffer, source offset, destination buffer, destination offset, bytes.
     Copy = 3,
     /// buffer, offset, bytes, byte value.
-    #[cfg(test)]
     Fill = 4,
     /// A render pass ([`Stream::pass`]).
     Pass = 5,
@@ -60,6 +59,10 @@ pub(crate) enum Kind {
     SyncDepth = 23,
     /// `AMBIENT=estimate` compute pass (keep/mean/place/gather/raise/air/hold).
     Ambient = 24,
+    /// Clear a UAV buffer (u32 pattern) or writable texture (2D/2DArray/3D float/uint/sint).
+    ClearUav = 25,
+    /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
+    ExpandRectsIndirect = 26,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -341,7 +344,6 @@ impl Stream {
         );
     }
 
-    #[cfg(test)]
     pub(crate) fn fill(&mut self, buffer: Handle, offset: u64, bytes: u64, value: u8) {
         self.push(Kind::Fill, &[buffer, offset, bytes, u64::from(value)]);
     }
@@ -525,6 +527,56 @@ impl Stream {
                 constants.len() as u64,
             ],
         );
+    }
+
+    /// Clears a UAV buffer (`mode == 0`) or writable texture view (`mode 1..=9`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_uav(&mut self, mode: u64, handle: Handle, p2: u64, p3: u64, p4: u64, values: [u32; 4]) {
+        self.push(
+            Kind::ClearUav,
+            &[
+                mode,
+                handle,
+                p2,
+                p3,
+                p4,
+                u64::from(values[0]) | (u64::from(values[1]) << 32),
+                u64::from(values[2]) | (u64::from(values[3]) << 32),
+            ],
+        );
+    }
+
+    /// Schedules GPU-side rectangle-list vertex expansion before the open pass
+    /// for the immediately following indirect draw (indexed or non-indexed), and
+    /// binds the expanded vertex buffer at `slot` during the pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expand_rects_indirect(
+        &mut self,
+        slot: u32,
+        src_buf: Handle,
+        src_off: u64,
+        stride: u32,
+        src_verts: u32,
+        max_rects: u32,
+        index: Option<(Handle, u64, bool)>,
+        elems: &[u64],
+    ) {
+        let n = elems.len().min(16);
+        let mut words = [0u64; 8 + 16];
+        let (idx_buf, idx_off, flags) = match index {
+            Some((h, off, wide)) => (h, off, (1u64 << 33) | (u64::from(wide) << 32)),
+            None => (0, 0, 0),
+        };
+        words[0] = u64::from(slot) | flags;
+        words[1] = src_buf;
+        words[2] = src_off;
+        words[3] = u64::from(stride) | (u64::from(src_verts) << 32);
+        words[4] = u64::from(max_rects);
+        words[5] = n as u64;
+        words[6] = idx_buf;
+        words[7] = idx_off;
+        words[8..8 + n].copy_from_slice(&elems[..n]);
+        self.push(Kind::ExpandRectsIndirect, &words[..8 + n]);
     }
 
     /// Copies rows from `buffer` at `offset` (`row` bytes apart, `image`

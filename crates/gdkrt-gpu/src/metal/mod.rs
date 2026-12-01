@@ -107,6 +107,12 @@ fn make() -> Result<Metal, String> {
         call_ns,
         "Metal device ready through the bridge"
     );
+    crate::pipeline::note_skips();
+    crate::pipeline::no_depth_write::note();
+    crate::ambient::announce();
+    crate::ray_skip::announce();
+    crate::alpha_light::announce();
+    crate::exposure_rate::announce();
     crate::texback::announce();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }

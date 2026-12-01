@@ -965,7 +965,7 @@ impl Drop for MetalHeap {
 /// A buffer view's range from its description words: (offset, size) in
 /// bytes, given the buffer's size. SRV and UAV descriptions differ in where
 /// the buffer fields are.
-fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64, u64) {
+pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64, u64) {
     let (format, dimension) = (desc[0], desc[1]);
     const BUFFER: u32 = 1;
     const RAW: u32 = 1;
@@ -1012,19 +1012,24 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         // Views of memory the title placed itself, as the D3D12 path makes
         // them: a texture's as a view of the title texture made at that
         // memory, a buffer's as a view of the memory's range.
-        View::Placed(unordered, resource, desc) => match super::host::placed_texture(view) {
-            Some(v) => entry(&v, sampler, meta),
-            None if resource[0] == 1 => {
+        View::Placed(unordered, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if resource[0] == 1 {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let words: Option<[u32; 10]> = desc[..10].try_into().ok();
                 buffer_view(address, len, words.as_ref(), *unordered, meta)
-            }
-            None => {
-                note_placed_miss(resource, desc);
+            } else if address == 0 {
                 null_view(desc[..10].try_into().ok(), *unordered)
+            } else {
+                match super::host::placed_texture(view) {
+                    Some(v) => entry(&v, sampler, meta),
+                    None => {
+                        note_placed_miss(resource, desc);
+                        null_view(desc[..10].try_into().ok(), *unordered)
+                    }
+                }
             }
-        },
+        }
         View::Sampler(words) if sampler => sampler_entry(*words),
         View::ConsoleSampler(words) if sampler => {
             let d = crate::sampler::console(words, true);
@@ -1413,7 +1418,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let stand = stand_in(desc.map_or(0, |d| d[0])).unwrap_or(0);
     meta.null_view = stand;
     if let Some(d) = typed {
-        match typed_view(place, at + offset, size, d[0]) {
+        match typed_view(place, at + offset, size, d[0], unordered, meta) {
             Ok(id) => return Entry { view: id, ..entry },
             // A typed access must find a texture buffer: id 0 faults the GPU
             // where D3D12's null view takes it. A stand-in of the format's
@@ -1461,12 +1466,12 @@ fn stand_in(dxgi: u32) -> Option<u64> {
         .map(|(_, id)| *id)
 }
 
-/// Sharded by wrap instance id: typed buffer views made, by (wrap instance id,
-/// buffer handle, offset in it, texels, Metal format): the view's handle and
-/// resource id. Released with their wrap instance ([`wrap_gone`]): a texture
-/// buffer keeps its buffer, and so the pages it had, alive.
+/// Sharded by wrap instance id: typed buffer views keyed by `wrap_id` ->
+/// `(buffer handle, offset in it, texels, Metal format) -> (view handle, resource id)`.
+/// Keying by `wrap_id` makes [`wrap_gone`] O(1) instead of scanning the shard.
 const TYPED_SHARDS: usize = 16;
-type TypedMap = HashMap<(u64, Handle, u64, u64, u64), (Handle, u64)>;
+type TypedKey = (Handle, u64, u64, u64);
+type TypedMap = HashMap<u64, HashMap<TypedKey, (Handle, u64)>>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
 
 #[inline]
@@ -1474,69 +1479,217 @@ fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
     &TYPED[(wrap_id as usize) & (TYPED_SHARDS - 1)]
 }
 
+/// Shadow typed SRV buffers for formats Metal lacks natively (`RGB32` `dxgi=6/7/8`,
+/// widened 12->16 B/element to `RGBA32`) and for unaligned (`offset % 16 != 0`)
+/// typed SRVs. Keyed by `wrap_id` so [`wrap_gone`] releases them in O(1).
+struct ShadowTyped {
+    view_handle: Handle,
+    buf_handle: Handle,
+    resource_id: u64,
+}
+
+type ShadowKey = (u64, u64, u32);
+type ShadowMap = HashMap<u64, HashMap<ShadowKey, ShadowTyped>>;
+static SHADOW_TYPED: RwLock<Option<ShadowMap>> = RwLock::new(None);
+static SHADOW_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Copies (or widens 12->16 B/element when `widen_w` is `Some`) `src_bytes`
+/// from title memory `address` into shared Metal buffer memory `dst_cpu`.
+fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Option<u32>, tmp: &mut Vec<u8>) -> bool {
+    tmp.resize(src_bytes, 0);
+    if !crate::host::read_into(address as *const u8, &mut tmp[..src_bytes]) {
+        return false;
+    }
+    if let Some(w) = widen_w {
+        let count = src_bytes / 12;
+        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `count * 16` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u32, count * 4) };
+        for i in 0..count {
+            let s = i * 12;
+            dst[i * 4] = u32::from_le_bytes(tmp[s..s + 4].try_into().unwrap());
+            dst[i * 4 + 1] = u32::from_le_bytes(tmp[s + 4..s + 8].try_into().unwrap());
+            dst[i * 4 + 2] = u32::from_le_bytes(tmp[s + 8..s + 12].try_into().unwrap());
+            dst[i * 4 + 3] = w;
+        }
+    } else {
+        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `src_bytes` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u8, src_bytes) };
+        dst.copy_from_slice(&tmp[..src_bytes]);
+    }
+    true
+}
+
+fn shadow_typed_view(
+    wrap_id: u64,
+    address: u64,
+    src_bytes: u64,
+    dxgi: u32,
+    mtl_format: u64,
+    texels: u64,
+    dst_elem_bytes: u64,
+    widen_w: Option<u32>,
+) -> Result<u64, usize> {
+    const MAX_SHADOW_BYTES: u64 = 16 << 20;
+    let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(0usize)?;
+    if src_bytes == 0 || dst_bytes == 0 || dst_bytes > MAX_SHADOW_BYTES {
+        return Err(0);
+    }
+    let key = (address, src_bytes, dxgi);
+    if let Some(id) = SHADOW_TYPED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&wrap_id))
+        .and_then(|w| w.get(&key))
+        .map(|s| s.resource_id)
+    {
+        return Ok(id);
+    }
+    let m = crate::metal::metal().ok_or(4usize)?;
+    // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
+    let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
+    let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+    let mut tmp = Vec::new();
+    let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
+    let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
+        crate::metal::memory::bury(buf.handle);
+        return Err(4);
+    };
+    let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
+    if let Some(existing) = entry.get(&key) {
+        crate::metal::memory::bury_view(v.handle);
+        crate::metal::memory::bury(buf.handle);
+        return Ok(existing.resource_id);
+    }
+    let id = v.resource_id;
+    entry.insert(
+        key,
+        ShadowTyped {
+            view_handle: v.handle,
+            buf_handle: buf.handle,
+            resource_id: id,
+        },
+    );
+    SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
+    Ok(id)
+}
+
 /// A texture buffer for a typed view of `size` bytes of title memory at
-/// `address` in DXGI format `dxgi`: its resource id. None where Metal's
-/// texture buffers cannot start (16-byte alignment), for formats Metal has
-/// not, or memory no wrap holds.
-fn typed_view(place: Option<crate::metal::memory::Place>, address: u64, size: u64, dxgi: u32) -> Result<u64, usize> {
+/// `address` in DXGI format `dxgi`: its resource id. Widens `RGB32` SRVs
+/// (`dxgi=6/7/8`) to `RGBA32`, clamps to the available contiguous wrap prefix,
+/// and shadows unaligned (`offset % 16 != 0`) typed SRVs so shaders read real
+/// data instead of zeros.
+fn typed_view(
+    place: Option<crate::metal::memory::Place>,
+    address: u64,
+    size: u64,
+    dxgi: u32,
+    unordered: bool,
+    meta: &mut SlotMeta,
+) -> Result<u64, usize> {
     use crate::metal::format;
-    let format = format::pixel(crate::resource::pc_format(dxgi));
+    let pc = crate::resource::pc_format(dxgi);
     let (bytes, block) = crate::resource::element(dxgi).ok_or(0usize)?;
-    if format == format::mtl::INVALID || bytes == 0 || size < bytes {
+    if bytes == 0 || size < bytes {
         return Err(0);
     }
     if block != 1 {
         return Err(1);
     }
-    if place.is_none_or(|p| (p.left as u64) < size) {
-        // Diagnostics: the first few, with the wrap found.
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-            tracing::warn!(
-                address = format_args!("{address:#x}"),
-                size,
-                dxgi,
-                wrap_left = place.map(|p| p.left),
-                wrap_offset = place.map(|p| p.offset),
-                "metal: a typed view past its wrap"
-            );
+    let Some(place) = place else {
+        if address >= 0x10000 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+                tracing::warn!(address = format_args!("{address:#x}"), size, dxgi, "metal: a typed view outside any wrap");
+            }
         }
         return Err(3);
+    };
+    let avail = place.left as u64;
+    if avail < size {
+        // Re-mirror this slot if tail pages arrive later, while reading the valid prefix now.
+        if address != 0 {
+            meta.missed_va = address.saturating_add(avail);
+        }
+        if avail < bytes {
+            return Err(3);
+        }
     }
-    let place = place.ok_or(3usize)?;
+    let effective = size.min(avail);
+    // 3-channel 32-bit typed SRVs (`R32G32B32_FLOAT/UINT/SINT`, dxgi=6/7/8):
+    // Metal has no 96-bit texture buffer format, so widen to RGBA32 (matching D3D12).
+    if matches!(pc, 6..=8) {
+        if unordered {
+            return Err(0);
+        }
+        let (mtl_fmt, w) = match pc {
+            6 => (format::mtl::RGBA32_FLOAT, 1.0f32.to_bits()),
+            7 => (format::mtl::RGBA32_UINT, 1u32),
+            _ => (format::mtl::RGBA32_SINT, 1u32),
+        };
+        let texels = effective / 12;
+        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
+    }
+    let format = format::pixel(pc);
+    if format == format::mtl::INVALID {
+        return Err(0);
+    }
+    let width = effective / bytes;
     if place.offset % 16 != 0 {
-        return Err(2);
+        if unordered {
+            return Err(2);
+        }
+        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
     }
-    let width = size / bytes;
-    let key = (place.wrap_id, place.handle, place.offset, width, format);
+    let key = (place.handle, place.offset, width, format);
     let shard = typed_shard(place.wrap_id);
-    if let Some(&(_, id)) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+    if let Some(&(_, id)) = shard
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&place.wrap_id))
+        .and_then(|w| w.get(&key))
+    {
         return Ok(id);
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
-    let typed = typed.get_or_insert_with(HashMap::new);
-    if let Some(&(_, id)) = typed.get(&key) {
+    let by_wrap = typed.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default();
+    if let Some(&(_, id)) = by_wrap.get(&key) {
         return Ok(id);
     }
     let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
-    typed.insert(key, (v.handle, v.resource_id));
+    by_wrap.insert(key, (v.handle, v.resource_id));
     Ok(v.resource_id)
 }
 
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
-/// made from it are made null, and its typed views are removed and returned
-/// to be buried once in-flight GPU work finishes.
+/// made from it are made null, and its typed views are removed in O(1) and
+/// returned to be buried once in-flight GPU work finishes.
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     forget_uses(wrap_id);
     let mut views = Vec::new();
-    let mut typed = typed_shard(wrap_id).write().unwrap_or_else(|e| e.into_inner());
-    let Some(typed) = typed.as_mut() else { return views };
-    typed.retain(|&(id_key, ..), &mut (view, _)| {
-        if id_key == wrap_id {
-            views.push(view);
+    if let Some(removed) = typed_shard(wrap_id)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&wrap_id))
+    {
+        views.extend(removed.into_values().map(|(view, _)| view));
+    }
+    if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
+        && let Some(removed) = SHADOW_TYPED
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.remove(&wrap_id))
+    {
+        SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
+        for s in removed.into_values() {
+            views.push(s.view_handle);
+            views.push(s.buf_handle);
         }
-        id_key != wrap_id
-    });
+    }
     views
 }
 
@@ -1670,11 +1823,15 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         _ => 0,
     };
     // Metal's border colours: transparent black 0, opaque black 1, opaque
-    // white 2.
-    let border = match (f32::from_bits(w[7]), f32::from_bits(w[10])) {
-        (r, a) if r >= 0.5 && a >= 0.5 => 2,
-        (_, a) if a >= 0.5 => 1,
-        _ => 0,
+    // white 2. Depth/shadow samplers often specify (1, 0, 0, 0) for far-plane
+    // white in R; map both (1, 1, 1, 1) and (1, 0, 0, 0) to opaque white.
+    let (r, g, b, a) = (f32::from_bits(w[7]), f32::from_bits(w[8]), f32::from_bits(w[9]), f32::from_bits(w[10]));
+    let border = if r >= 0.5 && (a >= 0.5 || (g < 0.5 && b < 0.5)) {
+        2
+    } else if a >= 0.5 {
+        1
+    } else {
+        0
     };
     SamplerArgs {
         min: if anisotropic { 1 } else { linear(4) },

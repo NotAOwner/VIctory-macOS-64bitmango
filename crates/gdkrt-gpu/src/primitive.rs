@@ -73,6 +73,22 @@ enum Kind {
     Snorm16,
 }
 
+/// Component count and kind code (`0=F32, 1=F16, 2=Unorm16, 3=Unorm8, 4=Snorm16, 5=Snorm8`)
+/// for Metal GPU-side indirect rectangle vertex expansion.
+#[cfg(windows)]
+pub(crate) fn rect_element_spec(format: u32) -> Option<(u8, u8)> {
+    let (n, kind) = components(format)?;
+    let code = match kind {
+        Kind::F32 => 0,
+        Kind::F16 => 1,
+        Kind::Unorm16 => 2,
+        Kind::Unorm8 => 3,
+        Kind::Snorm16 => 4,
+        Kind::Snorm8 => 5,
+    };
+    Some((n as u8, code))
+}
+
 /// Component count and kind of the vertex formats rectangles use.
 fn components(format: u32) -> Option<(usize, Kind)> {
     Some(match format {
