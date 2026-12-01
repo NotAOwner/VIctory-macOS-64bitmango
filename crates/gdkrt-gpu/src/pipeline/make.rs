@@ -417,11 +417,15 @@ fn queue(p: Arc<Pending>, now: bool) {
 /// the others), those draws wait for first, and saves the cache when idle
 /// (first uses of pipelines made before).
 fn work(kind: usize) {
-    // Below the title's own threads (loading, recording).
-    // SAFETY: a plain call on our own thread.
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Keep non-screen background workers below the title's threads, but leave
+    // screen-pass workers (kind == 1) at normal priority on Metal to prevent
+    // priority inversion while the render thread waits for a pipeline.
+    if kind == 0 || !crate::metal::on() {
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
     }
     let (lock, work) = &QUEUES[kind];
     loop {

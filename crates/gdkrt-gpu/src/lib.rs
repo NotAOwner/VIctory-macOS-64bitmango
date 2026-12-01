@@ -241,7 +241,20 @@ pub use alias::{
 };
 // mac: in every build (`ALIAS_PHYSICAL=cpu`).
 #[cfg(windows)]
-pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_physical_heaps, physical_heap};
+pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physical_heaps, physical_heap};
+
+/// Registers a direct-mapped Metal physical-page reservation `[base, base + len)`
+/// with the write watch so vetting needs no `VirtualQuery` syscalls.
+#[cfg(windows)]
+pub fn metal_physical_reserved(base: usize, len: usize) {
+    watch::metal_physical_reserved(base, len);
+}
+
+/// Removes the direct-mapped Metal physical-page reservation starting at `base`.
+#[cfg(windows)]
+pub fn metal_physical_released(base: usize) {
+    watch::metal_physical_released(base);
+}
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]

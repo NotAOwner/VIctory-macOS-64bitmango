@@ -698,7 +698,7 @@ thread_local! {
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else {
+    let Some(dir) = DIR.get() else {
         return;
     };
     {
@@ -708,6 +708,22 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    let Some(library) = library() else {
+        // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
+        // early-pipelines list so subsequent runs pre-warm Metal PSOs upfront.
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let used = used().as_ref().map(Used::list).unwrap_or_default();
+        if let Err(e) = crate::make_dir(dir)
+            .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
+        {
+            tracing::warn!(error = %e, "early pipeline list not saved");
+        } else {
+            tracing::info!(early = used.len(), "saved early pipeline list");
+        }
+        return;
+    };
     let (blob, prebuilt) = {
         let mut l = library.state.lock().unwrap_or_else(|e| e.into_inner());
         library.store_kept(&mut l);

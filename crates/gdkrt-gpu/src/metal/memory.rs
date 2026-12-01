@@ -1470,6 +1470,18 @@ mod tests {
         assert_eq!(p1_after.offset, PAGE as u64);
         assert_eq!(p1_after.wrap_offset, 0, "slice wrap_offset is relative to slice start, not section");
 
+        // Detaching page 0 via `metal_detach_view` replaces it with zeroed private
+        // pages without disturbing the backing Metal heap or sibling page 1.
+        // SAFETY: `base..base + PAGE` is inside our committed allocation.
+        assert!(unsafe { crate::alias::metal_detach_view(base, PAGE) }, "metal_detach_view");
+        // SAFETY: `base`, `base + PAGE`, and `heap.cpu_address()` are live readable memory.
+        unsafe {
+            assert_eq!((base as *const u32).read_volatile(), 0, "detached page is zeroed");
+            (base as *mut u32).write_volatile(0xdead_beef);
+            assert_eq!((heap.cpu_address() as *const u32).read_volatile(), 0xa500_0000, "heap isolated after detach");
+            assert_eq!(((base + PAGE) as *const u32).read_volatile(), 0xa500_0001, "sibling page still aliased");
+        }
+
         unwrap(base + PAGE, 3 * PAGE);
         unwrap(dst, 4 * PAGE);
         drop(heap);

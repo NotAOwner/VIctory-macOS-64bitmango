@@ -419,7 +419,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         }
                     }
                 }
-                let need_written = told != reports::Told::Use || reports::ask_due(crate::frame::current());
+                let need_written = told != reports::Told::Use;
                 if need_written && let Some(written) = &heap.written && !written.clean() {
                     let runs = written.take(start as usize, usize::MAX);
                     let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -465,7 +465,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     }
                 }
                 twin.sync_forgotten(start, step);
-                if heap.written.is_none() && twin.scan_due(crate::frame::current()) {
+                if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
                     twin.scan(start, step);
                 }
             }
@@ -1733,7 +1733,13 @@ pub(crate) extern "system" fn create_heap(
         // tracker, so no guard and no write fault on the heap's pages, and
         // `sync_heaps` passes the heap by: the descriptors the title copies
         // in as bytes are not mirrored. A picture risk (see `crate::nmt_pages`).
-        written: (placed && visible && !crate::nmt_pages::heaps())
+        // On Metal with heap reports in `Use` mode, patched stores + memcpy hooks
+        // + on-demand recording mirroring cover the view heap without write-watch
+        // page-guard faults (sampler heaps still keep their tracker).
+        written: (placed
+            && visible
+            && !crate::nmt_pages::heaps()
+            && !(crate::metal::on() && desc.kind == VIEWS_KIND && reports::mode() == reports::Mode::Use))
             .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
     });

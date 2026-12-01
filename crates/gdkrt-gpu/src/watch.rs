@@ -757,6 +757,32 @@ fn write_watched(at: usize) -> bool {
 /// shortcut: memory free or reserved when the range is tracked counts as the
 /// runtime's; another allocator committing it before the first take would
 /// have it guarded.
+/// Direct-mapped Metal physical-page reservations (`start -> end`) that do not
+/// go through per-page `MapViewOfFile3` views in Wine.
+static METAL_PHYSICAL_RESERVATIONS: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Registers `[base, base + len)` as a direct-mapped Metal physical reservation
+/// so write-watch vetting treats it as runtime physical memory without `VirtualQuery`.
+pub(crate) fn metal_physical_reserved(base: usize, len: usize) {
+    if base != 0 && len != 0 {
+        METAL_PHYSICAL_RESERVATIONS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(base, base.saturating_add(len));
+    }
+}
+
+/// Removes the direct-mapped Metal physical reservation starting at `base`.
+pub(crate) fn metal_physical_released(base: usize) {
+    METAL_PHYSICAL_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
+}
+
+fn metal_physical_reservation_end(at: usize) -> Option<usize> {
+    let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end))
+}
+
 fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{
         GetWriteWatch, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -767,6 +793,9 @@ fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
         unsafe { GetWriteWatch(0, at as *const _, len, (&raw mut found).cast(), &mut count, &mut granularity) == 0 }
     };
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if views && metal_physical_reservation_end(start).is_some_and(|res_end| res_end >= end) {
+        return (first..last).collect();
+    }
     // One pool holds it all (the common case; asking `VirtualQuery` costs
     // milliseconds in the runtime's big pools).
     if watched(start & !(4096 - 1), end - (start & !(4096 - 1))) {
@@ -775,6 +804,12 @@ fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
     let (mut runtime, mut other) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
     let mut at = start & !(4096 - 1);
     while at < end {
+        if views && let Some(res_end) = metal_physical_reservation_end(at) {
+            let next = res_end.min(end);
+            runtime.extend(at / PAGE..next.div_ceil(PAGE));
+            at = next;
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -1766,6 +1801,11 @@ impl RuntimeRegions {
             && (a..b).contains(&page)
         {
             return yes.then_some(b);
+        }
+        if let Some(res_end) = metal_physical_reservation_end(page * PAGE) {
+            let b = (res_end / PAGE).max(page + 1);
+            self.last = Some((page, b, true));
+            return Some(b);
         }
         // mac: one lookup for the whole run when one pool holds all of it
         // (`WATCH_RUNS=1`): the profile of 27 November counted 9.7 ms

@@ -743,12 +743,18 @@ impl MetalTarget {
     }
 }
 
+/// Pooled Metal read-back buffers (64 KiB-aligned so they suballocate from
+/// `buf_heaps` without dirtying `MTLResidencySet`): `(alloc_bytes, handle, cpu)`.
+#[cfg(windows)]
+static METAL_FREE: Mutex<Vec<(usize, crate::metal::Handle, usize)>> = Mutex::new(Vec::new());
+
 /// Recorded Metal GPU->CPU texture copy-back awaiting GPU completion.
 #[cfg(windows)]
 pub(crate) struct MetalBack {
     buffer: crate::metal::Handle,
     data: usize,
     bytes: usize,
+    alloc_bytes: usize,
     subs: Vec<Sub>,
     mips: u32,
     layout: gdkrt_formats::texture::Layout,
@@ -765,7 +771,13 @@ unsafe impl Sync for MetalBack {}
 impl Drop for MetalBack {
     fn drop(&mut self) {
         if self.buffer != 0 {
-            crate::metal::memory::bury(self.buffer);
+            let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
+            if free.len() < 32 {
+                free.push((self.alloc_bytes, self.buffer, self.data));
+            } else {
+                drop(free);
+                crate::metal::memory::bury(self.buffer);
+            }
         }
     }
 }
@@ -815,22 +827,35 @@ pub(crate) fn record_metal(
         }
     }
     let bytes = usize::try_from(total).ok().filter(|&b| b > 0)?;
-    let buf = m.new_buffer(bytes.next_multiple_of(256))?;
+    // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with zero residency churn.
+    let alloc_bytes = bytes.next_multiple_of(65536);
+    let (buf_handle, buf_cpu) = {
+        let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = free.iter().position(|&(cap, _, _)| cap == alloc_bytes) {
+            let (_, h, c) = free.swap_remove(i);
+            (h, c)
+        } else {
+            drop(free);
+            let b = m.new_buffer(alloc_bytes)?;
+            (b.handle, b.cpu)
+        }
+    };
     for slice in 0..slices {
         for mip in 0..mips {
             let s = subs[(slice * mips + mip) as usize];
             let mip_w = (t.width >> mip).max(1);
             let mip_h = (t.height >> mip).max(1);
             let image = u64::from(s.pitch) * u64::from(s.rows);
-            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, 1], buf.handle, s.offset, u64::from(s.pitch), image);
+            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, 1], buf_handle, s.offset, u64::from(s.pitch), image);
         }
     }
     count(RECORDED, 1);
     Some((
         Arc::new(MetalBack {
-            buffer: buf.handle,
-            data: buf.cpu,
+            buffer: buf_handle,
+            data: buf_cpu,
             bytes,
+            alloc_bytes,
             subs,
             mips,
             layout: target.layout,

@@ -208,6 +208,35 @@ mod mach {
             address: rep.target_address,
         }
     }
+
+    /// Replaces `[target, target + size)` with fresh zero-filled private
+    /// anonymous pages via XNU `SYS_mmap` (`MAP_PRIVATE | MAP_FIXED | MAP_ANON`),
+    /// detaching any `mach_vm_remap` alias in place without calling wineserver.
+    pub unsafe fn unmap_to_anon(target: u64, size: u64) -> bool {
+        const SYS_MMAP: u64 = 0x0200_0000 | 197;
+        const PROT_RW: u64 = 0x3;
+        const MAP_PRIVATE_FIXED_ANON: u64 = 0x1012;
+        let ret: u64;
+        let err: u8;
+        // SAFETY: x86-64 XNU BSD syscall ABI under Rosetta 2; carry flag marks error.
+        unsafe {
+            asm!(
+                "syscall",
+                "setc {err}",
+                inlateout("rax") SYS_MMAP => ret,
+                in("rdi") target,
+                in("rsi") size,
+                in("rdx") PROT_RW,
+                in("r10") MAP_PRIVATE_FIXED_ANON,
+                in("r8") u64::MAX,
+                in("r9") 0u64,
+                err = out(reg_byte) err,
+                lateout("rcx") _,
+                lateout("r11") _,
+            );
+        }
+        err == 0 && ret == target
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -232,6 +261,10 @@ mod mach {
             kr: -1,
             address: 0,
         }
+    }
+
+    pub unsafe fn unmap_to_anon(_target: u64, _size: u64) -> bool {
+        false
     }
 }
 
@@ -258,6 +291,11 @@ const UNSET_HERE: bool = false;
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // Metal wraps title memory directly with shared MTLBuffers and
+        // MetalPhysicalHeaps; D3D12 buffer aliasing does not apply.
+        if crate::metal::on() {
+            return false;
+        }
         let asked = std::env::var_os("ALIAS_BUFFERS")
             .map(|_| crate::switch::on("ALIAS_BUFFERS"))
             .or(Some(UNSET_HERE));
@@ -868,6 +906,19 @@ impl MetalPhysicalHeap {
         };
         remap.msg == 0 && remap.kr == 0 && remap.address == at as u64
     }
+}
+
+/// Detaches a direct-mapped Metal physical view `[at, at + len)` back to fresh
+/// private zeroed anonymous pages without touching Wine's wineserver.
+///
+/// # Safety
+/// The caller owns the committed reservation covering `[at, at + len)`.
+pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
+    if at == 0 || len == 0 || !at.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    // SAFETY: caller owns `[at, at + len)`, 64 KiB aligned.
+    unsafe { mach::unmap_to_anon(at as u64, len as u64) }
 }
 
 impl Drop for MetalPhysicalHeap {

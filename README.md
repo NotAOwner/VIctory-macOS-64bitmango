@@ -12,10 +12,10 @@ This fork adds an opt-in **native Metal GPU backend (`GPU=metal`)** on top of **
 
 **What this fork adds (with `GPU=metal`):**
 - Direct Metal command encoding, descriptor heap mirroring, two-level GPU page table, depth/stencil compute-writable twins, indirect draw/dispatch clamping, and `CAMetalLayer` presentation with an optional live FPS HUD overlay (`METAL_FPS_OVERLAY=0` to disable).
-- Zero-copy XMem physical-section heaps backed by shared `MTLBuffer`s (`mach_vm_remap`) and GPU-synchronized deferred unmapping.
+- Zero-copy XMem physical-section heaps backed by shared `MTLBuffer`s (`mach_vm_remap` / direct `SYS_mmap` detach with no per-page wineserver view churn) and GPU-synchronized deferred unmapping.
 - Load-time translation of `CLZERO` clear loops (`NATIVE_CLEAR_LOOPS=1`) and SSE4a `insertq` (`NATIVE_SSE4A=1`) to native instructions instead of exception traps.
-- Linked mesh+pixel shader disk caching, row-band parallel texture detiling, and wave64 lockstep + device-coherent lowering so Mission 1 renders without white-screen stalls or missing character geometry (`gpu_errors=0`).
-- **27.35 fps** (`36.6 ms/frame`, `26.5 ms GPU`, `2.4 ms upload`, `0.22 ms present`, `gpu_errors=0`) steady-state in Mission 1 on a MacBook Pro M5 Pro (64 GB), Series S profile at 1280×720.
+- Linked mesh+pixel shader disk caching, row-band parallel texture detiling, blit-based depth-twin sync, layered render targets/clears, `ClearUnorderedAccessView*`, GPU indirect `RECTANGLE_LIST` expansion, `EXPOSURE_REALTIME`, `ALPHA_LIGHT`, and `TEXTURE_BACK` readbacks (`gpu_errors=0`).
+- **26–30 fps** across opening cutscenes and Mission 1 gameplay (`33.3–37.4 ms/frame`, `25–37 ms GPU`, `1.1–2.9 ms upload`, `~1%` wineserver CPU with `WINEMSYNC=1`, `gpu_errors=0`) on a MacBook Pro M5 Pro (64 GB), Series S profile at 1280×720.
 
 **Inherited from upstream Halfwave:**
 - The game loads the world and gives player control. Saved games load, free roam included.
@@ -31,13 +31,13 @@ This fork adds an opt-in **native Metal GPU backend (`GPU=metal`)** on top of **
 
 | Place | Native Metal (`GPU=metal`, M5 Pro 64 GB, Series S 1280×720) | Upstream D3DMetal (M4 Pro 48 GB, Series X) | Upstream D3DMetal (M4 Pro 48 GB, Series S 1280×720) |
 |---|---|---|---|
-| Boot / menus & loading | 29–30 fps (`33.3–34.7 ms`, `2.1–4.4 ms GPU`) | — | — |
-| Mission 1 steady-state (warm cache) | **27.35 fps** (`36.6 ms`, `26.5 ms GPU`, `gpu_errors=0`) | — | — |
+| Boot / menus & loading | 29–30 fps (`33.3–34.7 ms`, `1.5–4.5 ms GPU`) | — | — |
+| Opening cutscene | **29.8–30.0 fps** (`33.3–33.6 ms`, `25.4–28.2 ms GPU`, `gpu_errors=0`) | — | — |
+| Boat mission opening (cutscene) | **26–29 fps** (`34.7–38.9 ms`, `31–38 ms GPU`, `gpu_errors=0`) | 4.4–5.1 fps (4.9 fps at 1080p) | 7.5 fps (one run) |
+| Driving the boat (play, warm cache) | **29.8–30.0 fps** (`33.3–33.6 ms`, `32.3–33.4 ms GPU`, `gpu_errors=0`) | 2.0 fps (1080p, median of 9-min run) | — |
 | Prison checkpoint | not yet measured on `GPU=metal` | 2.8–3.4 fps (3.9 fps at 1080p) | 3.7–4.3 fps |
-| Boat mission opening (cutscene) | not yet measured on `GPU=metal` | 4.4–5.1 fps (4.9 fps at 1080p) | 7.5 fps (one run) |
-| Driving the boat (play) | not yet measured on `GPU=metal` | 2.0 fps (1080p, median of 9-min run) | — |
 
-On `GPU=metal`, the first world-entry streaming burst briefly drops to ~1.3–6 fps while map pieces stream in, then climbs back to ~25–27+ fps once streaming settles (measured on an isolated save copy with warm shader/Metal IR cache). On a first cold launch, shaders and Metal binary archives compile and cache on disk under `CACHE_DIR`.
+On `GPU=metal` with `WINEMSYNC=1` and direct-mapped `MetalPhysicalHeap` reservations, world entry and cutscene transitions stay smooth (~22–30 fps with warm caches and `~1%` wineserver CPU). On a first cold launch, shaders and Metal binary archives compile and cache on disk under `CACHE_DIR`.
 
 Upstream D3DMetal notes (M4 Pro 48 GB, `main-mac`): prison numbers are for the still view once the camera has settled (2.3–2.8 fps in the first minute); on the newest launcher settings (since 29 November), the prison runs at 3.2–3.3 fps and the boat opening at 5.1 fps. Driving runs around 2 fps on D3DMetal because macOS/D3DMetal submissions spend most of the frame waiting between submissions.
 

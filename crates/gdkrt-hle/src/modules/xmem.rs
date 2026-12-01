@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -45,6 +45,26 @@ pub(crate) fn on_wine() -> bool {
         }
     });
     *WINE
+}
+
+/// Direct-mapped Metal physical reservations (`start -> end`): single committed
+/// Wine regions where `XMemMapPhysicalPages` remaps `MetalPhysicalHeap` slices
+/// directly via `mach_vm_remap` / `metal_detach_view` with zero wineserver
+/// `MapViewOfFile3` / `UnmapViewOfFile2` churn.
+static DIRECT_RESERVATIONS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+fn in_direct_reservation(base: usize, len: usize) -> bool {
+    let Some(end) = base.checked_add(len) else { return false };
+    let map = DIRECT_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    map.range(..=base).next_back().is_some_and(|(_, &r_end)| end <= r_end)
+}
+
+fn take_direct_reservation(base: usize) -> Option<usize> {
+    DIRECT_RESERVATIONS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&base)
+        .map(|end| end.saturating_sub(base))
 }
 
 /// Standard memory the title has handed to the system.
@@ -121,8 +141,17 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    let mut direct_metal = false;
     if placeholder {
-        kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        if base.is_null() && gdkrt_gpu::metal_physical_heaps() {
+            // Direct-mapped Metal physical reservation: one committed region in
+            // Wine, remapped per slice via `mach_vm_remap` with no wineserver views.
+            kind |= MEM_RESERVE | MEM_COMMIT;
+            protect = PAGE_READWRITE;
+            direct_metal = true;
+        } else {
+            kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        }
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -136,19 +165,19 @@ pub extern "system" fn XMemVirtualAlloc(
         // watched (their physical-page views are copied whole). Nor is
         // anything under Rosetta, where Wine's watch faults on first writes
         // Rosetta cannot resume (`gdkrt_gpu::fault_tracking`).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 && gdkrt_gpu::fault_tracking() {
+        if !placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0 && gdkrt_gpu::fault_tracking() {
             kind |= MEM_WRITE_WATCH;
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
+    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER, k: u32, p: u32| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
-            kind,
-            protect,
+            k,
+            p,
             if constrained {
                 parameter
             } else {
@@ -162,11 +191,19 @@ pub extern "system" fn XMemVirtualAlloc(
     let aliasing = gdkrt_gpu::alias_buffers();
     let before = (aliasing && !base.is_null() && kind & MEM_COMMIT != 0)
         .then(|| gdkrt_gpu::alias_uncommitted(base as usize, size));
-    let mut at = allocate(&mut parameter);
+    let mut at = allocate(&mut parameter, kind, protect);
+    // If Wine refused a direct committed reservation (e.g. commit limit), fall
+    // back seamlessly to a regular placeholder reservation.
+    if at.is_null() && direct_metal {
+        direct_metal = false;
+        kind = (kind & !MEM_COMMIT) | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        protect = PAGE_NOACCESS;
+        at = allocate(&mut parameter, kind, protect);
+    }
     // A 32-bit request that found no room below 4 GiB: the guards there
     // make way for it.
     if at.is_null() && constrained && highest < FOUR_GIB {
-        at = low_guards::retry(size, || allocate(&mut parameter));
+        at = low_guards::retry(size, || allocate(&mut parameter, kind, protect));
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -182,7 +219,14 @@ pub extern "system" fn XMemVirtualAlloc(
             );
         }
     }
-    if !at.is_null() && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+    if !at.is_null() && direct_metal {
+        DIRECT_RESERVATIONS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, (at as usize).saturating_add(size));
+        gdkrt_gpu::metal_physical_reserved(at as usize, size);
+    }
+    if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         gdkrt_gpu::title_memory_committed(at as usize, size);
     }
     if !at.is_null() && aliasing {
@@ -247,6 +291,12 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        if in_direct_reservation(address as usize, 1)
+            && key_at(&physical(), address as usize).is_none()
+        {
+            info.host.State = MEM_RESERVE;
+            info.host.Protect = PAGE_NOACCESS;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -1070,7 +1120,12 @@ pub extern "system" fn XMemMapPhysicalPages(
         let to = |k: usize| physical.pages.get(&pages[k]).map(|s| s.key(0));
         gdkrt_gpu::physical_tally_call(&physical.views, Slice::key, base, n, to)
     });
-    unmap(&mut physical, base, n * PAGE);
+    let direct_overwrite = !pages.is_null()
+        && in_direct_reservation(base, n * PAGE)
+        && unsafe { std::slice::from_raw_parts(pages, n) }
+            .iter()
+            .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
+    unmap(&mut physical, base, n * PAGE, !direct_overwrite);
     if pages.is_null() {
         if let Some(tally) = tally {
             gdkrt_gpu::physical_pages_changed(tally);
@@ -1096,6 +1151,10 @@ pub extern "system" fn XMemMapPhysicalPages(
             })
             .count();
         if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+            if direct_overwrite {
+                // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
+                unsafe { gdkrt_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
+            }
             return std::ptr::null_mut();
         }
         i += run;
@@ -1169,15 +1228,50 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let source = |k: usize| key_at(&physical, from + k * PAGE);
         gdkrt_gpu::physical_tally_call(&physical.views, Slice::key, to, n, source)
     });
-    unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
+    let mut source_runs: Vec<(usize, Slice)> = Vec::new();
+    let mut direct_overwrite = false;
+    if from != 0 {
+        let mut all_valid = true;
+        let mut all_metal = in_direct_reservation(to, len);
+        for k in (0..len).step_by(PAGE) {
+            let Some(slice) = slice_at(&physical, from + k) else {
+                all_valid = false;
+                all_metal = false;
+                break;
+            };
+            if slice.section.metal.is_none() {
+                all_metal = false;
+            }
+            if all_metal {
+                match source_runs.last_mut() {
+                    Some((run_len, first))
+                        if Arc::ptr_eq(&first.section, &slice.section)
+                            && slice.index == first.index + (*run_len / PAGE) =>
+                    {
+                        *run_len += PAGE;
+                    }
+                    _ => source_runs.push((PAGE, slice)),
+                }
+            } else {
+                source_runs.push((PAGE, slice));
+            }
         }
-        let Some(slice) = slice_at(&physical, from + k) else {
-            return false;
-        };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        direct_overwrite = all_valid && all_metal;
+    }
+    unmap(&mut physical, to, len, !direct_overwrite);
+    if from != 0 {
+        let mut off = 0;
+        for (run_len, slice) in source_runs {
+            if !map(&mut physical, to + off, run_len, slice) {
+                if direct_overwrite {
+                    // SAFETY: caller owns direct reservation `[to + off, to + len)`.
+                    unsafe { gdkrt_gpu::metal_detach_view(to + off, len - off) };
+                }
+                return false;
+            }
+            off += run_len;
+        }
+        if off < len {
             return false;
         }
     }
@@ -1236,60 +1330,77 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     if wait_serial != 0 {
         gdkrt_gpu::metal_wait_serial(wait_serial);
     }
-    // SAFETY: splits the placeholder around the range (failing harmlessly
-    // when the range is the whole placeholder), then maps the section
-    // there; both act only on placeholders.
-    let view = unsafe {
-        VirtualFree(
-            base as *mut c_void,
-            len,
-            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        );
-        MapViewOfFile3(
-            slice.section.handle,
-            GetCurrentProcess(),
-            base as *const c_void,
-            (slice.index * PAGE) as u64,
-            len,
-            MEM_REPLACE_PLACEHOLDER,
-            PAGE_READWRITE,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if view.Value as usize != base {
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "mapping physical pages failed (not a placeholder?)"
-        );
-        return false;
-    }
-    let mapped = commit(base, len);
-    let mapped = mapped
-        && slice
-            .section
-            .shared
-            .as_ref()
-            .is_none_or(|shared| view_on_heap(shared, base, slice.index, len))
-        && slice.section.metal.as_ref().is_none_or(|metal| {
-            // SAFETY: this live view is ours. The slice holds the section
-            // (and its backing MetalPhysicalHeap) until the view is unmapped.
-            let aliased = unsafe { metal.alias_view(base, slice.index * PAGE, len) };
-            if !aliased {
-                tracing::warn!(
-                    address = format_args!("{base:#x}"),
-                    len,
-                    "sharing the mapped XMem view with the Metal heap failed"
-                );
-            }
-            aliased
-        });
-    if !mapped {
-        // SAFETY: the view just mapped, back to a placeholder.
-        unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
-        return false;
+    // Direct-mapped Metal physical reservation: remap the shared MTLBuffer
+    // slice directly into the committed VA range with zero wineserver IPC.
+    if let Some(metal) = &slice.section.metal
+        && in_direct_reservation(base, len)
+    {
+        // SAFETY: `[base, base + len)` lies inside a direct Metal reservation
+        // owned by the title; `slice` keeps `metal` alive until unmapped.
+        if !unsafe { metal.alias_view(base, slice.index * PAGE, len) } {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                "direct Metal remap of XMem physical view failed"
+            );
+            return false;
+        }
+    } else {
+        // SAFETY: splits the placeholder around the range (failing harmlessly
+        // when the range is the whole placeholder), then maps the section
+        // there; both act only on placeholders.
+        let view = unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            );
+            MapViewOfFile3(
+                slice.section.handle,
+                GetCurrentProcess(),
+                base as *const c_void,
+                (slice.index * PAGE) as u64,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.Value as usize != base {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::last_os_error(),
+                "mapping physical pages failed (not a placeholder?)"
+            );
+            return false;
+        }
+        let mapped = commit(base, len);
+        let mapped = mapped
+            && slice
+                .section
+                .shared
+                .as_ref()
+                .is_none_or(|shared| view_on_heap(shared, base, slice.index, len))
+            && slice.section.metal.as_ref().is_none_or(|metal| {
+                // SAFETY: this live view is ours. The slice holds the section
+                // (and its backing MetalPhysicalHeap) until the view is unmapped.
+                let aliased = unsafe { metal.alias_view(base, slice.index * PAGE, len) };
+                if !aliased {
+                    tracing::warn!(
+                        address = format_args!("{base:#x}"),
+                        len,
+                        "sharing the mapped XMem view with the Metal heap failed"
+                    );
+                }
+                aliased
+            });
+        if !mapped {
+            // SAFETY: the view just mapped, back to a placeholder.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
+            return false;
+        }
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     gdkrt_gpu::title_memory_remapped(base, len);
@@ -1471,7 +1582,7 @@ fn refusal_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -1495,6 +1606,85 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        if let Some(metal) = &slice.section.metal
+            && in_direct_reservation(at, size)
+        {
+            let lo = at.max(base);
+            let hi = (at + size).min(end);
+            let wait_serial = gdkrt_gpu::metal_memory_unmapping_physical(at, size);
+            gdkrt_gpu::physical_unmapped(at);
+            let (counting, mut twice) = (gdkrt_gpu::physical_counts(), [0; 2]);
+            for page in (lo..hi).step_by(PAGE) {
+                let k = (page - at) / PAGE;
+                let key = slice.key(k);
+                if let Some(serial) = wait_serial {
+                    physical
+                        .unmapped_until
+                        .entry(key)
+                        .and_modify(|s| *s = (*s).max(serial))
+                        .or_insert(serial);
+                }
+                if let Some(addresses) = physical.shown.get_mut(&key) {
+                    let before = addresses.len();
+                    addresses.retain(|&a| a != page);
+                    if counting {
+                        let [d, e] = gdkrt_gpu::physical_shown_delta(before, addresses.len());
+                        twice = [twice[0] + d, twice[1] + e];
+                    }
+                    if addresses.is_empty() {
+                        physical.shown.remove(&key);
+                    }
+                }
+            }
+            if counting {
+                gdkrt_gpu::physical_shown_changed(twice);
+            }
+            gdkrt_gpu::title_memory_remapped(lo, hi - lo);
+            if detach {
+                // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
+                unsafe { gdkrt_gpu::metal_detach_view(lo, hi - lo) };
+            }
+            // Untouched remnants stay mapped in hardware; restore their metadata only.
+            if at < lo {
+                let left_len = lo - at;
+                let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+                gdkrt_gpu::physical_mapped_metal(
+                    at,
+                    left_len,
+                    handle,
+                    offset,
+                    gpu,
+                    Arc::as_ptr(&slice.section) as usize,
+                    slice.index,
+                );
+                physical.views.insert(at, (left_len, slice.clone()));
+            }
+            if hi < at + size {
+                let right_len = at + size - hi;
+                let right_index = slice.index + (hi - at) / PAGE;
+                let (handle, offset, gpu) = metal.slice(right_index * PAGE);
+                gdkrt_gpu::physical_mapped_metal(
+                    hi,
+                    right_len,
+                    handle,
+                    offset,
+                    gpu,
+                    Arc::as_ptr(&slice.section) as usize,
+                    right_index,
+                );
+                physical.views.insert(
+                    hi,
+                    (
+                        right_len,
+                        Slice {
+                            index: right_index,
+                            section: slice.section.clone(),
+                        },
+                    ),
+                );
+            }
+            continue;
+        }
         let wait_serial = if slice.section.metal.is_some() {
             gdkrt_gpu::metal_memory_unmapping_physical(at, size)
         } else {
@@ -1628,7 +1818,23 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// the allocation before the OS frees or recycles the address range.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
+        if in_direct_reservation(address as usize, size.max(1)) {
+            return 1;
+        }
+    } else {
+        if kind & MEM_RELEASE != 0 && size == 0 {
+            let res_len = DIRECT_RESERVATIONS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(address as usize))
+                .map(|&end| end.saturating_sub(address as usize));
+            if let Some(res_len) = res_len {
+                unmap(&mut physical(), address as usize, res_len, false);
+                let _ = take_direct_reservation(address as usize);
+                gdkrt_gpu::metal_physical_released(address as usize);
+            }
+        }
         let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
         gdkrt_gpu::metal_memory_unmapping(address as usize, len);
     }
@@ -2112,22 +2318,24 @@ mod tests {
         );
         assert_eq!(maps(), before);
         // The GPU's page-mapping copy, made twice: the second maps nothing.
+        // Direct Metal reservations coalesce consecutive slices into one map call.
+        let alias_maps = if gdkrt_gpu::metal_physical_heaps() { 1 } else { 2 };
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
-        assert_eq!(maps(), before + 2);
+        assert_eq!(maps(), before + alias_maps);
         assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
         assert!(map_alias(
             b.wrapping_byte_add(PAGE) as u64,
             a.wrapping_byte_add(PAGE) as u64,
             PAGE as u64
         ));
-        assert_eq!(maps(), before + 2);
+        assert_eq!(maps(), before + alias_maps);
         // Another page, or one page of the range changed, maps again.
         assert!(map_alias(
             b as u64,
             a.wrapping_byte_add(PAGE) as u64,
             PAGE as u64
         ));
-        assert_eq!(maps(), before + 3);
+        assert_eq!(maps(), before + alias_maps + 1);
         // SAFETY: both mapped read-write, showing the second page.
         unsafe {
             a.wrapping_byte_add(PAGE).cast::<u8>().write(6);
@@ -2136,7 +2344,7 @@ mod tests {
         // Pages swapped at `a`: both differ, so both map again.
         let swapped = [pages[1], pages[0]];
         assert_eq!(XMemMapPhysicalPages(a, 2, swapped.as_ptr()), a);
-        assert_eq!(maps(), before + 5);
+        assert_eq!(maps(), before + alias_maps + 3);
         // SAFETY: mapped read-write; `a` shows the second page now.
         assert_eq!(unsafe { a.cast::<u8>().read() }, 6);
         for at in [a, b] {
