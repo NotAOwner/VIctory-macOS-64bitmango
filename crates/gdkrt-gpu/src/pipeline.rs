@@ -540,24 +540,19 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let mesh_bytes = ms
-        .container
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let pixel_bytes = ps.map(|p| {
-        p.container
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    });
     let options = crate::shader_cache::runtime_options();
-    let result = match gdkrt_shader::emit::translate_linked(
-        &mesh_bytes,
-        pixel_bytes.as_deref(),
+    let (translated, from_cache) = crate::shader_cache::host_linked(
+        &ms.full_hash,
+        ps.map(|p| &p.full_hash),
         options,
         merge_mesh_rows(),
-    ) {
+        || {
+            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            (mesh_bytes, pixel_bytes)
+        },
+    );
+    let result = match translated {
         Ok((ms_host, ps_host)) => {
             let outputs = gdkrt_shader::emit::mesh_outputs(&ms_host.dxil);
             let ms_bytes = outputs.map(|o| o.bytes());
@@ -581,6 +576,7 @@ pub(crate) fn translate_linked(
                 pixel = ps.map_or("none", |p| p.hash.as_str()),
                 bytes = ms_bytes,
                 metal_bytes,
+                from_cache,
                 "mesh and pixel linked under 32 KiB output budget"
             );
             if metal_bytes.is_some_and(|b| b > gdkrt_shader::emit::METAL_MESH_OUTPUT_BYTES) {

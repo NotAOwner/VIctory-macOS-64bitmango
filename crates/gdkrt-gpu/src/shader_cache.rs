@@ -714,6 +714,100 @@ pub(crate) fn host_shader_with(
     }
 }
 
+/// Linked translation of a mesh shader and optional paired pixel shader,
+/// cached on disk by `(translation_build, mesh_hash, pixel_hash, merge_rows)`.
+/// `load` runs only on cache misses so warm hits avoid cloning raw containers.
+#[cfg(windows)]
+pub(crate) fn host_linked(
+    mesh_hash: &[u8; 32],
+    pixel_hash: Option<&[u8; 32]>,
+    options: gdkrt_shader::emit::Options,
+    merge_rows: u8,
+    load: impl Fn() -> (Vec<u8>, Option<Vec<u8>>) + Send + Sync,
+) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+    let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
+    let translate = move || {
+        let (mesh, pixel) = load();
+        gdkrt_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows)
+            .map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => cached_linked(cache, &input, translate),
+        None => (translate(), false),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn linked_key(
+    build: &[u8; 32],
+    mesh_hash: &[u8; 32],
+    pixel_hash: Option<&[u8; 32]>,
+    merge_rows: u8,
+) -> Vec<u8> {
+    let mut input = Vec::with_capacity(32 + 32 + 1 + 32 + 1);
+    input.extend_from_slice(build);
+    input.extend_from_slice(mesh_hash);
+    input.push(u8::from(pixel_hash.is_some()));
+    input.extend_from_slice(pixel_hash.unwrap_or(&[0; 32]));
+    input.push(merge_rows);
+    input
+}
+
+#[cfg(any(windows, test))]
+struct TranslateLinked<F> {
+    translate: F,
+    ran: AtomicBool,
+    made: Mutex<Option<Result<(HostShader, Option<HostShader>), String>>>,
+}
+
+#[cfg(any(windows, test))]
+impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> Converter
+    for TranslateLinked<F>
+{
+    fn id(&self) -> &'static str {
+        "shader.linked"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        let made = (self.translate)();
+        let bytes = encode_linked(&made);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+        Ok(bytes)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn cached_linked(
+    cache: &Cache,
+    input: &[u8],
+    translate: impl Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync,
+) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+    let converter = TranslateLinked {
+        translate,
+        ran: AtomicBool::new(false),
+        made: Mutex::new(None),
+    };
+    let take_made = || converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for _ in 0..2 {
+        let Ok(path) = cache.get_or_convert(&converter, input) else { break };
+        if let Some(pair) = take_made() {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return (pair, false);
+        }
+        if let Some(pair) = crate::read_file(&path).ok().and_then(|b| decode_linked(&b)) {
+            let hit = !converter.ran.load(Ordering::Relaxed);
+            (if hit { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
+            return (pair, hit);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    (take_made().unwrap_or_else(|| (converter.translate)()), false)
+}
+
 /// [`translation_build`]'s part for the marks (mac, prep115): each kind of
 /// mark left out, and read marks left to the host (and checked), add their
 /// own words; both kept in the shader, as before, nothing.
@@ -823,6 +917,8 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
+#[cfg(any(windows, test))]
+const LINKED_MAGIC: &[u8; 4] = b"VSL1";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
 const STAGES: [HwStage; 8] = [
@@ -863,10 +959,13 @@ fn root_type(code: u32) -> RootType {
 /// Little-endian words and length-prefixed lists; a refusal is its
 /// reason's text.
 fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
-    let s = match translation {
-        Ok(s) => s,
-        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    };
+    match translation {
+        Ok(s) => encode_host(s),
+        Err(reason) => [REFUSED.as_slice(), reason.as_bytes()].concat(),
+    }
+}
+
+fn encode_host(s: &HostShader) -> Vec<u8> {
     // Every field by name: a field added to `HostShader` must be added here
     // (and to `decode`).
     let HostShader {
@@ -1040,6 +1139,55 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         view_marks: memory & 32 != 0,
         host_reads: std::sync::Arc::new(host_reads),
     }))
+}
+
+#[cfg(any(windows, test))]
+fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>) -> Vec<u8> {
+    let (ms, ps) = match translation {
+        Ok(pair) => pair,
+        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
+    };
+    let ms_bytes = encode_host(ms);
+    let ps_bytes = ps.as_ref().map(encode_host);
+    let mut out = Vec::with_capacity(
+        4 + 4 + ms_bytes.len() + 1 + ps_bytes.as_ref().map_or(0, |b| 4 + b.len()),
+    );
+    out.extend_from_slice(LINKED_MAGIC);
+    out.extend_from_slice(&(ms_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ms_bytes);
+    match ps_bytes {
+        Some(b) => {
+            out.push(1);
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>), String>> {
+    if let Some(reason) = bytes.strip_prefix(REFUSED) {
+        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
+    }
+    let rest = bytes.strip_prefix(LINKED_MAGIC)?;
+    let (len, rest) = rest.split_at_checked(4)?;
+    let ms_len = u32::from_le_bytes(len.try_into().ok()?) as usize;
+    let (ms_raw, rest) = rest.split_at_checked(ms_len)?;
+    let ms = decode(ms_raw)?.ok()?;
+    let (&has_ps, rest) = rest.split_first()?;
+    let (ps, rest) = match has_ps {
+        0 => (None, rest),
+        1 => {
+            let (len, rest) = rest.split_at_checked(4)?;
+            let ps_len = u32::from_le_bytes(len.try_into().ok()?) as usize;
+            let (ps_raw, rest) = rest.split_at_checked(ps_len)?;
+            (Some(decode(ps_raw)?.ok()?), rest)
+        }
+        _ => return None,
+    };
+    rest.is_empty().then_some(Ok((ms, ps)))
 }
 
 #[cfg(test)]
@@ -1442,5 +1590,31 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    #[test]
+    fn linked_translations_round_trip_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let mut ms = shader();
+        ms.stage = HwStage::Ms;
+        let ps = shader();
+
+        let bytes = encode_linked(&Ok((ms.clone(), Some(ps.clone()))));
+        assert_eq!(decode_linked(&bytes), Some(Ok((ms.clone(), Some(ps.clone())))));
+        assert_eq!(decode_linked(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(decode_linked(&encode_linked(&Ok((ms.clone(), None)))), Some(Ok((ms.clone(), None))));
+
+        let runs = AtomicU64::new(0);
+        let translate = || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok((ms.clone(), Some(ps.clone())))
+        };
+        let key_a = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
+        assert_eq!(cached_linked(&cache, &key_a, translate).1, false);
+        assert_eq!(cached_linked(&cache, &key_a, translate).1, true);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
+        assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
     }
 }
