@@ -17,11 +17,12 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -453,7 +454,9 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 const PAGE: usize = 64 << 10;
 
 struct Section {
-    handle: HANDLE,
+    /// Pagefile section handle (`0` if creation failed), initialized lazily on
+    /// Metal so direct-mapped reservations never allocate unused Wine sections.
+    handle: OnceLock<usize>,
     size: usize,
     /// Optional shared CPU/GPU backing. The file still supplies Wine's
     /// placeholder-view metadata.
@@ -480,6 +483,26 @@ unsafe impl Send for Section {}
 unsafe impl Sync for Section {}
 
 impl Section {
+    /// Returns the OS section handle, creating it lazily when a Metal section
+    /// actually falls back to a non-direct placeholder view.
+    fn handle(&self) -> Option<HANDLE> {
+        let raw = *self.handle.get_or_init(|| {
+            // SAFETY: plain section creation; file supplies Wine's placeholder metadata.
+            let h = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                    (self.size as u64 >> 32) as u32,
+                    self.size as u32,
+                    std::ptr::null(),
+                )
+            };
+            h as usize
+        });
+        (raw != 0).then_some(raw as HANDLE)
+    }
+
     /// The address of our view of the whole section, mapped the first time;
     /// `None` if the host would not map it.
     fn whole(&self) -> Option<usize> {
@@ -490,9 +513,10 @@ impl Section {
             return Some(metal.cpu_address());
         }
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let handle = self.handle()?;
         let at = *self.whole.get_or_init(|| {
             // SAFETY: our section; the view is ours until the section drops.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.size) }.Value as usize
+            unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, self.size) }.Value as usize
         });
         (at != 0).then_some(at)
     }
@@ -516,8 +540,12 @@ impl Drop for Section {
                 })
             };
         }
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.handle) };
+        if let Some(&raw) = self.handle.get()
+            && raw != 0
+        {
+            // SAFETY: our handle; views keep the section alive on their own.
+            unsafe { CloseHandle(raw as HANDLE) };
+        }
     }
 }
 
@@ -745,26 +773,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         let Some(sections) = allocate_sections(n, |pages| {
             let size = pages * PAGE;
             let metal_heap = gdkrt_gpu::MetalPhysicalHeap::new(size)?;
-            // SAFETY: plain section creation; file supplies Wine's placeholder metadata.
-            let handle = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    std::ptr::null(),
-                    PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-                    (size as u64 >> 32) as u32,
-                    size as u32,
-                    std::ptr::null(),
-                )
-            };
-            (!handle.is_null()).then(|| {
-                Arc::new(Section {
-                    handle,
-                    size,
-                    shared: None,
-                    metal: Some(metal_heap),
-                    whole: OnceLock::new(),
-                })
-            })
+            Some(Arc::new(Section {
+                handle: OnceLock::new(),
+                size,
+                shared: None,
+                metal: Some(metal_heap),
+                whole: OnceLock::new(),
+            }))
         }) else {
             tracing::warn!(n, "XMemAllocatePhysicalPages could not allocate Metal backing");
             // SAFETY: checked non-null.
@@ -831,7 +846,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages"
     );
     let section = Arc::new(Section {
-        handle,
+        handle: OnceLock::from(handle as usize),
         size,
         shared: gdkrt_gpu::physical_heap(size),
         metal: None,
@@ -935,10 +950,11 @@ impl View {
                 _section: section,
             });
         }
+        let handle = section.handle()?;
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let own = unsafe {
             MapViewOfFile(
-                section.handle,
+                handle,
                 FILE_MAP_WRITE,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -1089,22 +1105,40 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     // mac: stage 2's counts (`ALIAS_PHYSICAL` set), else nothing.
     let counting = gdkrt_gpu::physical_counts();
-    let mut physical = physical();
-    if !pages.is_null() {
-        // SAFETY: the title passes `n` page numbers.
-        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-        if pages.iter().zip((base..).step_by(PAGE)).all(|(page, at)| {
-            physical
-                .pages
-                .get(page)
-                .is_some_and(|slice| shows(&physical, at, slice))
-        }) {
-            if counting {
-                gdkrt_gpu::physical_pages_changed([0, 0, 0, n]);
+    let mut physical = loop {
+        let mut physical = physical();
+        if !pages.is_null() {
+            // SAFETY: the title passes `n` page numbers.
+            let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+            if pages.iter().zip((base..).step_by(PAGE)).all(|(page, at)| {
+                physical
+                    .pages
+                    .get(page)
+                    .is_some_and(|slice| shows(&physical, at, slice))
+            }) {
+                if counting {
+                    gdkrt_gpu::physical_pages_changed([0, 0, 0, n]);
+                }
+                return address;
             }
-            return address;
+            // Wait outside the `PHYSICAL` lock if any target slice was recently
+            // unmapped from an in-flight Metal submission.
+            let mut wait_serial = 0u64;
+            for page in pages {
+                if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0))
+                    && let Some(s) = physical.unmapped_until.remove(&key)
+                {
+                    wait_serial = wait_serial.max(s);
+                }
+            }
+            if wait_serial != 0 {
+                drop(physical);
+                gdkrt_gpu::metal_wait_serial(wait_serial);
+                continue;
+            }
         }
-    }
+        break physical;
+    };
     // mac: what the call changes, read before it does (added once it has).
     let tally = counting.then(|| {
         if pages.is_null() {
@@ -1203,17 +1237,37 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`ALIAS_PHYSICAL` set), else nothing.
     let counting = gdkrt_gpu::physical_counts();
-    let mut physical = physical();
-    if from != 0
-        && (0..len).step_by(PAGE).all(|k| {
-            slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))
-        })
-    {
-        if counting {
-            gdkrt_gpu::physical_pages_changed([0, 0, 0, len.div_ceil(PAGE)]);
+    let mut physical = loop {
+        let mut physical = physical();
+        if from != 0
+            && (0..len).step_by(PAGE).all(|k| {
+                slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))
+            })
+        {
+            if counting {
+                gdkrt_gpu::physical_pages_changed([0, 0, 0, len.div_ceil(PAGE)]);
+            }
+            return true;
         }
-        return true;
-    }
+        if from != 0 {
+            // Wait outside the `PHYSICAL` lock if any source slice was recently
+            // unmapped from an in-flight Metal submission.
+            let mut wait_serial = 0u64;
+            for k in (0..len).step_by(PAGE) {
+                if let Some(key) = key_at(&physical, from + k)
+                    && let Some(s) = physical.unmapped_until.remove(&key)
+                {
+                    wait_serial = wait_serial.max(s);
+                }
+            }
+            if wait_serial != 0 {
+                drop(physical);
+                gdkrt_gpu::metal_wait_serial(wait_serial);
+                continue;
+            }
+        }
+        break physical;
+    };
     // mac: what the call changes, read before it does (added once it has).
     let tally = counting.then(|| {
         let n = len.div_ceil(PAGE);
@@ -1346,6 +1400,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             return false;
         }
     } else {
+        let Some(handle) = slice.section.handle() else {
+            return false;
+        };
         // SAFETY: splits the placeholder around the range (failing harmlessly
         // when the range is the whole placeholder), then maps the section
         // there; both act only on placeholders.
@@ -1356,7 +1413,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
                 MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
             );
             MapViewOfFile3(
-                slice.section.handle,
+                handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1581,14 +1638,16 @@ fn refusal_message(
 }
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
-/// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
+/// are mapped again outside it. Returns the highest Metal GPU serial still
+/// referencing an unmapped physical view (or 0 if none).
+fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
-        return;
+        return 0;
     }
+    let mut max_wait_serial = 0u64;
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -1612,6 +1671,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
             let lo = at.max(base);
             let hi = (at + size).min(end);
             let wait_serial = gdkrt_gpu::metal_memory_unmapping_physical(at, size);
+            if let Some(serial) = wait_serial {
+                max_wait_serial = max_wait_serial.max(serial);
+            }
             gdkrt_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdkrt_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -1639,11 +1701,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
             if counting {
                 gdkrt_gpu::physical_shown_changed(twice);
             }
-            gdkrt_gpu::title_memory_remapped(lo, hi - lo);
             if detach {
+                // Detach back to PROT_RW anon pages BEFORE `title_memory_remapped` so
+                // Wine's page-protection table stays in sync with XNU.
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
                 unsafe { gdkrt_gpu::metal_detach_view(lo, hi - lo) };
             }
+            gdkrt_gpu::title_memory_remapped(lo, hi - lo);
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {
                 let left_len = lo - at;
@@ -1691,6 +1755,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
             gdkrt_gpu::metal_memory_unmapping(at, size);
             None
         };
+        if let Some(serial) = wait_serial {
+            max_wait_serial = max_wait_serial.max(serial);
+        }
         gdkrt_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if gdkrt_gpu::physical_gpu_mode() {
@@ -1745,6 +1812,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
     }
+    max_wait_serial
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
@@ -1822,6 +1890,29 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if in_direct_reservation(address as usize, size.max(1)) {
             return 1;
         }
+    } else if kind & MEM_DECOMMIT != 0 {
+        let addr = address as usize;
+        let range = if size == 0 {
+            DIRECT_RESERVATIONS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&addr)
+                .map(|&end| (addr, end.saturating_sub(addr)))
+        } else if in_direct_reservation(addr, size) {
+            let lo = addr & !(PAGE - 1);
+            let hi = addr.saturating_add(size).next_multiple_of(PAGE);
+            Some((lo, hi.saturating_sub(lo)))
+        } else {
+            None
+        };
+        if let Some((lo, len)) = range {
+            let wait_serial = unmap(&mut physical(), lo, len, true);
+            if wait_serial != 0 {
+                gdkrt_gpu::metal_wait_serial(wait_serial);
+            }
+            return 1;
+        }
+        gdkrt_gpu::metal_memory_unmapping(addr, size);
     } else {
         if kind & MEM_RELEASE != 0 && size == 0 {
             let res_len = DIRECT_RESERVATIONS
@@ -1830,9 +1921,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
                 .get(&(address as usize))
                 .map(|&end| end.saturating_sub(address as usize));
             if let Some(res_len) = res_len {
-                unmap(&mut physical(), address as usize, res_len, false);
+                let wait_serial = unmap(&mut physical(), address as usize, res_len, false);
                 let _ = take_direct_reservation(address as usize);
                 gdkrt_gpu::metal_physical_released(address as usize);
+                if wait_serial != 0 {
+                    gdkrt_gpu::metal_wait_serial(wait_serial);
+                }
             }
         }
         let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
@@ -2000,7 +2094,7 @@ mod tests {
         // Never dropped: no handle is closed.
         static NONE: LazyLock<Arc<Section>> = LazyLock::new(|| {
             Arc::new(Section {
-                handle: std::ptr::null_mut(),
+                handle: OnceLock::new(),
                 size: 0,
                 shared: None,
                 metal: None,
