@@ -685,6 +685,7 @@ impl Layout {
             row_pitch,
             depth_pitch,
             None,
+            false,
         )
     }
 
@@ -710,6 +711,30 @@ impl Layout {
             row_pitch,
             depth_pitch,
             Some(rows),
+            false,
+        )
+    }
+
+    /// Detiles `rows` of a single-depth 2D/array subresource into `linear`
+    /// starting at offset 0 (`rows.len() * row_pitch` bytes) for zero-copy
+    /// partial uploads and parallel band detiling.
+    pub fn detile_rows_band(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        rows: std::ops::Range<u32>,
+    ) -> Result<(), Error> {
+        self.walk(
+            Buffers::Detile { tiled, linear },
+            mip,
+            slice,
+            row_pitch,
+            0,
+            Some(rows),
+            true,
         )
     }
 
@@ -786,6 +811,76 @@ impl Layout {
         Some((y0..y1, a..b))
     }
 
+    /// Disjoint row bands `(rows, tiled_range)` of `mip`/`slice` whose tiled
+    /// bytes overlap `ranges` (sorted disjoint byte offsets), coalescing gaps
+    /// of at most `merge_gap` rows.
+    pub fn touched_row_bands(
+        &self,
+        mip: u32,
+        slice: u32,
+        ranges: &[(usize, usize)],
+        merge_gap: u32,
+    ) -> Option<Vec<(std::ops::Range<u32>, std::ops::Range<usize>)>> {
+        let m = self.mips.get(mip as usize)?;
+        if m.depth != 1 {
+            let (rows, tr) = self.touched_rows(mip, slice, ranges)?;
+            return Some(if rows.is_empty() { Vec::new() } else { vec![(rows, tr)] });
+        }
+        if slice >= self.slices || !self.addressable() {
+            return None;
+        }
+        let n = self.desc.element_bytes as usize;
+        let linear = self.desc.swizzle == Swizzle::LINEAR;
+        let (lo, hi) = if linear {
+            (0, m.width as usize * n)
+        } else {
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            for x in 0..m.width {
+                let c = self.column(m, x) as usize;
+                lo = lo.min(c);
+                hi = hi.max(c + n);
+            }
+            if lo >= hi {
+                return None;
+            }
+            (lo, hi)
+        };
+        let (s, inner) = self.split(slice);
+        let base = u64::from(s) * self.slice_size + m.offset;
+        let row_start = |y: u32| -> usize {
+            (if linear {
+                base + u64::from(y) * u64::from(m.pitch) * n as u64
+            } else {
+                base + self.row(m, y, inner)
+            }) as usize
+        };
+        let hit = |a: usize, b: usize| {
+            ranges
+                .get(ranges.partition_point(|r| r.1 <= a))
+                .is_some_and(|r| r.0 < b)
+        };
+        let mut bands: Vec<std::ops::Range<u32>> = Vec::new();
+        for y in 0..m.height {
+            let at = row_start(y);
+            if hit(at + lo, at + hi) {
+                match bands.last_mut() {
+                    Some(prev) if y <= prev.end.saturating_add(merge_gap) => prev.end = y + 1,
+                    _ => bands.push(y..y + 1),
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(bands.len());
+        for rows in bands {
+            let (mut a, mut b) = (usize::MAX, 0);
+            for y in rows.clone() {
+                let at = row_start(y);
+                (a, b) = (a.min(at + lo), b.max(at + hi));
+            }
+            out.push((rows, a..b));
+        }
+        Some(out)
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -803,10 +898,12 @@ impl Layout {
             row_pitch,
             depth_pitch,
             None,
+            false,
         )
     }
 
     /// Validates the full subresource before writing any bytes.
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         mut copy: Buffers<'_>,
@@ -815,9 +912,13 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
         rows: Option<std::ops::Range<u32>>,
+        band_relative: bool,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
+        if band_relative && depth != 1 {
+            return Err(Error::Invalid);
+        }
         let first = if self.desc.dimension == Dimension::Tex3d {
             if slice != 0 {
                 return Err(Error::Invalid);
@@ -834,34 +935,44 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let slice_bytes = (m.height as usize - 1)
-            .checked_mul(row_pitch)
-            .and_then(|offset| offset.checked_add(bytes))
-            .ok_or(Error::TooSmall)?;
-
-        // Multiple depth slices must not overwrite each other.
-        if depth > 1 && depth_pitch < slice_bytes {
-            return Err(Error::TooSmall);
-        }
-
-        let need = (depth as usize - 1)
-            .checked_mul(depth_pitch)
-            .and_then(|offset| offset.checked_add(slice_bytes))
-            .ok_or(Error::TooSmall)?;
+        let row_range = match rows {
+            Some(r) => r.start.min(m.height)..r.end.min(m.height),
+            None => 0..m.height,
+        };
         let (tiled_len, linear_len) = match &copy {
             Buffers::Tile { tiled, linear } => (tiled.len(), linear.len()),
             Buffers::Detile { tiled, linear } => (tiled.len(), linear.len()),
         };
         let tiled_need = if matches!(copy, Buffers::Detile { .. }) { self.bytes_from(mip) } else { self.size };
+        if row_range.is_empty() {
+            if tiled_len < tiled_need as usize || row_pitch < bytes {
+                return Err(Error::TooSmall);
+            }
+            return Ok(());
+        }
+        let y_base = if band_relative { row_range.start } else { 0 };
+        let need = if band_relative {
+            let count = (row_range.end - row_range.start) as usize;
+            (count - 1)
+                .checked_mul(row_pitch)
+                .and_then(|offset| offset.checked_add(bytes))
+                .ok_or(Error::TooSmall)?
+        } else {
+            let slice_bytes = (m.height as usize - 1)
+                .checked_mul(row_pitch)
+                .and_then(|offset| offset.checked_add(bytes))
+                .ok_or(Error::TooSmall)?;
+            // Multiple depth slices must not overwrite each other.
+            if depth > 1 && depth_pitch < slice_bytes {
+                return Err(Error::TooSmall);
+            }
+            (depth as usize - 1)
+                .checked_mul(depth_pitch)
+                .and_then(|offset| offset.checked_add(slice_bytes))
+                .ok_or(Error::TooSmall)?
+        };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
-        }
-        let row_range = match rows {
-            Some(r) => r.start.min(m.height)..r.end.min(m.height),
-            None => 0..m.height,
-        };
-        if row_range.is_empty() {
-            return Ok(());
         }
         if self.desc.swizzle == Swizzle::LINEAR {
             for z in 0..depth {
@@ -869,7 +980,7 @@ impl Layout {
                 for y in row_range.start as usize..row_range.end as usize {
                     copy.span(
                         base + y * m.pitch as usize * n,
-                        z as usize * depth_pitch + y * row_pitch,
+                        z as usize * depth_pitch + (y - y_base as usize) * row_pitch,
                         bytes,
                     );
                 }
@@ -895,10 +1006,10 @@ impl Layout {
             .take_while(|&(x, &offset)| offset as usize == x * n)
             .count();
         match run * n {
-            4 => self.walk_runs::<4>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
-            8 => self.walk_runs::<8>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
-            16 => self.walk_runs::<16>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
-            32 => self.walk_runs::<32>(m, first, row_pitch, depth_pitch, row_range, &mut copy),
+            4 => self.walk_runs::<4>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
+            8 => self.walk_runs::<8>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
+            16 => self.walk_runs::<16>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
+            32 => self.walk_runs::<32>(m, first, row_pitch, depth_pitch, row_range, y_base, &mut copy),
             _ => unreachable!("GFX10 contiguous run width"),
         }
         Ok(())
@@ -970,6 +1081,7 @@ impl Layout {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_runs<const N: usize>(
         &self,
         m: &Mip,
@@ -977,6 +1089,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
         row_range: std::ops::Range<u32>,
+        y_base: u32,
         copy: &mut Buffers<'_>,
     ) {
         let n = self.desc.element_bytes as usize;
@@ -1005,7 +1118,7 @@ impl Layout {
                 // Depth slices in this slab share the same physical blocks.
                 for inner in 0..bd.min(m.depth - slab) {
                     let t = row as usize + self.pattern[2][inner as usize] as usize;
-                    let l = (slab + inner) as usize * depth_pitch + y as usize * row_pitch;
+                    let l = (slab + inner) as usize * depth_pitch + (y - y_base) as usize * row_pitch;
                     copy.runs::<N>(&columns, t, l, row_pitch, second);
                     if let Some(col) = last {
                         copy.span(t + col, l + end, bytes - end);
