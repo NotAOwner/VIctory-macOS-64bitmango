@@ -147,6 +147,20 @@ pub fn run(
     } else {
         println!("clwb loops     left as they are");
     }
+    #[cfg(windows)]
+    if std::env::var("NATIVE_CLEAR_LOOPS").as_deref() == Ok("1")
+        && let Some(build) = known
+    {
+        let count = gdkrt_loader::translate_clear_loops(image.base() as usize, image.info(), build.clear_line_loops);
+        println!("clzero loops   {count} translated to ordinary stores");
+    }
+    #[cfg(windows)]
+    if std::env::var("NATIVE_SSE4A").as_deref() == Ok("1")
+        && let Some(build) = known
+    {
+        let count = gdkrt_loader::translate_insertq(image.base() as usize, image.info(), build.insertq_sites);
+        println!("insertq        {count} of {} translated to SSE2", build.insertq_sites.len());
+    }
     // The title's hang watchdog off, for world loads from slow storage.
     #[cfg(windows)]
     if std::env::var_os("NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {

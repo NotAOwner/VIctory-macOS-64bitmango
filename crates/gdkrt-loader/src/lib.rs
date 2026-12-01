@@ -48,6 +48,14 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+mod clzero;
+#[cfg(windows)]
+pub use clzero::translate_clear_loops;
+#[cfg(windows)]
+mod insertq;
+#[cfg(windows)]
+pub use insertq::translate_insertq;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]

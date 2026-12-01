@@ -17,6 +17,10 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// RPF9 archive the title needs during startup, relative to its executable.
     pub startup_archive: &'static str,
+    /// Compiler loops that clear 64-byte cache lines with CLZERO.
+    pub clear_line_loops: &'static [u32],
+    /// SSE4a `insertq` sites (register operands, immediate fields).
+    pub insertq_sites: &'static [u32],
     /// Turns off the title's hang watchdog (`NO_HANG_WATCHDOG=1`):
     /// once a second it crashes the title on purpose if a registered
     /// thread's heartbeat is older than its limit, or the main thread has
@@ -39,6 +43,11 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Series 1.0.2.1",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     startup_archive: "appdata0.rpf",
+    clear_line_loops: &[0x4e8aa70, 0x4e8aa90, 0x4e8aab0, 0x4e8aad0, 0x4e8aaf0, 0x4e8ab2d],
+    insertq_sites: &[
+        0x27c8f2, 0x27e9f1, 0x2e7ff1, 0x7f1ac9, 0x7f1b29, 0x7f1b38, 0x7f1b44, 0xf75fb3, 0xf762b7, 0xf765b5,
+        0xf768b0, 0x269dcb2, 0x32bc150, 0x43d440e, 0x43d491b, 0x455bac7, 0x5084782, 0x546d4a2, 0x55b1811,
+    ],
     // Each jump to the crash path made a two-byte NOP: after the heartbeat
     // comparison, and where each of the loop's two forms counts down its
     // 30 checks without a finished frame.

@@ -141,6 +141,11 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
 /// title code calls into it for the life of the process.
 fn near(base: usize, size: usize) -> Result<*mut u8> {
+    near_image(base, size, 4096)
+}
+
+/// Writable storage within the reach of a relative branch from the image.
+pub(crate) fn near_image(base: usize, size: usize, bytes: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
@@ -157,7 +162,7 @@ fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    bytes,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
