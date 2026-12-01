@@ -728,16 +728,27 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     next.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                     continue;
                 }
+                let indexed = matches!(
+                    name,
+                    "v_movrels_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"
+                );
                 let alike = ops.iter().all(|op| match *op {
-                    Operand::Vector { reg, .. } => {
-                        // every dword the instruction reads from that register on
-                        let read: Vec<Value> = inst
-                            .reads
-                            .iter()
-                            .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
-                            .map(|r| r.1)
-                            .collect();
-                        !read.is_empty() && read.iter().all(|x| known(&next, x))
+                    Operand::Vector { reg, dwords } => {
+                        if indexed {
+                            let read: Vec<Value> = inst
+                                .reads
+                                .iter()
+                                .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
+                                .map(|r| r.1)
+                                .collect();
+                            !read.is_empty() && read.iter().all(|x| known(&next, x))
+                        } else {
+                            dwords > 0
+                                && (0..dwords).all(|k| {
+                                    inst.read(Reg::V(reg.wrapping_add(k)))
+                                        .is_some_and(|x| known(&next, &x))
+                                })
+                        }
                     }
                     // A scalar is one value; a lane mask is not, unless a
                     // compare of alike values made it.

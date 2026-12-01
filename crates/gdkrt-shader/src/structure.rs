@@ -543,7 +543,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true)
+    structure_as(program, true, &[])
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -551,14 +551,30 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false)
+    structure_as(program, false, &[])
 }
 
-fn structure_as(program: &Program, helpers: bool) -> Result<Structured, ShaderError> {
+/// Builds the per-lane form of `program` when `lockstep_branches[q]` marks
+/// branches lowered so every thread of the group takes the same successor
+/// together (`emit::lockstep`): traversing either edge out of `q` carries
+/// no per-lane condition into reachability or mask joins.
+pub(crate) fn structure_lockstep(
+    program: &Program,
+    lockstep_branches: &[bool],
+) -> Result<Structured, ShaderError> {
+    structure_as(program, true, lockstep_branches)
+}
+
+fn structure_as(
+    program: &Program,
+    helpers: bool,
+    lockstep_branches: &[bool],
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     if !helpers {
         l.kills.clear();
     }
+    l.lockstep_branches = lockstep_branches.to_vec();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -614,6 +630,9 @@ struct Lanes<'a> {
     /// While [`Lanes::join_arguments`] runs: the masks it works out, kept
     /// apart from `masks` and `other`.
     late: Option<Late>,
+    /// Blocks whose closing branch is lowered as a group-lockstep branch
+    /// (`structure_lockstep`): its edges carry no per-lane condition.
+    lockstep_branches: Vec<bool>,
 }
 
 /// What [`Lanes::join_arguments`] works out for one join argument.
@@ -701,6 +720,7 @@ impl<'a> Lanes<'a> {
             kills: HashSet::new(),
             phi_joins: Vec::new(),
             late: None,
+            lockstep_branches: Vec::new(),
         };
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -817,10 +837,20 @@ impl<'a> Lanes<'a> {
             }
             self.first[b] = c;
             // EXEC joined at the block's entry holds the lanes that arrive.
+            let (mut exec_lo, mut exec_hi) = (None, None);
             for phi in &p.blocks[b].phis {
                 if phi.reg == Reg::S(EXEC) {
                     self.active.insert(phi.value);
+                    exec_lo = Some(phi.value);
+                } else if self.p.wave64 && phi.reg == Reg::S(EXEC + 1) {
+                    exec_hi = Some(phi.value);
                 }
+            }
+            if !self.lockstep_branches.is_empty()
+                && let Some(lo) = exec_lo
+                && let Some(hi) = if self.p.wave64 { exec_hi } else { Some(lo) }
+            {
+                self.mask((lo, hi));
             }
             // EXEC where known in this block (read or written so far).
             let mut now = None;
@@ -877,6 +907,9 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
+        if self.lockstep_branches.get(q).copied().unwrap_or(false) {
+            return c;
+        }
         match self.when[q] {
             Some(w) if taken => self.b.and(c, w),
             Some(w) => {

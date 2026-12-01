@@ -220,6 +220,7 @@ impl Lower<'_> {
             format,
             lds,
             tfe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -227,14 +228,9 @@ impl Lower<'_> {
         };
         let name = inst.name();
         if name == "buffer_gl0_inv" || name == "buffer_gl1_inv" {
-            // Console cache coherence: gl0 writes back and invalidates the
-            // per-CU shader L0, gl1 invalidates GL1, so one wavefront's
-            // writes become visible to others. D3D12 already guarantees UAV
-            // coherence across wavefronts and dispatches, DXIL has no
-            // equivalent instruction, and this project's host-visible
-            // writeback comes from command-stream GpuWrite ranges rather
-            // than shader cache hints. Ordering is kept by the surrounding
-            // s_waitcnt/s_barrier, which the translator does lower.
+            // Console cache invalidation: emit a device memory fence so
+            // subsequent loads observe writes from other threadgroups.
+            self.barrier_with(self.cur, 2);
             return Ok(());
         }
         if *lds || *tfe {
@@ -374,7 +370,8 @@ impl Lower<'_> {
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
-                let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), false, guard)?;
+                let (h, byte) =
+                    self.raw_view(site, src, byte, 4 * count, (11, 0), false, false, guard)?;
                 for k in 0..count {
                     let four = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -412,7 +409,8 @@ impl Lower<'_> {
             index => index,
         };
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
-        let u = if uav { 0x1000 } else { 0 };
+        let coherent = (atomic.is_none() && cache.glc) || (self.device_sync && uav);
+        let u = if uav || coherent { 0x1000 } else { 0 } | if coherent { 0x4000 } else { 0 };
         let iu = self.s.m.undef(self.s.t.i32);
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
@@ -427,19 +425,23 @@ impl Lower<'_> {
                     (h, [index, off, iu], byte)
                 }
                 None => {
-                    let (h, off) = self.raw_view(site, src, off, 4, (11 | u, 0), true, guard)?;
+                    let (h, off) =
+                        self.raw_view(site, src, off, 4, (11 | u, 0), true, coherent, guard)?;
                     (h, [off, iu, iu], off)
                 }
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
             };
-            let returns = matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc);
+            let returns = cache.glc;
             let old = match inst.read(Reg::V(reg)) {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
             let at = self.begin_guarded(guard);
+            if self.device_sync && returns {
+                self.barrier_with(self.cur, 2);
+            }
             let i32t = self.s.t.i32;
             let r = if op == u32::MAX {
                 // cmpswap: data is (new, compare).
@@ -460,6 +462,9 @@ impl Lower<'_> {
                 args.push(vals[0]);
                 self.atomic_bin_op(self.cur, &args)
             };
+            if self.device_sync && returns {
+                self.barrier_with(self.cur, 2);
+            }
             let bytes = self.s.m.i32(4);
             self.mark_view_write(h, byte, bytes, None);
             let r = self.end_guarded(at, &[(r, old)])[0];
@@ -487,7 +492,7 @@ impl Lower<'_> {
             let mask = self.s.m.bin(c, Bin::Shl, field, sh);
             let all = self.s.m.i32(u32::MAX);
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
-            let (h, at) = self.raw_view(site, src, at, 4, (11 | 0x1000, 0), true, guard)?;
+            let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), true, coherent, guard)?;
             let begin = self.begin_guarded(guard);
             for (op, v) in [(1, keep), (2, x)] {
                 let args = [h, self.s.m.i32(op), at, iu, iu, v];
@@ -669,7 +674,7 @@ impl Lower<'_> {
                     None => {
                         let n = 4 * count;
                         let (h, off) =
-                            self.raw_view(site, src, off, n, (11 | u, 0), true, guard)?;
+                            self.raw_view(site, src, off, n, (11 | u, 0), true, coherent, guard)?;
                         args.extend([h, off, iu]);
                         let width = self.s.m.i32(n);
                         (byte, bytes) = (off, width);
@@ -694,7 +699,8 @@ impl Lower<'_> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let (h, off) = self.raw_view(site, src, off, 4 * count, (11 | u, 0), false, guard)?;
+            let (h, off) =
+                self.raw_view(site, src, off, 4 * count, (11 | u, 0), false, coherent, guard)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -715,7 +721,7 @@ impl Lower<'_> {
             }
             let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
             let at = self.s.m.bin(c, Bin::And, off, not3);
-            let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), false, guard)?;
+            let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), false, coherent, guard)?;
             let c = self.cur;
             let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
             let r = self.raw_buffer_load(c, &[h, at, iu, mask, align]);
@@ -803,7 +809,7 @@ impl Lower<'_> {
                 None => {
                     let bytes = 4 * count;
                     let (h, off) =
-                        self.raw_view(site, src, off, bytes, (11 | u, 0), false, guard)?;
+                        self.raw_view(site, src, off, bytes, (11 | u, 0), false, coherent, guard)?;
                     self.raw_buffer_load(self.cur, &[h, off, iu, mask, align])
                 }
             }

@@ -113,32 +113,31 @@ pub(super) fn met_with(x: &Parts, ends: bool) -> Option<Vec<bool>> {
     {
         return None;
     }
-    let succ = |b: usize| p.blocks[b].exit.successors();
-    // Blocks with only the end ahead (no cycle can be one).
-    let mut ending: Vec<bool> = (0..n).map(|b| succ(b).is_empty()).collect();
-    loop {
-        let more: Vec<usize> = (0..n)
-            .filter(|&b| !ending[b] && succ(b).iter().all(|&t| ending[t]))
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        for b in more {
-            ending[b] = true;
+    let succs: Vec<Vec<usize>> = (0..n).map(|b| p.blocks[b].exit.successors()).collect();
+    // Blocks with only the end ahead (no cycle can be one), via reverse worklist.
+    let mut ending: Vec<bool> = (0..n).map(|b| succs[b].is_empty()).collect();
+    let mut stack: Vec<usize> = (0..n).filter(|&b| ending[b]).collect();
+    while let Some(b) = stack.pop() {
+        for &pred in &p.blocks[b].preds {
+            if !ending[pred] && succs[pred].iter().all(|&t| ending[t]) {
+                ending[pred] = true;
+                stack.push(pred);
+            }
         }
     }
-    let rounds = round(p)?;
+    let rounds = round(p, &succs)?;
     let branches: Vec<usize> = (0..n)
         .filter(|&d| matches!(p.blocks[d].exit, Exit::Branch { .. }))
         .collect();
     // A way to the end alone, and one on.
     let to_end = |d: usize| {
-        let s = succ(d);
+        let s = &succs[d];
         s.iter().any(|&t| ending[t]) && s.iter().any(|&t| !ending[t])
     };
+    let ctx = ValuesCtx::new(x);
     let mut met: Vec<bool> = ending.iter().map(|e| !e).collect();
     loop {
-        let same = values(x, &met);
+        let same = values(x, &ctx, &met);
         let mut next: Vec<bool> = ending.iter().map(|e| !e).collect();
         for &d in &branches {
             if ends && to_end(d) || decided(x, &same, d) {
@@ -163,9 +162,8 @@ pub(super) fn met_with(x: &Parts, ends: bool) -> Option<Vec<bool>> {
 /// after every end), and `d` itself where a cycle leads back to it (a
 /// loop's latch: it runs once a round). `None` if some block has no way to
 /// the end.
-fn round(p: &Program) -> Option<Vec<Vec<bool>>> {
+fn round(p: &Program, succs: &[Vec<usize>]) -> Option<Vec<Vec<bool>>> {
     let n = p.blocks.len();
-    let succ = |b: usize| p.blocks[b].exit.successors();
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
     let only = |b: usize| {
@@ -175,7 +173,7 @@ fn round(p: &Program) -> Option<Vec<Vec<bool>>> {
     };
     let mut pdom: Vec<Vec<u64>> = (0..n)
         .map(|b| {
-            if succ(b).is_empty() {
+            if succs[b].is_empty() {
                 only(b)
             } else {
                 full.clone()
@@ -185,9 +183,9 @@ fn round(p: &Program) -> Option<Vec<Vec<bool>>> {
     let mut changed = true;
     while changed {
         changed = false;
-        for b in (0..n).rev().filter(|&b| !succ(b).is_empty()) {
+        for b in (0..n).rev().filter(|&b| !succs[b].is_empty()) {
             let mut v = full.clone();
-            for t in succ(b) {
+            for &t in &succs[b] {
                 for (w, q) in v.iter_mut().zip(&pdom[t]) {
                     *w &= q;
                 }
@@ -210,11 +208,11 @@ fn round(p: &Program) -> Option<Vec<Vec<bool>>> {
                 if !matches!(p.blocks[d].exit, Exit::Branch { .. }) {
                     return seen;
                 }
-                let mut stack = succ(d);
+                let mut stack = succs[d].clone();
                 while let Some(b) = stack.pop() {
                     let after = b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1;
                     if !after && !std::mem::replace(&mut seen[b], true) {
-                        stack.extend(succ(b));
+                        stack.extend_from_slice(&succs[b]);
                     }
                 }
                 seen
@@ -241,10 +239,103 @@ fn decided(x: &Parts, same: &Set<Value>, b: usize) -> bool {
         })
 }
 
+/// Program-wide tables hoisted out of `values` / `values_with` so the
+/// fixed-point loops in [`met_with`] do not rebuild them on every iteration.
+struct ValuesCtx {
+    base_same: Vec<Value>,
+    is_cs: bool,
+    ids: Map<Value, u32>,
+    defs: Map<Value, (usize, usize)>,
+    whole_waves: bool,
+    entry: Vec<Value>,
+    by_address: bool,
+    unwritten_sites: Set<Site>,
+    rpo: Vec<usize>,
+}
+
+impl ValuesCtx {
+    fn new(x: &Parts) -> Self {
+        let p = x.p;
+        let mut base_same = Vec::new();
+        let set = x.io.initialized_sgprs.unwrap_or(0).min(VCC);
+        for &(reg, v) in &p.inputs {
+            let info = (x.io.inputs.iter()).any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
+            if matches!(reg, Reg::S(c) if c < set) && !info {
+                base_same.push(v);
+            }
+        }
+        let StageIo::Cs(cs) = &x.native.io else {
+            return Self {
+                base_same,
+                is_cs: false,
+                ids: Map::default(),
+                defs: Map::default(),
+                whole_waves: false,
+                entry: Vec::new(),
+                by_address: false,
+                unwritten_sites: Set::default(),
+                rpo: Vec::new(),
+            };
+        };
+        let ids: Map<Value, u32> = (x.io.inputs.iter())
+            .filter_map(|&(v, i)| match i {
+                Input::ThreadIdInGroup(a) => cs.threads.get(usize::from(a)).map(|&k| (v, k)),
+                _ => None,
+            })
+            .collect();
+        let mut defs: Map<Value, (usize, usize)> = Map::default();
+        let stores = |i: &Inst| i.name().contains("store") || i.name().contains("atomic");
+        let mut by_address = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !by_address && matches!(inst.fields, Fields::Flat { .. }) && stores(inst) {
+                    by_address = true;
+                }
+                defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
+            }
+        }
+        let whole_waves = cs.threads.iter().product::<u32>() % 64 == 0;
+        let entry: Vec<Value> = (p.inputs.iter())
+            .filter(|r| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+            .map(|r| r.1)
+            .collect();
+        let written: Vec<&Source> = (x.res.descriptors.iter())
+            .filter(|d| d.role == Role::Resource && stores(&p.blocks[d.site.0].insts[d.site.1]))
+            .map(|d| &d.source)
+            .collect();
+        let mut site_ok: Map<Site, bool> = Map::default();
+        for d in &x.res.descriptors {
+            if d.role == Role::Resource {
+                let ok = !written.contains(&&d.source);
+                site_ok
+                    .entry(d.site)
+                    .and_modify(|e| *e &= ok)
+                    .or_insert(ok);
+            }
+        }
+        let unwritten_sites: Set<Site> = site_ok
+            .into_iter()
+            .filter_map(|(site, ok)| ok.then_some(site))
+            .collect();
+        let rpo = crate::ir::reverse_postorder(&p.blocks);
+        Self {
+            base_same,
+            is_cs: true,
+            ids,
+            defs,
+            whole_waves,
+            entry,
+            by_address,
+            unwritten_sites,
+            rpo,
+        }
+    }
+}
+
 /// Values that are the same in every thread of the group that holds them,
 /// given the blocks taken to be met (the module notes): scalars, and VGPR
 /// values every lane holds alike.
-fn values(x: &Parts, met: &[bool]) -> Set<Value> {
+fn values(x: &Parts, ctx: &ValuesCtx, met: &[bool]) -> Set<Value> {
     let p = x.p;
     // Joins where the group arrives as one, all taken to hold first.
     let whole = |b: usize| met[b] && p.blocks[b].preds.iter().all(|&q| met[q]);
@@ -254,7 +345,7 @@ fn values(x: &Parts, met: &[bool]) -> Set<Value> {
         .flat_map(|b| p.blocks[b].phis.iter().filter(|f| scalar(f.reg)))
         .collect();
     loop {
-        let same = values_with(x, &joins);
+        let same = values_with(x, ctx, &joins);
         let held = joins.len();
         joins.retain(|f| f.args.iter().all(|a| same.contains(a)));
         if joins.len() == held {
@@ -286,69 +377,34 @@ fn plain(name: &str) -> bool {
 }
 
 /// [`values`] with `joins` taken as group values.
-fn values_with(x: &Parts, joins: &[&Phi]) -> Set<Value> {
+fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
     let p = x.p;
-    let mut same: Set<Value> = joins.iter().map(|f| f.value).collect();
-    let set = x.io.initialized_sgprs.unwrap_or(0).min(VCC);
-    for &(reg, v) in &p.inputs {
-        let info = (x.io.inputs.iter()).any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
-        if matches!(reg, Reg::S(c) if c < set) && !info {
-            same.insert(v);
-        }
-    }
-    let StageIo::Cs(cs) = &x.native.io else {
-        return same;
-    };
-    // The thread id's coordinates on entry, with the group's size along each.
-    let ids: Map<Value, u32> = (x.io.inputs.iter())
-        .filter_map(|&(v, i)| match i {
-            Input::ThreadIdInGroup(a) => cs.threads.get(usize::from(a)).map(|&k| (v, k)),
-            _ => None,
-        })
+    let mut same: Set<Value> = joins
+        .iter()
+        .map(|f| f.value)
+        .chain(ctx.base_same.iter().copied())
         .collect();
-    // Where each value is written.
-    let mut defs: Map<Value, (usize, usize)> = Map::default();
-    for (b, block) in p.blocks.iter().enumerate() {
-        for (i, inst) in block.insts.iter().enumerate() {
-            defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
-        }
+    if !ctx.is_cs {
+        return same;
     }
     let at = |s: (usize, usize)| &p.blocks[s.0].insts[s.1];
     let unguarded = |s: (usize, usize)| x.st.guards[s.0][s.1].is_none();
-    // EXEC on entry is every lane where the group is whole console waves.
-    let whole_waves = cs.threads.iter().product::<u32>() % 64 == 0;
-    let entry: Vec<Value> = (p.inputs.iter())
-        .filter(|r| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
-        .map(|r| r.1)
-        .collect();
     let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
     // `s_mov_b64 s[k:k+1], exec` of the entry's EXEC: every lane.
     let every_lane = |v: Value| {
-        whole_waves
-            && defs.get(&v).is_some_and(|&s| {
+        ctx.whole_waves
+            && ctx.defs.get(&v).is_some_and(|&s| {
                 let i = at(s);
                 i.name() == "s_mov_b64"
-                    && entry.len() == 2
-                    && (i.reads.iter()).all(|r| is_exec(r.0) && entry.contains(&r.1))
+                    && ctx.entry.len() == 2
+                    && (i.reads.iter()).all(|r| is_exec(r.0) && ctx.entry.contains(&r.1))
             })
     };
-    // Memory the program writes by address, and the buffers and images it
-    // writes (as `together` tells them).
-    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-    let stores = |i: &Inst| i.name().contains("store") || i.name().contains("atomic");
-    let by_address = insts().any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
-    let written: Vec<&Source> = (x.res.descriptors.iter())
-        .filter(|d| d.role == Role::Resource && stores(at(d.site)))
-        .map(|d| &d.source)
-        .collect();
-    let unwritten = |site: Site| {
-        let here =
-            || (x.res.descriptors.iter()).filter(|d| d.site == site && d.role == Role::Resource);
-        here().next().is_some() && here().all(|d| !written.contains(&&d.source))
-    };
+    let by_address = ctx.by_address;
+    let unwritten = |site: Site| ctx.unwritten_sites.contains(&site);
     // Reverse postorder: a value's instruction comes before its uses, but
     // for joins.
-    for b in crate::ir::reverse_postorder(&p.blocks) {
+    for &b in &ctx.rpo {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let name = inst.name();
             let group = |r: &(Reg, Value)| !is_exec(r.0) && same.contains(&r.1);
@@ -402,11 +458,11 @@ fn values_with(x: &Parts, joins: &[&Phi]) -> Set<Value> {
                         // The first lane of EXEC holds the value as every lane does.
                         "v_readfirstlane_b32" => operands(v),
                         "v_readlane_b32" => {
-                            readlane_of_exec(inst, (b, i), &defs, &at, &every_lane)
+                            readlane_of_exec(inst, (b, i), &ctx.defs, &at, &every_lane)
                                 && of_group_but_lane(inst, &same)
                         }
                         "v_lshrrev_b32" => {
-                            operands(v) || id_shifted_out(inst, &same, &ids, &defs, &at, &unguarded)
+                            operands(v) || id_shifted_out(inst, &same, &ctx.ids, &ctx.defs, &at, &unguarded)
                         }
                         _ => plain(name) && vgprs_only && operands(v),
                     }

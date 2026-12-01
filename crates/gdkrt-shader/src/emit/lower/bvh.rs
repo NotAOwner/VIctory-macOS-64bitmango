@@ -309,7 +309,7 @@ impl Lower<'_> {
         let hi = self.s.m.bin(c, Bin::And, hi, mask);
         // A node (64 bytes, 64-byte aligned) lies in one 64 KiB page.
         self.pages.one_page = true;
-        let (h, at) = self.memory(lo, hi, 4 * dwords, false, None);
+        let (h, at) = self.memory(lo, hi, 4 * dwords, false, false, None);
         self.pages.one_page = false;
         let lookup = Lookup { h, at, lo };
         (self.raw_dwords(&lookup, 0, dwords), lookup)

@@ -254,7 +254,7 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
 /// EXEC's low dword at the end of block `b`, where it is live: the block's
 /// last write of it, else its join there, else what the block before it
 /// left (without a join every way in brings the same value).
-fn exec_at_end(p: &Program, mut b: usize) -> Option<Value> {
+pub(crate) fn exec_at_end(p: &Program, mut b: usize) -> Option<Value> {
     for _ in 0..p.blocks.len() {
         let block = &p.blocks[b];
         if let Some(v) = block

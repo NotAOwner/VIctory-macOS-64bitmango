@@ -67,9 +67,62 @@
 
 use super::*;
 
+/// Program-wide tables hoisted out of [`values`] / [`values_with`].
+struct ValuesCtx {
+    base_same: Vec<Value>,
+    by_address: bool,
+    written_sites: Set<Site>,
+    rpo: Vec<usize>,
+}
+
+impl ValuesCtx {
+    fn new(x: &Parts) -> Self {
+        let p = x.p;
+        let mut base_same = Vec::new();
+        let set = x.io.initialized_sgprs.unwrap_or(0).min(crate::ir::VCC);
+        for &(reg, v) in &p.inputs {
+            let info = x
+                .io
+                .inputs
+                .iter()
+                .any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
+            if matches!(reg, Reg::S(c) if c < set) && !info {
+                base_same.push(v);
+            }
+        }
+        let stores = |i: &Inst| i.name().contains("store") || i.name().contains("atomic");
+        let by_address = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
+        let written: Vec<&Source> = x
+            .res
+            .descriptors
+            .iter()
+            .filter(|d| d.role == Role::Resource && stores(&p.blocks[d.site.0].insts[d.site.1]))
+            .map(|d| &d.source)
+            .collect();
+        // Sites whose descriptors are all unwritten (empty sites are also unwritten in `all`).
+        let mut written_sites: Set<Site> = Set::default();
+        for d in &x.res.descriptors {
+            if d.role == Role::Resource && written.contains(&&d.source) {
+                written_sites.insert(d.site);
+            }
+        }
+        let rpo = crate::ir::reverse_postorder(&p.blocks);
+        Self {
+            base_same,
+            by_address,
+            written_sites,
+            rpo,
+        }
+    }
+}
+
 /// Scalar values that are the same in every thread of a group (the module
 /// notes), given the blocks taken to be run together.
-fn values(x: &Parts, together: &[bool]) -> Set<Value> {
+fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     let p = x.p;
     // Joins where the group arrives as one, all taken to hold first.
     let whole = |b: usize| together[b] && p.blocks[b].preds.iter().all(|&q| together[q]);
@@ -79,7 +132,7 @@ fn values(x: &Parts, together: &[bool]) -> Set<Value> {
         .flat_map(|b| p.blocks[b].phis.iter().filter(|f| scalar(f.reg)))
         .collect();
     loop {
-        let same = values_with(x, &joins);
+        let same = values_with(x, ctx, &joins);
         let held = joins.len();
         joins.retain(|f| f.args.iter().all(|a| same.contains(a)));
         if joins.len() == held {
@@ -89,41 +142,17 @@ fn values(x: &Parts, together: &[bool]) -> Set<Value> {
 }
 
 /// [`values`] with `joins` taken as group values.
-fn values_with(x: &Parts, joins: &[&Phi]) -> Set<Value> {
+fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
     let p = x.p;
-    let mut same: Set<Value> = joins.iter().map(|f| f.value).collect();
-    for &(reg, v) in &p.inputs {
-        let info = x
-            .io
-            .inputs
-            .iter()
-            .any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
-        let set = x.io.initialized_sgprs.unwrap_or(0).min(crate::ir::VCC);
-        if matches!(reg, Reg::S(c) if c < set) && !info {
-            same.insert(v);
-        }
-    }
-    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-    // Memory the program writes by address, and the buffers it writes.
-    let stores = |i: &Inst| i.name().contains("store") || i.name().contains("atomic");
-    let by_address = insts().any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
-    let written: Vec<&Source> = x
-        .res
-        .descriptors
+    let mut same: Set<Value> = joins
         .iter()
-        .filter(|d| d.role == Role::Resource && stores(&p.blocks[d.site.0].insts[d.site.1]))
-        .map(|d| &d.source)
+        .map(|f| f.value)
+        .chain(ctx.base_same.iter().copied())
         .collect();
-    let unwritten = |site: Site| {
-        x.res
-            .descriptors
-            .iter()
-            .filter(|d| d.site == site && d.role == Role::Resource)
-            .all(|d| !written.contains(&&d.source))
-    };
+    let by_address = ctx.by_address;
     // Reverse postorder: a value's instruction comes before its uses, but
     // for joins.
-    for b in crate::ir::reverse_postorder(&p.blocks) {
+    for &b in &ctx.rpo {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let name = inst.name();
             let pure = match inst.fields {
@@ -136,7 +165,7 @@ fn values_with(x: &Parts, joins: &[&Phi]) -> Set<Value> {
                 Fields::Smem { .. } => {
                     !by_address
                         && (name.starts_with("s_load_dword")
-                            || name.starts_with("s_buffer_load_dword") && unwritten((b, i)))
+                            || name.starts_with("s_buffer_load_dword") && !ctx.written_sites.contains(&(b, i)))
                 }
                 _ => false,
             };
@@ -208,17 +237,73 @@ pub(super) fn blocks(x: &Parts) -> Together {
             looped: vec![false; n],
         };
     }
-    let succ = |b: usize| p.blocks[b].exit.successors();
-    let reach = |from: usize, stop: &dyn Fn(usize) -> bool| {
-        let mut seen = vec![false; n];
-        let mut stack = succ(from);
-        while let Some(b) = stack.pop() {
-            if !stop(b) && !std::mem::replace(&mut seen[b], true) {
-                stack.extend(succ(b));
+    let succs: Vec<Vec<usize>> = (0..n).map(|b| p.blocks[b].exit.successors()).collect();
+    // Tarjan's SCCs (iterative): gives `comp[b]`, `scc_members[comp]`, and `looped[b]`
+    // in O(N + E) instead of O(N * (N + E)). Two blocks `b` and `d` lie on a common
+    // cycle iff `comp[b] == comp[d]` and `looped[b]`.
+    let mut index = vec![0u32; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack = Vec::new();
+    let mut next_index = 1u32;
+    let mut comp = vec![0usize; n];
+    let mut looped = vec![false; n];
+    let mut scc_members: Vec<Vec<usize>> = Vec::new();
+    let mut dfs: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if index[start] != 0 {
+            continue;
+        }
+        index[start] = next_index;
+        low[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        dfs.push((start, 0));
+        while let Some((v, ei)) = dfs.last_mut() {
+            let v = *v;
+            if *ei < succs[v].len() {
+                let w = succs[v][*ei];
+                *ei += 1;
+                if w == v {
+                    looped[v] = true;
+                }
+                if index[w] == 0 {
+                    index[w] = next_index;
+                    low[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    dfs.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                dfs.pop();
+                if let Some(&(parent, _)) = dfs.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let cid = scc_members.len();
+                    let mut members = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp[w] = cid;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if members.len() > 1 {
+                        for &w in &members {
+                            looped[w] = true;
+                        }
+                    }
+                    scc_members.push(members);
+                }
             }
         }
-        seen
-    };
+    }
     // Post-dominators, as bitsets (a virtual exit after every end).
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
@@ -228,14 +313,14 @@ pub(super) fn blocks(x: &Parts) -> Together {
         v
     };
     let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| if succ(b).is_empty() { only(b) } else { full.clone() })
+        .map(|b| if succs[b].is_empty() { only(b) } else { full.clone() })
         .collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for b in (0..n).rev().filter(|&b| !succ(b).is_empty()) {
+        for b in (0..n).rev().filter(|&b| !succs[b].is_empty()) {
             let mut v = full.clone();
-            for t in succ(b) {
+            for &t in &succs[b] {
                 for (w, q) in v.iter_mut().zip(&pdom[t]) {
                     *w &= q;
                 }
@@ -250,28 +335,40 @@ pub(super) fn blocks(x: &Parts) -> Together {
     let branches: Vec<usize> = (0..n)
         .filter(|&d| matches!(p.blocks[d].exit, Exit::Branch { .. }))
         .collect();
-    // Per branch: the blocks it can go round, and those on a cycle with it.
-    let after: Vec<Vec<bool>> = branches.iter().map(|&d| reach(d, &|_| false)).collect();
-    let round: Vec<Vec<bool>> = branches
+    // Per branch: the blocks it can go round (stored sparsely).
+    let mut seen = vec![0u32; n];
+    let mut stamp = 0u32;
+    let round: Vec<Vec<usize>> = branches
         .iter()
-        .map(|&d| reach(d, &|b| pdom[d][b / 64] >> (b % 64) & 1 == 1))
-        .collect();
-    let looped: Vec<bool> = (0..n).map(|b| reach(b, &|_| false)[b]).collect();
-    let before: Vec<Vec<bool>> = (0..n)
-        .map(|b| if looped[b] { reach(b, &|_| false) } else { Vec::new() })
+        .map(|&d| {
+            stamp += 1;
+            let mut out = Vec::new();
+            let mut stack = succs[d].clone();
+            while let Some(b) = stack.pop() {
+                if pdom[d][b / 64] >> (b % 64) & 1 == 0 && seen[b] != stamp {
+                    seen[b] = stamp;
+                    out.push(b);
+                    stack.extend_from_slice(&succs[b]);
+                }
+            }
+            out
+        })
         .collect();
     // From every block, down to what holds (the module notes).
+    let ctx = ValuesCtx::new(x);
     let mut together = vec![true; n];
     loop {
-        let same = values(x, &together);
+        let same = values(x, &ctx, &together);
         let mut next = vec![true; n];
         for (k, &d) in branches.iter().enumerate() {
             if decided(x, &same, d) {
                 continue;
             }
-            for b in 0..n {
-                // (`d` on a cycle through `b`: each reaches the other)
-                if round[k][b] || looped[b] && after[k][b] && before[b][d] {
+            for &b in &round[k] {
+                next[b] = false;
+            }
+            if looped[d] {
+                for &b in &scc_members[comp[d]] {
                     next[b] = false;
                 }
             }

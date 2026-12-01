@@ -272,6 +272,8 @@ mod bvh_tests;
 mod container;
 #[cfg(test)]
 mod code_table_tests;
+/// A translated pipeline's root signature as data, and its `RTS0` form.
+pub mod root;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
@@ -306,6 +308,7 @@ mod image_store_tests;
 mod lds_order_tests;
 #[cfg(test)]
 mod lds_rounds_tests;
+mod lockstep;
 mod lower;
 #[cfg(test)]
 mod clean_tests;
@@ -1439,10 +1442,13 @@ fn emit_pruned(
     let _clean = shader::CleanScope::new(options.shader_clean);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
-    if keep.is_none()
-        && let Some(exact) = walk::exact(input, options)
-    {
-        return Ok(exact);
+    if keep.is_none() {
+        if let Some(exact) = walk::exact(input, options) {
+            return Ok(exact);
+        }
+        if let Some(exact) = lockstep::exact(input, options) {
+            return Ok(exact);
+        }
     }
     emit_form(input, options, keep)
 }
@@ -1452,6 +1458,15 @@ fn emit_form(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
+) -> Result<HostShader, ShaderError> {
+    emit_form_with(input, options, keep, None)
+}
+
+fn emit_form_with(
+    input: &EmitInput<'_>,
+    options: Options,
+    keep: Option<&lower::KeptOutputs>,
+    lockstep: Option<&lockstep::Plan>,
 ) -> Result<HostShader, ShaderError> {
     let EmitInput {
         c,
@@ -1572,14 +1587,14 @@ fn emit_form(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
         },
     };
-    let l = match lower::lower_pruned(&parts(st, res), keep) {
+    let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
         Err(_) if !st.discards.is_empty() => {
             let st = structure::killing(p)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-            lower::lower_pruned(&parts(&st, &res), keep)?
+            lower::lower_with(&parts(&st, &res), keep, lockstep)?
         }
         l => l?,
     };

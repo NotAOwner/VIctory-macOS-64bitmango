@@ -222,6 +222,43 @@ pub fn build_bounded(
             });
         }
     }
+    // A store drain immediately before `s_barrier` or `s_endpgm` is already
+    // covered by the group barrier's UAV fence or the dispatch end.
+    for block in &mut blocks {
+        let mut keep = Vec::with_capacity(block.insts.len());
+        let len = block.insts.len();
+        for (i, inst) in block.insts.drain(..).enumerate() {
+            if inst.name() == "s_waitcnt_vscnt" {
+                let next_name = if i + 1 < len {
+                    None
+                } else {
+                    Some(block.exit)
+                };
+                if matches!(next_name, Some(Exit::End)) {
+                    continue;
+                }
+            }
+            keep.push(inst);
+        }
+        // Drop any `s_waitcnt_vscnt` immediately followed by `s_barrier` or
+        // `s_endpgm` in the same block.
+        let mut filtered = Vec::with_capacity(keep.len());
+        let mut iter = keep.into_iter().peekable();
+        while let Some(inst) = iter.next() {
+            if inst.name() == "s_waitcnt_vscnt"
+                && iter.peek().is_some_and(|n| {
+                    matches!(
+                        n.name(),
+                        "s_barrier" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done"
+                    )
+                })
+            {
+                continue;
+            }
+            filtered.push(inst);
+        }
+        block.insts = filtered;
+    }
     link(&mut blocks);
     if !blocks[0].preds.is_empty() {
         return Err(ShaderError::Unsupported {
@@ -727,7 +764,6 @@ fn remove_trivial_phis_steps(blocks: &mut [Block], values: u32) -> usize {
 const DROPPED: &[&str] = &[
     "s_nop",
     "s_waitcnt",
-    "s_waitcnt_vscnt",
     "s_waitcnt_vmcnt",
     "s_waitcnt_expcnt",
     "s_waitcnt_lgkmcnt",
@@ -777,6 +813,13 @@ fn effects_with(
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
+    }
+    if name == "s_waitcnt_vscnt" {
+        // Keep full vector-store drains (`vscnt(0)`), which lower to a device
+        // memory fence (`DeviceMemoryBarrier`) when not folded into `s_barrier`.
+        return Ok(
+            matches!(fields, Fields::Sop { imm: Some(0), .. }).then_some((Vec::new(), Vec::new())),
+        );
     }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,

@@ -221,7 +221,7 @@ pub(super) fn open<T>(
 /// "Whole-wave code") such a lane may also run vector arithmetic of the
 /// region, where nothing after the region reads what it leaves in its
 /// VGPRs ([`unread_after`]).
-fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave: bool) -> bool {
+pub(super) fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave: bool) -> bool {
     let mask = |v| {
         let known = st.masks.get(&v).or_else(|| st.other.get(&v));
         known.or_else(|| st.joined.get(&v)).copied()

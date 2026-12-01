@@ -128,28 +128,156 @@ impl Access {
 /// path from the entry to an end (as [`split_wave_barriers`] has them).
 pub(crate) fn once(p: &Program) -> Vec<bool> {
     let n = p.blocks.len();
-    let succ = |b: usize| p.blocks[b].exit.successors();
-    let reach = |from: usize, start: bool, avoid: Option<usize>| {
-        let mut seen = vec![false; n];
-        let mut stack = if start { vec![from] } else { succ(from) };
-        while let Some(b) = stack.pop() {
-            if Some(b) == avoid || std::mem::replace(&mut seen[b], true) {
-                continue;
-            }
-            stack.extend(succ(b));
+    if n == 0 {
+        return Vec::new();
+    }
+    let succs: Vec<Vec<usize>> = (0..n).map(|b| p.blocks[b].exit.successors()).collect();
+    // 1. Blocks on any directed cycle (Tarjan's SCCs, iterative).
+    let mut index = vec![0u32; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack = Vec::new();
+    let mut next_index = 1u32;
+    let mut on_cycle = vec![false; n];
+    let mut dfs: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if index[start] != 0 {
+            continue;
         }
-        seen
+        index[start] = next_index;
+        low[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        dfs.push((start, 0));
+        while let Some((v, ei)) = dfs.last_mut() {
+            let v = *v;
+            if *ei < succs[v].len() {
+                let w = succs[v][*ei];
+                *ei += 1;
+                if w == v {
+                    on_cycle[v] = true;
+                }
+                if index[w] == 0 {
+                    index[w] = next_index;
+                    low[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    dfs.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                dfs.pop();
+                if let Some(&(parent, _)) = dfs.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut count = 0usize;
+                    let mut members = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        count += 1;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if count > 1 {
+                        for w in members {
+                            on_cycle[w] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Blocks on every path from entry 0 to any reachable exit block
+    // (dominators of virtual super-exit T in the subgraph reachable from 0).
+    let mut seen = vec![false; n];
+    let mut postorder = Vec::new();
+    let mut dfs2: Vec<(usize, usize)> = vec![(0, 0)];
+    seen[0] = true;
+    while let Some((v, ei)) = dfs2.last_mut() {
+        let v = *v;
+        if *ei < succs[v].len() {
+            let w = succs[v][*ei];
+            *ei += 1;
+            if !seen[w] {
+                seen[w] = true;
+                dfs2.push((w, 0));
+            }
+        } else {
+            postorder.push(v);
+            dfs2.pop();
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let m = rpo.len();
+    let mut rpo_num = vec![usize::MAX; n];
+    for (i, &b) in rpo.iter().enumerate() {
+        rpo_num[b] = i;
+    }
+    let mut preds_r: Vec<Vec<usize>> = vec![Vec::new(); m + 1];
+    for (u_r, &u) in rpo.iter().enumerate() {
+        if succs[u].is_empty() {
+            preds_r[m].push(u_r);
+        } else {
+            for &v in &succs[u] {
+                let v_r = rpo_num[v];
+                if v_r != usize::MAX {
+                    preds_r[v_r].push(u_r);
+                }
+            }
+        }
+    }
+    if preds_r[m].is_empty() {
+        // No exit block reachable from 0: no path from 0 ends around any block.
+        return on_cycle.into_iter().map(|c| !c).collect();
+    }
+    let mut idom = vec![usize::MAX; m + 1];
+    idom[0] = 0;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize]| {
+        while a != b {
+            while a > b {
+                a = idom[a];
+            }
+            while b > a {
+                b = idom[b];
+            }
+        }
+        a
     };
-    (0..n)
-        .map(|b| {
-            let ends_around = b != 0
-                && reach(0, true, Some(b))
-                    .iter()
-                    .enumerate()
-                    .any(|(q, &r)| r && succ(q).is_empty());
-            !reach(b, false, None)[b] && !ends_around
-        })
-        .collect()
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 1..=m {
+            let mut new_idom = usize::MAX;
+            for &pred in &preds_r[i] {
+                if idom[pred] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        pred
+                    } else {
+                        intersect(pred, new_idom, &idom)
+                    };
+                }
+            }
+            if new_idom != idom[i] {
+                idom[i] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    let mut must_pass = vec![false; n];
+    must_pass[0] = true;
+    let mut cur = idom[m];
+    while cur != 0 && cur != usize::MAX {
+        must_pass[rpo[cur]] = true;
+        cur = idom[cur];
+    }
+    (0..n).map(|b| !on_cycle[b] && must_pass[b]).collect()
 }
 
 struct Order<'a> {

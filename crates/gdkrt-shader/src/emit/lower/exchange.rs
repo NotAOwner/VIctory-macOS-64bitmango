@@ -208,6 +208,9 @@ pub(super) struct State {
     met: Option<Option<Vec<bool>>>,
     /// Bytes of group-shared memory the exchanges have taken.
     bytes: u32,
+    /// Reusable per-host-wave slots for group-lockstep branch reductions
+    /// (`emit::lockstep`), once made.
+    lockstep_slots: Option<V>,
 }
 
 impl Lower<'_> {
@@ -243,11 +246,9 @@ impl Lower<'_> {
         once
     }
 
-    /// The group barrier in block `at`.
+    /// A thread-group shared-memory barrier written into DXIL block `at`.
     fn exchange_barrier(&mut self, at: usize) {
-        let cur = std::mem::replace(&mut self.cur, at);
-        self.group_barrier();
-        self.cur = cur;
+        self.tgsm_barrier(at);
     }
 
     /// What console lane `lane` of the reader's wave holds in `x`, for every
@@ -297,7 +298,7 @@ impl Lower<'_> {
                 let own = self.s.m.bin(c, Bin::Add, own, k);
                 let at = self.s.m.element(c, slots, own);
                 self.s.m.store(c, at, x);
-                self.group_barrier();
+                self.exchange_barrier(c);
                 self.exchange.made += 1;
                 self.exchange.lanes += 1;
                 self.exchange.last = Some((x, base));
@@ -322,7 +323,7 @@ impl Lower<'_> {
             // The next lane exchange may store to this set: none before
             // every thread has loaded (on a cycle, this one next round).
             self.exchange.last = None;
-            self.group_barrier();
+            self.exchange_barrier(c);
         }
         Some(r)
     }
@@ -453,6 +454,14 @@ impl Lower<'_> {
     /// ([`Lower::exchange_again`]).
     fn exchange_together(&mut self, b: usize) -> bool {
         let (x, kept) = (self.x, self.kept);
+        if self.halves
+            && x.mac.exchange
+            && x.mac.walk
+            && x.mac.whole_wave
+            && self.lockstep.is_some_and(|l| l.blocks[b])
+        {
+            return true;
+        }
         let together = self.halves
             && x.mac.exchange
             && x.mac.walk
@@ -494,7 +503,8 @@ impl Lower<'_> {
     fn exchange_again(&self, at: usize) -> bool {
         let ir = self.tail.iter().position(|t| *t == Some(at));
         let ir = ir.unwrap_or(self.cur_ir);
-        (self.exchange.together.as_ref()).is_some_and(|t| t.looped[ir])
+        self.lockstep.is_some_and(|l| l.looped[ir])
+            || (self.exchange.together.as_ref()).is_some_and(|t| t.looped[ir])
     }
 
     /// `x`, a dword every lane of a host wave holds alike (the half's
@@ -608,10 +618,9 @@ impl Lower<'_> {
         self.exchanged_halves(at, lo, none)
     }
 
-    /// An integer reduction over the console wave from the half's own
-    /// result `r` (`prefix`: the half's exclusive or inclusive prefix sum
-    /// in this lane, with `total` the half's sum), in the current block;
-    /// `None` for an operation not handed over (floats).
+    /// A wave reduction over the console wave from the half's own result `r`
+    /// (as i32 bits; `prefix_total`: the half's total as i32 bits for a prefix
+    /// sum), in the current block; `None` for an unsupported operation.
     pub(super) fn exchanged_reduction(
         &mut self,
         op: super::super::wave::Op,
@@ -630,8 +639,15 @@ impl Lower<'_> {
             let lane = self.console_lane();
             let half = self.s.m.i32(32);
             let upper = self.s.m.cmp(c, pred::IUGE, lane, half);
-            let add = self.s.m.select(c, upper, below, zero);
-            return Some(self.s.m.bin(c, Bin::Add, r, add));
+            return Some(if op == Op::AddF {
+                let (rf, bf) = (self.as_float(r), self.as_float(below));
+                let added = self.s.m.bin(c, Bin::Add, rf, bf);
+                let picked = self.s.m.select(c, upper, added, rf);
+                self.as_int(picked)
+            } else {
+                let add = self.s.m.select(c, upper, below, zero);
+                self.s.m.bin(c, Bin::Add, r, add)
+            });
         }
         let (lo, hi) = self.exchanged_halves(c, r, id);
         let pick = |l: &mut Self, p: u8| {
@@ -647,7 +663,141 @@ impl Lower<'_> {
             Op::MaxU => pick(self, pred::IUGT),
             Op::MinI => pick(self, pred::SLT),
             Op::MaxI => pick(self, pred::SGT),
-            Op::AddF | Op::MinF | Op::MaxF | Op::AddH => return None,
+            Op::AddF => {
+                let (lo, hi) = (self.as_float(lo), self.as_float(hi));
+                let sum = self.s.m.bin(c, Bin::Add, lo, hi);
+                self.as_int(sum)
+            }
+            Op::MinF => {
+                let (lo, hi) = (self.as_float(lo), self.as_float(hi));
+                let mn = self.binary(36, lo, hi);
+                self.as_int(mn)
+            }
+            Op::MaxF => {
+                let (lo, hi) = (self.as_float(lo), self.as_float(hi));
+                let mx = self.binary(35, lo, hi);
+                self.as_int(mx)
+            }
+            Op::AddH => return None,
         })
+    }
+
+    /// Reduces a group-lockstep branch (`emit::lockstep`) across every host
+    /// wave of the thread group so all threads take `stay` or `exit` together.
+    pub(super) fn lockstep_stay(
+        &mut self,
+        gb: super::super::lockstep::GroupBranch,
+    ) -> Result<V, Why> {
+        use super::super::lockstep::GroupCond;
+        if let GroupCond::Const(v) = gb.cond {
+            return Ok(self.s.m.bool(v));
+        }
+        let threads: u32 = self
+            .s
+            .threads
+            .ok_or("a lockstep branch outside compute")?
+            .iter()
+            .product();
+        let host_waves = threads.div_ceil(32);
+        let i32t = self.s.t.i32;
+        let slots = match self.exchange.lockstep_slots {
+            Some(g) => g,
+            None => {
+                if !self.exchange_takes(host_waves * 4) {
+                    return Err("lockstep branch shared memory exceeds 32 KiB");
+                }
+                let arr = self.s.m.array(host_waves, i32t);
+                let g = self.s.m.global("lockstep", arr, 3);
+                self.exchange.lockstep_slots = Some(g);
+                g
+            }
+        };
+        let c = self.cur;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = |l: &mut Self, bit: V| -> V {
+            let r = l.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+            l.s.flags |= flags::WAVE_OPS;
+            l.s.m.extract(c, r, 0)
+        };
+        let mut lane0_only = false;
+        let (wave_bits, cmp_pred, cmp_rhs) = match gb.cond {
+            GroupCond::Const(_) => unreachable!(),
+            GroupCond::AnyTrue(vcc) => {
+                let active = self.boolean(gb.exec, c)?;
+                let v = self.boolean(vcc, c)?;
+                let hit = self.s.m.bin(c, Bin::And, active, v);
+                (ballot(self, hit), pred::NE, 0u32)
+            }
+            GroupCond::ScalarStay { when, invert } => {
+                let active = self.boolean(gb.exec, c)?;
+                let v = self.boolean(when, c)?;
+                let stay = if invert {
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(c, Bin::Xor, v, t)
+                } else {
+                    v
+                };
+                let hit = self.s.m.bin(c, Bin::And, active, stay);
+                (ballot(self, hit), pred::NE, 0u32)
+            }
+            GroupCond::ActiveAndNoneTrue(vcc) => {
+                let active = self.boolean(gb.exec, c)?;
+                let v = self.boolean(vcc, c)?;
+                let hit = self.s.m.bin(c, Bin::And, active, v);
+                let b_act = ballot(self, active);
+                let b_vcc = ballot(self, hit);
+                let (z, k1, k2) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(2));
+                let has_act = self.s.m.cmp(c, pred::NE, b_act, z);
+                let has_vcc = self.s.m.cmp(c, pred::NE, b_vcc, z);
+                let a = self.s.m.select(c, has_act, k1, z);
+                let b = self.s.m.select(c, has_vcc, k2, z);
+                (self.s.m.bin(c, Bin::Or, a, b), pred::EQ, 1u32)
+            }
+            GroupCond::AnyTrueUnmasked(bit) => {
+                let b = self.boolean(bit, c)?;
+                (ballot(self, b), pred::NE, 0u32)
+            }
+            GroupCond::NoneTrue(bit) => {
+                let b = self.boolean(bit, c)?;
+                (ballot(self, b), pred::EQ, 0u32)
+            }
+            GroupCond::AllTrue(bit) => {
+                let b = self.boolean(bit, c)?;
+                let t = self.s.m.bool(true);
+                let nb = self.s.m.bin(c, Bin::Xor, b, t);
+                (ballot(self, nb), pred::EQ, 0u32)
+            }
+            GroupCond::LaneZero(bit) => {
+                lane0_only = true;
+                let b = self.boolean(bit, c)?;
+                (ballot(self, b), pred::NE, 0u32)
+            }
+        };
+        let flat = self.relabelled_flat();
+        let (five, n, zero) = (self.s.m.i32(5), self.s.m.i32(host_waves), self.s.m.i32(0));
+        let wave = self.s.m.bin(c, Bin::LShr, flat, five);
+        let inside = self.s.m.cmp(c, pred::IULT, wave, n);
+        let wave = self.s.m.select(c, inside, wave, zero);
+        let own = self.s.m.element(c, slots, wave);
+        self.s.m.store(c, own, wave_bits);
+        self.exchange_barrier(c);
+        let idx0 = self.s.m.i32(0);
+        let p0 = self.s.m.element(c, slots, idx0);
+        let mut combined = self.s.m.load(c, p0);
+        if lane0_only {
+            let one = self.s.m.i32(1);
+            combined = self.s.m.bin(c, Bin::And, combined, one);
+        } else {
+            for w in 1..host_waves {
+                let idx = self.s.m.i32(w);
+                let p = self.s.m.element(c, slots, idx);
+                let v = self.s.m.load(c, p);
+                combined = self.s.m.bin(c, Bin::Or, combined, v);
+            }
+        }
+        // Finish all loads before the next lockstep branch or loop round stores.
+        self.exchange_barrier(c);
+        let rhs = self.s.m.i32(cmp_rhs);
+        Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
     }
 }
