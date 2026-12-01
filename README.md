@@ -1,14 +1,23 @@
-# Halfwave: gdkrt for Apple Silicon Macs
+# gdkrt for Apple Silicon Macs — Native Metal Fork (Halfwave)
+
+> **Fork notice:** This is a fork of [halfwave50/gdkrt-macOS-halfwave50](https://github.com/halfwave50/gdkrt-macOS-halfwave50) (branched from `main-mac` at [`a8aecd4`](https://github.com/halfwave50/gdkrt-macOS-halfwave50/commit/a8aecd4bb7f100673fbe0c8d2194a72412e9d812)). Upstream `main-mac` is preserved in this repository for clean diffs ([compare `main-mac...main`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/compare/main-mac...main)).
 
 <img width="1600" alt="the title on an M4 Pro: player control in the prison cell at sunset, gdkrt's fps line in the window title" src="https://github.com/user-attachments/assets/3ef3c9ee-b506-40e6-a2e9-7ec69acc906a" />
 
-**Halfwave** runs the Xbox Series build of the title on an Apple Silicon Mac (Wine plus Apple's D3DMetal), from a copy of the game that you own. It combines our own Mac fixes with fixes from the Windows forks, and every change is measured on a MacBook Pro M4 Pro (48 GB).
+This fork adds an opt-in **native Metal GPU backend (`GPU=metal`)** on top of **Halfwave**, bypassing D3D12/D3DMetal via a Wine unix-call Metal bridge ([tools/macos/metal-bridge.sh](tools/macos/metal-bridge.sh)), zero-copy `MTLResidencySet` / `mach_vm_remap` physical memory wrapping, serialized RTS0 root signatures converted through Apple's `libmetalirconverter`, wave64 lockstep lowering, row-band detiling, linked shader disk caching, and load-time `CLZERO` / SSE4a `insertq` translation. Upstream's D3D12/D3DMetal path stays intact when `GPU=metal` is not set.
 
 **Source code only, nothing from the game.** You need your own copy of the game.
 
 ## Status (30 November 2026)
 
-**It works:**
+**What this fork adds (with `GPU=metal`):**
+- Direct Metal command encoding, descriptor heap mirroring, two-level GPU page table, depth/stencil compute-writable twins, indirect draw/dispatch clamping, and `CAMetalLayer` presentation with an optional live FPS HUD overlay (`METAL_FPS_OVERLAY=0` to disable).
+- Zero-copy XMem physical-section heaps backed by shared `MTLBuffer`s (`mach_vm_remap`) and GPU-synchronized deferred unmapping.
+- Load-time translation of `CLZERO` clear loops (`NATIVE_CLEAR_LOOPS=1`) and SSE4a `insertq` (`NATIVE_SSE4A=1`) to native instructions instead of exception traps.
+- Linked mesh+pixel shader disk caching, row-band parallel texture detiling, and wave64 lockstep + device-coherent lowering so Mission 1 renders without white-screen stalls or missing character geometry (`gpu_errors=0`).
+- **27.35 fps** (`36.6 ms/frame`, `26.5 ms GPU`, `2.4 ms upload`, `0.22 ms present`, `gpu_errors=0`) steady-state in Mission 1 on a MacBook Pro M5 Pro (64 GB), Series S profile at 1280×720.
+
+**Inherited from upstream Halfwave:**
 - The game loads the world and gives player control. Saved games load, free roam included.
 - Sunlight and shadows are right, rooms have fill light, and characters and clothes draw.
 - Screen reflections reach the picture: water reflects the sky, and the steel objects in the prison cell get light. The far reflection pass runs again, without the blocks it used to draw on water.
@@ -20,16 +29,20 @@
 
 **Speed:**
 
-| Place | Series X profile | With 1920x1080 output | Series S profile, 1280x720 output |
+| Place | Native Metal (`GPU=metal`, M5 Pro 64 GB, Series S 1280×720) | Upstream D3DMetal (M4 Pro 48 GB, Series X) | Upstream D3DMetal (M4 Pro 48 GB, Series S 1280×720) |
 |---|---|---|---|
-| Prison checkpoint | 2.8–3.4 fps | 3.9 fps | 3.7–4.3 fps |
-| Boat mission opening (cutscene on the boat) | 4.4–5.1 fps | 4.9 fps | 7.5 fps (one run) |
-| Driving the boat (play, "Follow the plane") | | 2.0 fps (median of a 9-minute play run) | |
+| Boot / menus & loading | 29–30 fps (`33.3–34.7 ms`, `2.1–4.4 ms GPU`) | — | — |
+| Mission 1 steady-state (warm cache) | **27.35 fps** (`36.6 ms`, `26.5 ms GPU`, `gpu_errors=0`) | — | — |
+| Prison checkpoint | not yet measured on `GPU=metal` | 2.8–3.4 fps (3.9 fps at 1080p) | 3.7–4.3 fps |
+| Boat mission opening (cutscene) | not yet measured on `GPU=metal` | 4.4–5.1 fps (4.9 fps at 1080p) | 7.5 fps (one run) |
+| Driving the boat (play) | not yet measured on `GPU=metal` | 2.0 fps (1080p, median of 9-min run) | — |
 
-Prison numbers are for the still view once the camera has settled; the first minute runs at 2.3–2.8 fps. On the newest launcher settings, with the slot steps looked up in batches (since 29 November), the prison runs at 3.2–3.3 fps and the boat opening at 5.1 (2.8–3.0 and 4.8–4.9 before). The Series S profile halves the GPU's share of each frame: the game's opening runs at 4.2–4.3 fps there against 2.9 on Series X, and the prison at 3.7–4.3 against 2.8–3.0, so our own preparing work is now the larger part of the frame. The boat-opening numbers are for the cutscene that starts the mission, measured 30–90 s after the first world frame. Earlier figures of 4.7 fps (6.0 at 1920x1080) were the same cutscene. It had dropped to 4.1 fps with a wider flicker setting in the launcher; back on the narrower one it runs at 4.4–5.0 in the 28 November runs. Driving is the speed you get in play: about 2 fps. There Apple's Metal HUD shows the GPU busy for only 75–100 ms of a 500 ms frame, so most of the time goes to waiting, most likely between GPU submissions. The next speed work targets it. 3840x2160 output at render scale 0.5 (1080p inside) gives 3.2–3.4 fps in the prison. Replayed frames without the game show the GPU's own share on the Series X profile: 139 ms a frame in the prison and 159 ms at the boat, so that profile can't pass about 6–7 fps until the GPU work itself shrinks. That time is inside the translated shaders, not in our own extra passes or the upscale to 3840x2160.
+On `GPU=metal`, the first world-entry streaming burst briefly drops to ~1.3–6 fps while map pieces stream in, then climbs back to ~25–27+ fps once streaming settles (measured on an isolated save copy with warm shader/Metal IR cache). On a first cold launch, shaders and Metal binary archives compile and cache on disk under `CACHE_DIR`.
+
+Upstream D3DMetal notes (M4 Pro 48 GB, `main-mac`): prison numbers are for the still view once the camera has settled (2.3–2.8 fps in the first minute); on the newest launcher settings (since 29 November), the prison runs at 3.2–3.3 fps and the boat opening at 5.1 fps. Driving runs around 2 fps on D3DMetal because macOS/D3DMetal submissions spend most of the frame waiting between submissions.
 
 **Not yet:**
-- Playable speed. The goal is 15 fps on the Series X profile at the game's own setting (2560x1440 render, upscaled to 3840x2160), with the same picture; smaller render sizes come after that. The first step is about 6 fps, by running our CPU work and the GPU side by side instead of one after the other.
+- Broad native-Metal coverage and Series X speed. `GPU=metal` reaches ~25–27+ fps steady-state on Series S at 1280×720 (M5 Pro 64 GB), but higher-resolution Series X profiles (1440p→4K), long open-world driving runs, and lower-memory Macs still need benchmarking; upstream's default D3DMetal path remains ~2–5 fps.
 - Some runs fall into a slow state partway through: about a third of the runs at the prison and at the boat (25 of 84 on 28 November; about 2.2 fps in the prison's first minute). Each GPU submission then waits 3 to 4 times longer inside macOS's GPU submit call while the GPU itself is mostly idle. Slow runs show one sign: macOS takes several gigabytes of the game's GPU memory out of wired memory (3 to 13 GB, against under 1 GB in most fast runs). Kernel call stacks of a slow run show the GPU driver, inside the submit call, first freeing wired memory and then wiring what the submission needs; a fast run almost never does either. The driver's code shows when: if the memory a submission still needs wired is more than the room left under macOS's system-wide wiring limit, the driver first evicts other GPU memory, and in slow runs it runs out of memory it may evict (its kernel log says "FAILED To Free" 52 to 140 times in each slow run checked, never in a fast one). It is not general memory pressure: giving up 6.5 GB of the game's other memory didn't prevent it. None of the GPU memory settings tried so far prevents it: macOS's collector of wired GPU memory off (3 of 8 runs still slow), a fixed 30 GB floor (3 of 10), that floor without the driver's own adjustment (1 of 7), and a 40 GB limit on wired GPU memory (4 of 7). Raising macOS's system-wide wiring limit, `vm.global_user_wire_limit` (about 38 GiB on a 48 GB Mac), removed this slow state in our runs: 0 of 7 boat runs, against about 40% before (M4 Pro, 48 GB). The launcher doesn't change it because it needs your password; see [Optional: the wire limit](#optional-the-wire-limit). A second, different slow state is macOS's App Nap: while the game's window is covered or not visible, macOS puts the game at low priority (3 of the same 7 runs). Turning App Nap off removed it in our test; see [Optional: App Nap](#optional-app-nap).
 - A rare crash: in about 1 run in 27 the game's own watchdog stops it, minutes into the world (1 in 64 with zero-copy buffers off). One lead: some GPU work reads game memory that isn't mapped yet, and with zero-copy buffers its wrong results land in game memory instead of being thrown away (about 20 MB a frame in the prison cell). Not proven. Since the launcher turned on the null page (`NULL_PAGE=1`), none of those writes land any more at the prison or the boat; `WITHHELD_COPIES=1` (off, no speed cost) stays as a net for other scenes. A second lead has a fix since 29 November, from gdkrt for macOS ([#434](https://github.com/pragyaangaur/gdkrt-macOS/pull/434)): work queued earlier now runs before a later wait in the same queue is checked, so the game can no longer wait forever at a barrier between two GPU queues, as 14 of our 21 crash logs show. Whether the crash is gone will take many more runs.
 - In free roam some objects flicker black for one frame. The launcher fixes the main cause: a texture slot the game rewrites keeps its old texture until the new one is ready. It is not yet checked by eye in free roam. The launcher also keeps short button taps and lets the world run closer to real time; neither is tried in play yet.
@@ -46,20 +59,21 @@ Recent changes: [WHATS-NEW.md](WHATS-NEW.md).
 
 | Part | What it does | Status |
 |---|---|---|
-| Loader | gdkrt's PE loader maps the game's Xbox Series executable into a Windows x64 process under Wine, which runs on Apple Silicon through Rosetta 2 | ✅ |
-| Console runtime | gdkrt's HLE layer stands in for the console's system libraries (`xgameruntime`, `d3d12_xs`) | ✅ |
-| GPU layer | Turns the console's D3D12 calls, descriptors and command lists into PC D3D12, which Apple's D3DMetal runs on Metal | ✅ world, sunlight, shadows, reflections · 🟡 ray tracing off by default |
-| Shader recompiler | Recompiles the console GPU's RDNA 2 shaders to HLSL and DXIL; D3DMetal turns DXIL into Metal | ✅ all 69 shader checks pass on Metal |
-| Textures | Detiles the console's tiled textures for the Mac GPU | ✅ |
-| Speed | | 🟡 2 fps driving, 2.8–3.4 in the prison cell, up to 5.1 in cutscenes (7.5 on the Series S profile at 720p; M4 Pro); the goal is 15 fps on the Series X profile |
+| Loader | gdkrt's PE loader maps the game's Xbox Series executable into a Windows x64 process under Wine (Rosetta 2), translating `CLZERO` clear loops and SSE4a `insertq` to native code at load | ✅ |
+| Console runtime | gdkrt's HLE layer stands in for the console's system libraries (`xgameruntime`, `d3d12_xs`, `xmem` physical heaps) | ✅ |
+| GPU layer | Native Metal backend (`GPU=metal`) through Wine unix-call bridge (`gdkrt_metal.so`/`.dll`) bypassing D3DMetal, plus upstream's PC D3D12/D3DMetal fallback | ✅ world, sunlight, shadows, reflections · 🟡 ray tracing off by default |
+| Shader recompiler | Recompiles RDNA 2 shaders to HLSL/DXIL with serialized RTS0 root signatures and wave64 lockstep lowering; converted directly by Apple's `libmetalirconverter` under `GPU=metal` | ✅ 374 shader tests + 53/53 Wine Metal GPU tests pass (0 skipped) |
+| Textures | Detiles the console's tiled textures in parallel row bands for Metal private textures | ✅ |
+| Speed | | ✅ **27.35 fps** Mission 1 steady-state (`GPU=metal`, M5 Pro 64 GB, Series S 720p) · 🟡 2–5.1 fps on upstream D3DMetal (M4 Pro) |
 
-Tests: `cargo test --workspace` runs the loader, HLE and shader tests; [docs/macos.md](docs/macos.md) has the results under Wine.
+Tests: `cargo test --workspace` runs the native loader, formats, HLE, GPU, policy (`xtask`) and shader tests (`949 passed, 0 failed` across modified crates); Wine Metal GPU tests (`gdkrt-gpu` `metal::`) pass `53/53` with `0` skipped on Apple Silicon. [docs/macos.md](docs/macos.md) has the upstream Wine test details.
 
 ## Tested on
 
 | Mac | Memory | Speed | Note | When (UTC) | Build |
 |---|---|---|---|---|---|
-| MacBook Pro M4 Pro | 48 GB | 3.2–3.3 fps prison, 5.1 boat opening cutscene (Series X); 4.2–4.3 game opening and 3.7–4.3 prison on Series S at 1280x720; 2.0 driving the boat at 1080p (27 Nov) | Our test Mac | 29 Nov 18:57 | [44958bc](https://github.com/halfwave50/gdkrt-macOS-halfwave50/commit/44958bc10f0a) |
+| **MacBook Pro M5 Pro** | **64 GB** | **27.35 fps Mission 1 steady-state** (`36.6 ms/frame`, `26.5 ms GPU`, `2.4 ms upload`, `0.22 ms present`, `gpu_errors=0`); 29–30 fps menus/loading (Series S, 1280×720, `GPU=metal`) | This fork's native Metal backend (`macOS 27.2.1`, GPTK4 `libmetalirconverter`, warm cache) | 1 Dec 04:33 | [`f27c246`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/f27c2469348f9cebbb4f264c0c6781491697d156) |
+| MacBook Pro M4 Pro | 48 GB | 3.2–3.3 fps prison, 5.1 boat opening cutscene (Series X); 4.2–4.3 game opening and 3.7–4.3 prison on Series S at 1280x720; 2.0 driving the boat at 1080p (27 Nov) | Upstream Halfwave test Mac (D3DMetal) | 29 Nov 18:57 | [44958bc](https://github.com/halfwave50/gdkrt-macOS-halfwave50/commit/44958bc10f0a) |
 | MacBook Pro M5 Pro | 24 GB | 4.1 fps prison cell (243 ms median; 4K output, scale 0.5, render targets sized by the scale, `ALIAS_BUFFERS=0`); 3.9 fps (259 ms) on f230de6 | "the new code is about 6% faster in the cell"; six switches on top gave nothing ([1](https://github.com/pragyaangaur/gdkrt-macOS/issues/455#issuecomment-7206500809), [2](https://github.com/halfwave50/gdkrt-macOS-halfwave50/issues/1#issuecomment-7231869693), [3](https://github.com/halfwave50/gdkrt-macOS-halfwave50/issues/1#issuecomment-7237639152)) | 28 Nov 10:03 | main-mac 5493962 + local patch |
 | MacBook Air M5 | 16 GB | 1.9 fps at the start (Series S), slowing to 0.25 fps over a 20-minute run | "The best result I've seen on my 16 GB M5 MacBook Air" ([report](https://github.com/pragyaangaur/gdkrt-macOS/issues/455)) | 27 Nov 01:24 | 8616bd6 + memory marks (#456) |
 | MacBook Pro M2 Pro | 32 GB | 1.3 fps prison cell (2.7 fps at 1080p); 1.4 fps prologue yard (0.7 upstream) | "The picture is very close to your screenshot"; no world stall in 10 runs ([1](https://github.com/halfwave50/gdkrt-macOS-halfwave50/issues/1#issuecomment-7207381523), [2](https://github.com/halfwave50/gdkrt-macOS-halfwave50/issues/1#issuecomment-7208668352)) | 27 Nov 03:03 | main-mac + upstream #445 |
@@ -94,7 +108,8 @@ Public the title efforts for Apple Silicon that we know of. Each status is that 
 | [64bitMango/gdkrt-macOS](https://github.com/64bitMango/gdkrt-macOS) | gdkrt + Wine + D3DMetal | A fork of gdkrt for macOS with more speed work; not playable yet | About 201–209 ms a frame (4.8–5 fps) on an M5 Pro, Series S profile with the PC upscaler |
 | [Native-Gdkrt-macOS](https://github.com/LakshanSivakumar/Native-Gdkrt-macOS) | Native: no Wine, straight to Metal | Menus at 30 fps natively; the prologue runs into the world without crashing; the world reaches the window but far too dark, with broken geometry | About 1 fps in the world, 1 to 3 in its progress table (Mac not named) |
 | [MetVL](https://github.com/cloverfield11/MetVL) | Native: gdkrt's loader under Rosetta 2, own Metal window | The game's code runs and presents frames; Direct3D 12 to Metal translation not started yet | None reported for the world |
-| Halfwave (this project) | gdkrt + Wine + D3DMetal | Player control, lit world, saves load | About 2 fps driving, 2.8–3.4 fps in the prison cell and up to 5.1 in cutscenes on an M4 Pro, 48 GB (more in "Tested on") |
+| [Halfwave (upstream)](https://github.com/halfwave50/gdkrt-macOS-halfwave50) | gdkrt + Wine + D3DMetal | Player control, lit world, saves load | About 2 fps driving, 2.8–3.4 fps in the prison cell and up to 5.1 in cutscenes on an M4 Pro, 48 GB (more in "Tested on") |
+| **This fork (`0xjohnnydev/gdkrt-macOS-halfwave50`)** | gdkrt + Wine + native Metal unix-call bridge (`GPU=metal`) | Fork of Halfwave; Mission 1 gameplay & saves load cleanly with zero GPU errors | **27.35 fps** Mission 1 steady-state (`36.6 ms`, `26.5 ms GPU`) on an M5 Pro, 64 GB (Series S, 1280×720) |
 
 Know another one? Tell us in [issue #1](https://github.com/halfwave50/gdkrt-macOS-halfwave50/issues/1).
 
@@ -108,7 +123,7 @@ You need:
 
 1. Get the code:
    ```bash
-   git clone https://github.com/halfwave50/gdkrt-macOS-halfwave50.git
+   git clone https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50.git
    cd gdkrt-macOS-halfwave50
    ```
 2. Download Apple's **Game Porting Toolkit**, version 4.0 beta 3 or newer, from [Apple's developer downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit). A free Apple account works. Leave the `.dmg` in Downloads, unopened.
@@ -118,10 +133,25 @@ You need:
    ```
    The first run takes about an hour. If it stops, fix what it says and run it again.
 4. Point `game_dir` in `gdkrt.toml` at your game folder. Keep the game's folder layout as it is (`pack/<name>/<name>.rpf`); don't flatten or symlink it.
-5. Start the game with our settings:
+5. Start the game with upstream D3DMetal settings:
    ```bash
    tools/macos/play-main-mac.sh <the game's executable>
    ```
+   Or build and enable this fork's **native Metal backend (`GPU=metal`)**:
+   ```bash
+   # Build gdkrt_metal.so (macOS arm64 unix lib) and gdkrt_metal.dll (PE stub)
+   sh tools/macos/metal-bridge.sh target/metal <path-to-x86_64-w64-mingw32-clang>
+
+   # Launch with native Metal, load-time CLZERO/SSE4a translation, and Apple's libmetalirconverter
+   GPU=metal \
+   METAL_DLL="Z:$(pwd | tr '/' '\\')\\target\\metal\\x86_64-windows\\gdkrt_metal.dll" \
+   WINEDLLPATH="$(pwd)/target/metal:${WINEDLLPATH:-}" \
+   MSC_LIB="<path-to>/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+   NATIVE_CLEAR_LOOPS=1 NATIVE_SSE4A=1 \
+   tools/macos/play-main-mac.sh <the game's executable> --console series-s
+   ```
+   Set `METAL_FPS_OVERLAY=0` to hide the top-left FPS HUD pill, or `METAL_NO_CACHE=1` to bypass the on-disk Metal IR / binary archive cache.
+
    For controllers, rerun `./setup.sh` on older installs to add SDL2 support, then reconnect the pad and restart the game. No controller? The keyboard drives a stand-in pad; the keys and controller details are under "Controls" in [docs/macos.md](docs/macos.md#controls).
 
 ### Optional: the wire limit
@@ -164,7 +194,19 @@ Two signs tell the two causes apart. Run these right after a slow run. Type `/us
 
 [docs/macos.md](docs/macos.md) explains every Mac fix and problem in detail.
 
-## Main fixes
+## Fork additions (`GPU=metal`)
+
+| Area | Change | Commit |
+|---|---|---|
+| CPU traps (`CLZERO`, `insertq`) | Translates the title's `CLZERO` clear loops and SSE4a `insertq` instructions to native x64/SSE2 at load (`NATIVE_CLEAR_LOOPS=1`, `NATIVE_SSE4A=1`) | [`e7a288c`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/e7a288c) |
+| Linked shader cache | Caches linked mesh+pixel shader translations on disk alongside single-stage entries | [`9c7c97a`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/9c7c97a) |
+| Parallel texture detiling | Adds row-band detiling helpers to `gdkrt-formats` for dirty-page partial uploads and rayon-parallel large frames | [`c3d31e5`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/c3d31e5) |
+| Shader compiler for Metal | Serialized RTS0 root signatures, device-coherent views, and wave64 lockstep lowering (`emit::root`, `emit::lockstep`) | [`575d759`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/575d759) |
+| Wine unix-call Metal bridge | Objective-C / MinGW bridge (`tools/macos/metal-bridge.sh`) driving Metal directly with `MTLResidencySet`, shared heaps, binary archive caching, and FPS HUD overlay | [`5a27270`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/5a27270) |
+| Shared root-signature layout | Extracts backend-agnostic root-signature layout builder shared by D3D12 and Metal | [`37db9f0`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/37db9f0) |
+| Native Metal GPU backend | Full opt-in `GPU=metal` backend: zero-copy memory/physical-section heaps, page table, descriptor mirroring, command recording/submission, textures/depth twins, and pipelines | [`f27c246`](https://github.com/0xjohnnydev/gdkrt-macOS-halfwave50/commit/f27c246) |
+
+## Upstream Halfwave fixes
 
 | Problem | Fix | Commit |
 |---|---|---|
@@ -192,7 +234,8 @@ Merged into [gdkrt for macOS](https://github.com/pragyaangaur/gdkrt-macOS): the 
 
 ## Credits and licence
 
-This builds on:
+This fork builds on:
+- [Halfwave (`halfwave50/gdkrt-macOS-halfwave50`)](https://github.com/halfwave50/gdkrt-macOS-halfwave50) — the upstream macOS repository this fork is based on (`main-mac` @ `a8aecd4`)
 - [gdkrt](https://github.com/Marvisak/gdkrt) by Marvisak
 - [gdkrt for macOS](https://github.com/pragyaangaur/gdkrt-macOS) by pragyaangaur and its contributors. Its own README has more on how it works, testing and debugging switches.
 - The forks by hyphennn, Belobug, DexNom, myokex, avatarmanz, 64bitMango, darkworldhm, trustno1-coder and paveledits (ScarlettMac)
