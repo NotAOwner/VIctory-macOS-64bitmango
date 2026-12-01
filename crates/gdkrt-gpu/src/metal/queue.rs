@@ -237,17 +237,18 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
-    if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
+    let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
+    if needs_refit {
         flush_submits();
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h);
+        m.present(frame, size, tex_h, ov_h, true);
         return;
     }
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        while *pending >= 1 {
+        while *pending >= 2 {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         *pending += 1;
@@ -504,6 +505,9 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    // Pay completed GPU work first so `finish_downloads()` / `texback` writes
+    // are visible to `sync_heaps()` and `upload_viewed()` on this same frame.
+    complete();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
@@ -511,7 +515,6 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // index them run (as the D3D12 path syncs before each submission).
     crate::descriptor::sync_heaps();
     upload_viewed();
-    complete();
     let mut s = state();
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
@@ -535,7 +538,12 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
+/// Serializes `upload_viewed()` so a concurrent `execute()` thread waits until
+/// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
+static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
 fn upload_viewed() {
+    let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::frame::current();
     let full = {
         let mut s = state();
@@ -624,8 +632,9 @@ fn workers() {
                                 unreachable!()
                             };
                             let up = stream.sealed();
-                            let mut combined = Vec::with_capacity(up.len() + words.len());
+                            let mut combined = Vec::with_capacity(up.len() + 1 + words.len());
                             combined.extend_from_slice(up);
+                            combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
@@ -761,7 +770,7 @@ fn workers() {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h);
+                        m.present(frame, size, tex_h, ov_h, false);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());

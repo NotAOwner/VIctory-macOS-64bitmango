@@ -820,10 +820,12 @@ pub(crate) fn record_metal(
             let info = target.layout.mips.get(mip as usize)?;
             let pitch = (u64::from(info.width) * element).next_multiple_of(256);
             let rows = info.height;
+            let depth = info.depth.max(1);
             let image = pitch.checked_mul(u64::from(rows))?;
+            let volume = image.checked_mul(u64::from(depth))?;
             let offset = total.next_multiple_of(256);
-            total = offset.checked_add(image)?;
-            subs.push(Sub { offset, pitch: u32::try_from(pitch).ok()?, rows, depth: 1 });
+            total = offset.checked_add(volume)?;
+            subs.push(Sub { offset, pitch: u32::try_from(pitch).ok()?, rows, depth });
         }
     }
     let bytes = usize::try_from(total).ok().filter(|&b| b > 0)?;
@@ -846,7 +848,7 @@ pub(crate) fn record_metal(
             let mip_w = (t.width >> mip).max(1);
             let mip_h = (t.height >> mip).max(1);
             let image = u64::from(s.pitch) * u64::from(s.rows);
-            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, 1], buf_handle, s.offset, u64::from(s.pitch), image);
+            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, s.depth], buf_handle, s.offset, u64::from(s.pitch), image);
         }
     }
     count(RECORDED, 1);

@@ -707,7 +707,7 @@ static NTSTATUS release_handle(void *p)
         object = nil;
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
-            if ((atomic_fetch_add(&heap_releases, 1) & 255) == 255)
+            if ((atomic_fetch_add(&heap_releases, 1) & 63) == 63)
                 prune_empty_tex_heaps();
         }
     }
@@ -924,6 +924,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
+                    if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
                     ir_cache[key] = @[library, entry, reflected ?: @""];
                     os_unfair_lock_unlock(&ir_cache_lock);
                 }
@@ -1008,6 +1009,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
+        if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
         ir_cache[key] = @[library, entry, reflected ?: @""];
         os_unfair_lock_unlock(&ir_cache_lock);
         if (file_path) {
@@ -1084,6 +1086,7 @@ static void on_big_stack(void (^body)(void))
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 16 << 20);
     if (pthread_create(&thread, &attr, run_block, (__bridge void *)body) == 0) pthread_join(thread, NULL);
+    pthread_attr_destroy(&attr);
 }
 
 // 6: a compute pipeline from a DXIL container that carries its root
@@ -1556,39 +1559,38 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
     return mode < 4 ? made[mode] : nil;
 }
 
-static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes)
+// Serial-ring pool of private scratch MTLBuffers (never overwritten while in-flight on GPU).
+static id<MTLBuffer> acquire_private_scratch(
+    __strong id<MTLBuffer> *ring, u64 *serials, int cap_slots,
+    u64 bytes, u64 done_serial, int *out_slot)
 {
-    static id<MTLBuffer> buf;
-    static u64 cap;
-    if (bytes <= cap && buf) return buf;
+    *out_slot = -1;
+    for (int i = 0; i < cap_slots; i++) {
+        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes) {
+            *out_slot = i;
+            return ring[i];
+        }
+    }
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
-    id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    id<MTLBuffer> next = [device newBufferWithLength:want
+                                             options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
-    buf = next;
-    cap = want;
-    return buf;
-}
-
-static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes)
-{
-    static id<MTLBuffer> buf;
-    static u64 cap;
-    if (bytes <= cap && buf) return buf;
-    u64 want = (bytes + 65535ull) & ~65535ull;
-    if (want < (1ull << 20)) want = 1ull << 20;
-    id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-    if (!next) return nil;
-    buf = next;
-    cap = want;
-    return buf;
+    for (int i = 0; i < cap_slots; i++) {
+        if (!ring[i] || serials[i] <= done_serial) {
+            ring[i] = next;
+            *out_slot = i;
+            break;
+        }
+    }
+    return next;
 }
 
 // Compute kernels for ClearUnorderedAccessViewUint / Float (buffers & 2D/2DArray/3D textures).
 static const char *CLEAR_UAV_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "struct ClearUavArgs { uint4 v; uint x0; uint y0; uint w; uint h; uint slices; uint channels; };\n"
+    "struct ClearUavArgs { uint4 v; uint x0; uint y0; uint w; uint h; uint slices; uint channels; uint z0; uint _pad; };\n"
     "kernel void clear_buf_u32(device uint *dst [[buffer(0)]], constant ClearUavArgs &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
     "    if (id < a.w) { uint ch = max(a.channels, 1u); dst[id] = a.v[id % ch]; }\n"
     "}\n"
@@ -1611,19 +1613,19 @@ static const char *CLEAR_UAV_SOURCE =
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<int4>(a.v), uint2(a.x0 + p.x, a.y0 + p.y), p.z);\n"
     "}\n"
     "kernel void clear_tex3d_f(texture3d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<float4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, p.z));\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<float4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z));\n"
     "}\n"
     "kernel void clear_tex3d_u(texture3d<uint, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(a.v, uint3(a.x0 + p.x, a.y0 + p.y, p.z));\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(a.v, uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z));\n"
     "}\n"
     "kernel void clear_tex3d_i(texture3d<int, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<int4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, p.z));\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<int4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z));\n"
     "}\n"
     "kernel void scale_tex3d_f(texture3d<float, access::read_write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
     "}\n";
 
-struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels; };
+struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
@@ -1826,26 +1828,42 @@ static const char *AMBIENT_SOURCE =
     "    cells[at.y * CX + at.x] = float4(sum / 25.0f, 1.0f);\n"
     "}\n"
     "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
-    "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
-    "    float3 sum = float3(0.0f);\n"
-    "    for (uint i = 0; i < CELLS; i++) sum += cells[i].xyz;\n"
+    "                         texture2d<float, access::read> sky [[texture(2)]], uint lid [[thread_index_in_threadgroup]]) {\n"
+    "    threadgroup float3 partial[256];\n"
+    "    float3 local = float3(0.0f);\n"
+    "    for (uint i = lid; i < CELLS; i += 256u) local += cells[i].xyz;\n"
+    "    partial[lid] = local;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint stride = 128u; stride > 0u; stride >>= 1u) {\n"
+    "        if (lid < stride) partial[lid] += partial[lid + stride];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    threadgroup float3 sky_partial[64];\n"
+    "    bool do_sky = (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0);\n"
+    "    if (do_sky && lid < 64u) {\n"
+    "        const uint N = 8u;\n"
+    "        uint x = lid & 7u, y = lid >> 3u;\n"
+    "        uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
+    "        sky_partial[lid] = clamp(sky.read(sp).xyz, 0.0f, 8.0f);\n"
+    "    }\n"
+    "    if (do_sky) {\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint stride = 32u; stride > 0u; stride >>= 1u) {\n"
+    "            if (lid < stride) sky_partial[lid] += sky_partial[lid + stride];\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "    }\n"
+    "    if (lid != 0u) return;\n"
     "    float4 was = cells[CELLS];\n"
-    "    float3 mean = sum / float(CELLS);\n"
+    "    float3 mean = partial[0] / float(CELLS);\n"
     "    float a = max(luma(mean), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
     "    bool jumped = s.jump > 0.0f && max(a / b, b / a) > s.jump;\n"
     "    float age = 0.001f;\n"
     "    if (was.w > 0.0f && !jumped) { age = was.w + s.dt; mean = mix(was.xyz, mean, s.follow); }\n"
     "    cells[CELLS] = float4(mean, age);\n"
     "    float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);\n"
-    "    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {\n"
-    "        float3 all = float3(0.0f);\n"
-    "        const uint N = 8u;\n"
-    "        for (uint y = 0; y < N; y++)\n"
-    "            for (uint x = 0; x < N; x++) {\n"
-    "                uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
-    "                all += clamp(sky.read(sp).xyz, 0.0f, 8.0f);\n"
-    "            }\n"
-    "        float3 dome = all / float(N * N);\n"
+    "    if (do_sky) {\n"
+    "        float3 dome = sky_partial[0] / 64.0f;\n"
     "        float m = luma(dome);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
@@ -1862,23 +1880,40 @@ static const char *AMBIENT_SOURCE =
     "}\n"
     "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
-    "                           uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= PX || at.y >= PY) return;\n"
-    "    float2 size = float2(s.width, s.height);\n"
-    "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
-    "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
+    "                           uint2 at [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n"
+    "    bool in_bounds = (at.x < PX && at.y < PY);\n"
+    "    float3 p = float3(0.0f);\n"
+    "    float r2 = 0.25f;\n"
+    "    if (in_bounds) {\n"
+    "        float2 size = float2(s.width, s.height);\n"
+    "        p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
+    "        r2 = 0.25f + 0.0025f * p.z * p.z;\n"
+    "    }\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
-    "    for (uint i = 0; i < CELLS; i++) {\n"
-    "        float4 c = cells[CELLS + 1u + i];\n"
-    "        float3 L = cells[i].xyz;\n"
-    "        float3 d = c.xyz - p;\n"
-    "        float dd = dot(d, d);\n"
-    "        float w = c.w / (dd + r2);\n"
-    "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
-    "        whole += w; toward += w * dir; light += w * L;\n"
-    "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
+    "    threadgroup float4 tpos[64];\n"
+    "    threadgroup float4 tcol[64];\n"
+    "    for (uint base = 0u; base < CELLS; base += 64u) {\n"
+    "        tpos[lid]       = cells[CELLS + 1u + base + lid];\n"
+    "        tcol[lid]       = cells[base + lid];\n"
+    "        tpos[lid + 32u] = cells[CELLS + 1u + base + lid + 32u];\n"
+    "        tcol[lid + 32u] = cells[base + lid + 32u];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (in_bounds) {\n"
+    "            for (uint j = 0u; j < 64u; j++) {\n"
+    "                float4 c = tpos[j];\n"
+    "                float3 L = tcol[j].xyz;\n"
+    "                float3 d = c.xyz - p;\n"
+    "                float dd = dot(d, d);\n"
+    "                float w = c.w / (dd + r2);\n"
+    "                float3 dir = d * rsqrt(dd + 0.25f * r2);\n"
+    "                whole += w; toward += w * dir; light += w * L;\n"
+    "                red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
+    "            }\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
+    "    if (!in_bounds) return;\n"
     "    whole = max(whole, 1e-6f); light /= whole; toward /= whole;\n"
     "    uint at0 = (at.y * PX + at.x) * 3u;\n"
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
@@ -1915,7 +1950,7 @@ static const char *AMBIENT_SOURCE =
     "                float3 v = seen(depth, p + int2(round(o)), size, s.near_z, s.tan_y) - c;\n"
     "                float vv = dot(v, v);\n"
     "                float over = dot(v, n) - 0.004f * c.z - 0.005f;\n"
-    "                shut += max(over, 0.0f) / sqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
+    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
     "            }\n"
     "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
     "        }\n"
@@ -2129,7 +2164,7 @@ static NTSTATUS submit(void *p)
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
-        u64 rect_expands = 0, rect_scratch_bytes = 0;
+        u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (l == 0) break;
@@ -2146,18 +2181,34 @@ static NTSTATUS submit(void *p)
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
+            } else if (k == K_SYNC_DEPTH && l == 6) {
+                u64 smode = w[i + 1];
+                if (smode == 0 || smode == 2 || smode == 4) {
+                    u64 sw = w[i + 4], sh = w[i + 5];
+                    u64 sbpp = (smode == 4) ? 1 : 4;
+                    u64 sbpr = ((sw * sbpp) + 255ull) & ~255ull;
+                    u64 sb = sbpr * sh;
+                    if (sb > sync_depth_max_bytes) sync_depth_max_bytes = sb;
+                }
             }
             i += l;
         }
-        id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0 ? rect_expand_scratch_buf(rect_scratch_bytes) : nil;
-        u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
-        u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
+        static u64 rect_ring_serial[16], depth_ring_serial[16];
+        static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
-        int scratch_slot = -1;
+        int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes) ? event.signaledValue : 0;
+        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
+        id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
+            ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
+            : nil;
+        id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
+            ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, 16, sync_depth_max_bytes, done_serial, &depth_slot)
+            : nil;
+        u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
+        u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
         if (indirect) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
@@ -2226,14 +2277,15 @@ static NTSTATUS submit(void *p)
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
                 u64 k = indirect_seen++, records = o[4];
-                if (!records) break;
+                if (!records) { rect_expanded_next = 0; break; }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        // Batch all consecutive kind-2 K_INDIRECTs up to the next barrier/non-compute command.
+                        // Batch strictly consecutive kind-2 K_INDIRECTs (stop at K_DISPATCH
+                        // so an earlier compute pass writing indirect args runs first).
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
@@ -2241,7 +2293,7 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if (skind != K_DISPATCH) {
+                            } else {
                                 break;
                             }
                             si += sl;
@@ -2276,7 +2328,7 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if (skind != K_DISPATCH) {
+                                } else {
                                     break;
                                 }
                                 si += sl;
@@ -2317,7 +2369,7 @@ static NTSTATUS submit(void *p)
                 }
                 if (!render) { ok = 0; break; }
                 off = clamped_at ? clamped_at[k] : 0;
-                if (!off || off == ~0ull) break;
+                if (!off || off == ~0ull) { rect_expanded_next = 0; break; }
                 render_dirty = 1;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
@@ -2812,20 +2864,20 @@ static NTSTATUS submit(void *p)
                         __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(0);
                         u64 bpr = ((w * 4) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sp ? sync_depth_scratch_buf(bytes) : nil;
-                        if (!scratch) break;
+                        id<MTLBuffer> ds_buf = (sp && depth_scratch && depth_scratch.length >= bytes) ? depth_scratch : nil;
+                        if (!ds_buf) break;
                         uint32_t stride = (uint32_t)(bpr / 4);
                         COMPUTE
                         if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:sp];
                         RESET_COMPUTE_CACHE();
                         [compute setTexture:sv atIndex:0];
-                        [compute setBuffer:scratch offset:0 atIndex:0];
+                        [compute setBuffer:ds_buf offset:0 atIndex:0];
                         [compute setBytes:&stride length:sizeof(stride) atIndex:1];
                         [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                         BLIT
-                        [blit copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
+                        [blit copyFromBuffer:ds_buf sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
                                   sourceSize:MTLSizeMake(w, h, 1)
                                    toTexture:dt destinationSlice:ds destinationLevel:dl
                            destinationOrigin:MTLOriginMake(0, 0, 0) options:bopt];
@@ -2833,14 +2885,17 @@ static NTSTATUS submit(void *p)
                         u64 bpp = (mode == 0) ? 2 : (mode == 2 ? 4 : 1);
                         u64 bpr = ((w * bpp) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sync_depth_scratch_buf(bytes);
-                        if (!scratch) break;
+                        id<MTLBuffer> ds_buf = (depth_scratch && depth_scratch.length >= bytes) ? depth_scratch : nil;
+                        if (!ds_buf) break;
                         BLIT
                         [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
                                  sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                                     toBuffer:scratch destinationOffset:0
+                                     toBuffer:ds_buf destinationOffset:0
                          destinationBytesPerRow:bpr destinationBytesPerImage:bytes];
-                        [blit copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
+                        // Separate write and read on the untracked scratch buffer via a fence.
+                        END_BLIT
+                        BLIT
+                        [blit copyFromBuffer:ds_buf sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
                                   sourceSize:MTLSizeMake(w, h, 1)
                                    toTexture:dt destinationSlice:ds destinationLevel:dl
                            destinationOrigin:MTLOriginMake(0, 0, 0) options:bopt];
@@ -2853,7 +2908,7 @@ static NTSTATUS submit(void *p)
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
                 static const MTLSize tgs[7] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
+                    {8, 4, 1}, {256, 1, 1}, {8, 4, 1}, {8, 4, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -2884,6 +2939,8 @@ static NTSTATUS submit(void *p)
                     .h = (uint32_t)(o[3] >> 32),
                     .slices = (uint32_t)o[4],
                     .channels = (uint32_t)(o[3] >> 32),
+                    .z0 = (uint32_t)(o[4] >> 32),
+                    ._pad = 0,
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
@@ -2919,7 +2976,10 @@ static NTSTATUS submit(void *p)
             case K_EXPAND_RECTS_INDIRECT: {
                 if (len < 9 || !render) { ok = 0; break; }
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
-                    [render setVertexBuffer:rect_scratch offset:rect_offs[rect_seen++] atIndex:6 + (o[0] & 0xffffffffu)];
+                    [render setVertexBuffer:rect_scratch
+                                     offset:rect_offs[rect_seen++]
+                            attributeStride:(o[3] & 0xffffffffu)
+                                    atIndex:6 + (o[0] & 0xffffffffu)];
                     rect_expanded_next = 1;
                 }
                 break;
@@ -2956,11 +3016,15 @@ static NTSTATUS submit(void *p)
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
+        if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
+        if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
         [commands encodeSignalEvent:event value:serial];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
+            // Keep pooled scratch, TLAB, rect-expand, and depth-sync buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
+            (void)rect_scratch;
+            (void)depth_scratch;
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
@@ -3027,7 +3091,7 @@ static void prune_empty_tex_heaps(void)
     prune_heap_pool_locked(rt_heaps, 1);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, 2);
+    prune_heap_pool_locked(buf_heaps, 1);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
@@ -3199,11 +3263,25 @@ static NTSTATUS make_buffer_view(void *p)
     struct buffer_view_args *a = p;
     @autoreleasepool {
         id<MTLBuffer> b = OBJ(a->buffer);
+        MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        switch (a->format) {
+        // Non-writable Metal pixel formats (A8, sRGB, packed 16-bit, RGB9E5):
+        // requesting ShaderWrite makes newTextureWithDescriptor return nil.
+        case 1: case 11: case 31: case 40: case 41: case 42: case 43: case 71: case 81: case 93:
+            usage = MTLTextureUsageShaderRead;
+            break;
+        default:
+            break;
+        }
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->format
                                                                                          width:a->width
                                                                                resourceOptions:b.resourceOptions
-                                                                                         usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+                                                                                         usage:usage];
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        if (!t && (usage & MTLTextureUsageShaderWrite)) {
+            d.usage = MTLTextureUsageShaderRead;
+            t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        }
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
@@ -3249,7 +3327,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    prune_heap_pool_locked(buf_heaps, 2);
+                    prune_heap_pool_locked(buf_heaps, 1);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;

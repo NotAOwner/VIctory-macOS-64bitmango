@@ -546,11 +546,18 @@ pub(crate) fn bitmap() -> Option<u64> {
     BITMAP_BUF.get_or_init(|| Ours::new(BITMAP_BYTES)).as_ref().map(|b| b.gpu)
 }
 
+/// Highest completed Metal submission serial already drained from [`BITMAP_BUF`].
+static LAST_DRAINED_SERIAL: AtomicU64 = AtomicU64::new(0);
+
 /// Drains every 64 KiB page marked in [`BITMAP_BUF`] by GPU shaders writing
 /// through the title-memory page table and notifies `crate::watch` so tracked
 /// textures and descriptor heaps over those pages refresh.
 pub(crate) fn drain_bitmap() -> u64 {
     let Some(Some(b)) = BITMAP_BUF.get() else { return 0 };
+    let done = super::metal().map_or(0, |m| m.completed());
+    if done != 0 && done == LAST_DRAINED_SERIAL.load(Ordering::Acquire) {
+        return 0;
+    }
     let n_blocks = BLOCK_COUNT.load(Ordering::Acquire).min(CAPACITY);
     if n_blocks == 0 {
         return 0;
@@ -594,6 +601,9 @@ pub(crate) fn drain_bitmap() -> u64 {
         if let Some((from, to)) = run.take() {
             crate::watch::notify_written(from, to - from);
         }
+    }
+    if done != 0 {
+        LAST_DRAINED_SERIAL.store(done, Ordering::Release);
     }
     marked
 }
@@ -645,6 +655,21 @@ pub(crate) fn unmarked(slots: usize) -> Option<Ours> {
         unsafe { marks.at.cast::<[u32; 2]>().add(i).write([gdkrt_shader::emit::VIEW_MARK_NONE, 0]) };
     }
     Some(marks)
+}
+
+/// Shared read-only `VIEW_MARKS` buffer reused across every Metal view heap
+/// (avoids allocating a separate 8–16 MiB constant "mark nothing" buffer per heap).
+pub(crate) fn shared_unmarked(slots: usize) -> Option<Arc<Ours>> {
+    static SHARED: Mutex<Option<(usize, Arc<Ours>)>> = Mutex::new(None);
+    let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cap, buf)) = guard.as_ref()
+        && *cap >= slots
+    {
+        return Some(buf.clone());
+    }
+    let buf = Arc::new(unmarked(slots)?);
+    *guard = Some((slots, buf.clone()));
+    Some(buf)
 }
 
 #[cfg(test)]

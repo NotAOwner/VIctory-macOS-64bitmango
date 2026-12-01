@@ -1029,7 +1029,7 @@ pub(crate) fn metal_raise(
     let dh = depth_view.map_or(0, |v| v.handle);
     if dh != 0 && left_out() & set::NO_GATHER == 0 {
         stream.ambient(2, 0, dh, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
-        stream.ambient(3, 0, dh, 0, [set::PX / 8, set::PY / 2, 1], &bytes);
+        stream.ambient(3, 0, dh, 0, [set::PX.div_ceil(8), set::PY.div_ceil(4), 1], &bytes);
     }
     stream.ambient(4, light_view.handle, dh, 0, [lt.width.div_ceil(8), lt.height.div_ceil(8), 1], &bytes);
     keep.push(lt);

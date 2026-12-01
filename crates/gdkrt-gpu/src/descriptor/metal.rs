@@ -115,8 +115,8 @@ pub(crate) struct MetalHeap {
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
     forgotten_epoch: AtomicU64,
-    /// A view heap's page table, view addresses and view marks.
-    memory: Option<(Arc<Table>, Ours, Ours)>,
+    /// A view heap's page table, view addresses and shared read-only view marks.
+    memory: Option<(Arc<Table>, Ours, Arc<Ours>)>,
     /// A view heap's view-stride table.
     strides: Option<Ours>,
     /// Slots currently viewing a depth/stencil texture: `(texture, unordered)`.
@@ -219,7 +219,7 @@ impl MetalHeap {
                 }
             }
             let addresses = Ours::new((entries_count * 16).next_multiple_of(1 << 16));
-            let marks = pages::unmarked(entries_count);
+            let marks = pages::shared_unmarked(entries_count);
             heap.memory = pages::table(entries, count).zip(addresses).zip(marks).map(|((t, a), m)| (t, a, m));
             if heap.memory.is_none() {
                 tracing::warn!(count, "metal: no page table for a view heap: its title memory reads read 0");
@@ -1346,7 +1346,19 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         slices = (slices / 6).max(1) * 6;
     }
     let requested = if dxgi == 0 { format::mtl::INVALID } else { format::pixel(crate::resource::pc_format(dxgi)) };
-    let format = if t.format == format::mtl::DEPTH32_FLOAT_STENCIL8 && requested == format::mtl::X32_STENCIL8 {
+    let srv_plane = if unordered {
+        0
+    } else {
+        let w = &d[4..];
+        match dimension {
+            4 => w[2],
+            5 => w[4],
+            _ => 0,
+        }
+    };
+    let format = if t.format == format::mtl::DEPTH32_FLOAT_STENCIL8
+        && (requested == format::mtl::X32_STENCIL8 || (dxgi == 0 && srv_plane == 1))
+    {
         format::mtl::X32_STENCIL8
     } else if dxgi == 0 {
         if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format }
@@ -1405,7 +1417,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
-            Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64) & 0xffff_ffff }
+            Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
         None => {
             if at + offset != 0 {
@@ -1701,7 +1713,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.null_view = view;
-            Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64) & 0xffff_ffff }
+            Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
         None => {
             if address != 0 {
@@ -1833,6 +1845,10 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     } else {
         0
     };
+    let lod_min_f = f32::from_bits(w[11]);
+    let lod_min = if lod_min_f.is_finite() { lod_min_f.max(0.0) } else { 0.0 };
+    let lod_max_f = f32::from_bits(w[12]);
+    let lod_max = if lod_max_f.is_finite() { lod_max_f.max(lod_min) } else { f32::MAX };
     SamplerArgs {
         min: if anisotropic { 1 } else { linear(4) },
         mag: if anisotropic { 1 } else { linear(2) },
@@ -1843,8 +1859,8 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         w: address(w[3]),
         compare: if comparison { crate::pipeline::metal::compare(windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(w[6] as i32)) } else { 0 },
         anisotropy: if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 },
-        lod_min: u64::from(w[11]),
-        lod_max: u64::from(w[12]),
+        lod_min: u64::from(lod_min.to_bits()),
+        lod_max: u64::from(lod_max.to_bits()),
         border,
         normalized: 1,
         ..Default::default()
@@ -2350,5 +2366,27 @@ mod tests {
         // Anisotropic.
         let a = sampler_args(&[0x55, 1, 1, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!((a.min, a.mag, a.anisotropy), (1, 1, 8));
+        // Negative MinLOD and inverted MaxLOD clamp to Metal's valid range.
+        let clamped = sampler_args(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, (-10.0f32).to_bits(), (-5.0f32).to_bits()]);
+        assert_eq!(f32::from_bits(clamped.lod_min as u32), 0.0);
+        assert_eq!(f32::from_bits(clamped.lod_max as u32), 0.0);
+        let inverted = sampler_args(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 4.0f32.to_bits(), 2.0f32.to_bits()]);
+        assert_eq!(f32::from_bits(inverted.lod_min as u32), 4.0);
+        assert_eq!(f32::from_bits(inverted.lod_max as u32), 4.0);
+    }
+
+    #[test]
+    fn read_only_typed_buffer_views_succeed_on_metal() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED read_only_typed_buffer_views_succeed_on_metal: no Metal bridge");
+            return;
+        };
+        let b = m.new_buffer(65536).expect("shared buffer");
+        for (fmt, bpp) in [(crate::metal::format::mtl::RGBA8_UNORM_SRGB, 4u64), (crate::metal::format::mtl::RGB9E5_FLOAT, 4u64)] {
+            let v = m.buffer_view(b.handle, 0, 16, fmt, bpp).expect("read-only typed buffer view");
+            assert_ne!(v.resource_id, 0);
+            m.release(v.handle);
+        }
+        m.release(b.handle);
     }
 }

@@ -257,7 +257,7 @@ impl Shader {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
                                 && gdkrt_shader::emit::mesh_outputs(&t.host.dxil)
-                                    .is_some_and(|o| o.bytes() > link_mesh_over()))
+                                    .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
                     });
                     if !keep {
                         *container = Vec::new();
@@ -547,8 +547,17 @@ pub(crate) fn translate_linked(
         options,
         merge_mesh_rows(),
         || {
-            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            let load = |s: &Shader| {
+                let mut c = s.container.lock().unwrap_or_else(|e| e.into_inner());
+                if c.is_empty()
+                    && let (Some(full), Some(dir)) = (s.spilled.get(), SPILL_DIR.get())
+                {
+                    *c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+                }
+                c.clone()
+            };
+            let mesh_bytes = load(ms);
+            let pixel_bytes = ps.map(load);
             (mesh_bytes, pixel_bytes)
         },
     );

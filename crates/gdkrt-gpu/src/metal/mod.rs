@@ -411,6 +411,8 @@ const TRIES: u32 = 20;
 /// Every title frame's time (present to present), for the frame line.
 static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAYER_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_WINDOW_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 
 impl Metal {
     /// Whether the window's Metal layer has already been attached.
@@ -418,15 +420,45 @@ impl Metal {
         HAS_LAYER.load(Ordering::Acquire)
     }
 
+    /// True when the attached window moved or resized since the last refit
+    /// (cheap Win32 query; avoids periodic synchronous AppKit `on_main_thread`
+    /// stalls every `REFIT` frames when the window is stationary).
+    pub(crate) fn window_changed(&self) -> bool {
+        let hwnd = LAYER_HWND.load(Ordering::Acquire);
+        if hwnd == 0 {
+            return true;
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: `hwnd` is the live window handle recorded in `find_layer`.
+        let ok = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void),
+                &mut rect,
+            )
+        }
+        .is_ok();
+        if !ok {
+            return false;
+        }
+        let cur = [rect.left, rect.top, rect.right, rect.bottom];
+        let mut last = LAST_WINDOW_RECT.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == Some(cur) {
+            false
+        } else {
+            *last = Some(cur);
+            true
+        }
+    }
+
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in gdkrt's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
@@ -495,6 +527,13 @@ impl Metal {
         }
         tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
         p.window = Some(hwnd.0 as usize);
+        LAYER_HWND.store(hwnd.0 as usize, Ordering::Release);
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: `hwnd` is the window we just attached to.
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            *LAST_WINDOW_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some([rect.left, rect.top, rect.right, rect.bottom]);
+        }
         true
     }
 }

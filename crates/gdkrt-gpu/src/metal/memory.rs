@@ -1241,7 +1241,9 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
     {
         let end = at.saturating_add(len.max(1));
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        let gone: Vec<(usize, usize)> = spans.range(..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
+        let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
+        let lo = at.saturating_sub(max_len);
+        let gone: Vec<(usize, usize)> = spans.range((lo, 0)..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
         for key in gone {
             if let Some(w) = spans.remove(&key) {
                 removed.any_unmapped = true;

@@ -35,6 +35,7 @@ d TIME_STEP_MAX 0.25;     d DESCRIPTOR_AS_DATA 1
 d PAD_REARM 1;            d PAD_RUMBLE 0
 d SLOT_STEPS batch;       d QUAD_SWAP 1
 d VETTED_PAGES 1;         d WATCH_RUNS 1
+d VIEW_INLINE all
 # Presses Enter on the first screens (20, 30 and 40 s in). Set KEYS= to turn it off.
 d KEYS 20:Enter,30:Enter,40:Enter
 # Series S profile (--console series-s): show the world's plane, with the subtitles drawn over it.

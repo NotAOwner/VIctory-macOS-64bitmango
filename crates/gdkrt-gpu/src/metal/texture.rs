@@ -668,8 +668,12 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 "metal: texture remade"
             );
         }
-        // Heap slots made from it may still name it: kept.
-        REMADE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+        // Target heap slots do not hold `Arc<MetalTexture>`, so keep remade
+        // targets alive; non-target textures are already pinned per slot in
+        // `MetalHeap::slot_locks` and can be dropped safely.
+        if old.target {
+            REMADE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+        }
     } else if !t.target {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
@@ -818,11 +822,11 @@ pub(crate) fn note_target(t: &MetalTexture) {
 }
 
 /// Standard pooled staging chunk size (8 MiB) and maximum chunks retained
-/// in the free pool (256 MiB across parallel detile workers). Chunks are
+/// in the free pool (64 MiB across parallel detile workers). Chunks are
 /// suballocated from Metal's shared `buf_heaps` (`make_buffer`), avoiding
 /// per-upload `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
 const CHUNK_BYTES: usize = 8 << 20;
-const MAX_POOLED_CHUNKS: usize = 32;
+const MAX_POOLED_CHUNKS: usize = 8;
 
 struct RawChunk {
     at: *mut u8,

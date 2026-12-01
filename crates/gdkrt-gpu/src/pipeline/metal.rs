@@ -90,8 +90,13 @@ fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<(Vec<VertexInput
         }
         let format = format::vertex(e.Format.0 as u32)?;
         let bytes = crate::resource::element(e.Format.0 as u32)?.0;
-        // D3D12_APPEND_ALIGNED_ELEMENT: after the slot's last element.
-        let offset = if e.AlignedByteOffset == u32::MAX { ends[slot] } else { u64::from(e.AlignedByteOffset) };
+        // D3D12_APPEND_ALIGNED_ELEMENT: after the slot's last element, aligned up to 4 bytes.
+        let align = bytes.clamp(1, 4);
+        let offset = if e.AlignedByteOffset == u32::MAX {
+            ends[slot].next_multiple_of(align)
+        } else {
+            u64::from(e.AlignedByteOffset)
+        };
         ends[slot] = offset + bytes;
         // SAFETY: the element's name points into the state's own strings.
         let semantic = unsafe { e.SemanticName.to_string() }.ok()?;
@@ -288,12 +293,26 @@ impl MetalPipeline {
         // Mesh outputs over Metal's 32 KiB: translated again together with
         // the pixel shader, as the D3D12 path does.
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
-            && let Some(bytes) = gdkrt_shader::emit::mesh_outputs(&ms.translated()?.host.dxil).map(|o| o.bytes())
+            && let Some(bytes) = gdkrt_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)
+                .map(|o| o.bytes().max(o.metal_bytes()))
             && bytes > super::link_mesh_over()
             && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
         {
             stages = vec![(ms, Visibility::Mesh)];
             stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+        }
+        if mesh.is_some()
+            && super::refuse_over_limit_mesh()
+            && let Some(o) = gdkrt_shader::emit::mesh_outputs(&stages[0].0.translated()?.host.dxil)
+            && o.metal_bytes() > gdkrt_shader::emit::METAL_MESH_OUTPUT_BYTES
+        {
+            tracing::warn!(
+                mesh = %stages[0].0.hash,
+                bytes = o.bytes(),
+                metal_bytes = o.metal_bytes(),
+                "metal: refusing mesh pipeline still over Metal's 32 KiB limit after linking"
+            );
+            return refuse(2, "mesh outputs over 32 KiB", shaders);
         }
         let host: Vec<(&gdkrt_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
@@ -448,5 +467,34 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    #[test]
+    fn append_aligned_vertex_elements_align_to_four_bytes() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let name = c"TEXCOORD";
+        let desc = [
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT(61), // R8_UNORM (1 byte)
+                InputSlot: 0,
+                AlignedByteOffset: u32::MAX,
+                ..Default::default()
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+                SemanticIndex: 1,
+                Format: DXGI_FORMAT(41), // R32_FLOAT (4 bytes)
+                InputSlot: 0,
+                AlignedByteOffset: u32::MAX,
+                ..Default::default()
+            },
+        ];
+        let (inputs, slots, _) = vertex_inputs(&desc).expect("vertex inputs");
+        assert_eq!(slots, 1);
+        assert_eq!(inputs[0].offset, 0);
+        assert_eq!(inputs[1].offset, 4);
     }
 }

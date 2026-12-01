@@ -44,10 +44,13 @@ use gdkrt_shader::native::RootType;
 /// written by the title between recording and submission are seen.
 pub(crate) struct RectExpand {
     src_va: u64,
+    src_size: usize,
     dst_ptr: *mut u8,
     rects: usize,
     stride: usize,
     elements: Vec<(u32, u32)>,
+    /// Optional `(index_va, wide_32bit, base_vertex)` for indexed rectangle draws.
+    indexed: Option<(u64, bool, i32)>,
     handle: Handle,
 }
 
@@ -199,7 +202,33 @@ impl Segment {
                 continue;
             }
             let mut src = vec![0u8; in_bytes];
-            if crate::host::read_into(r.src_va as *const u8, &mut src) {
+            let ok = if let Some((idx_va, wide, base)) = r.indexed {
+                let count = r.rects.saturating_mul(3);
+                let idx_stride = if wide { 4 } else { 2 };
+                let mut raw_idx = vec![0u8; count.saturating_mul(idx_stride)];
+                if crate::host::read_into(idx_va as *const u8, &mut raw_idx) {
+                    let max_vtx = if r.stride > 0 { r.src_size / r.stride } else { 0 };
+                    for i in 0..count {
+                        let raw = if wide {
+                            u32::from_le_bytes(raw_idx[i * 4..i * 4 + 4].try_into().unwrap()) as i64
+                        } else {
+                            u16::from_le_bytes(raw_idx[i * 2..i * 2 + 2].try_into().unwrap()) as i64
+                        };
+                        let vtx = raw + i64::from(base);
+                        if vtx >= 0 && (max_vtx == 0 || (vtx as usize) < max_vtx) {
+                            let va = r.src_va.wrapping_add((vtx as u64).wrapping_mul(r.stride as u64));
+                            let dst_slice = &mut src[i * r.stride..(i + 1) * r.stride];
+                            let _ = crate::host::read_into(va as *const u8, dst_slice);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                crate::host::read_into(r.src_va as *const u8, &mut src)
+            };
+            if ok {
                 // SAFETY: `dst_ptr` points to a shared Metal buffer of at least `out_bytes`.
                 let dst = unsafe { std::slice::from_raw_parts_mut(r.dst_ptr, out_bytes) };
                 crate::primitive::expand_rects(&src, dst, r.stride, &r.elements);
@@ -348,6 +377,13 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
     }
 }
 
+fn new_recording() -> Recording {
+    Recording {
+        blend: [1.0; 4],
+        ..Default::default()
+    }
+}
+
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
 /// `memory::translate`, so skips `collecting_into` and timing overhead).
 #[inline]
@@ -355,7 +391,7 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
+    let r = r.get_or_insert_with(new_recording);
     f(&mut *r);
 }
 
@@ -365,7 +401,7 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
+    let r = r.get_or_insert_with(new_recording);
     let epoch = crate::metal::memory::move_epoch();
     if r.current.move_epoch == 0 {
         r.current.move_epoch = epoch;
@@ -550,20 +586,54 @@ impl Recording {
         if self.pending_clears.is_empty() {
             return;
         }
-        if !self.pending_clears.iter().any(|c| c.resource == resource) {
+        let handle = crate::metal::texture::texture(resource).map(|t| t.handle);
+        let matches = |c: &PendingClear| c.resource == resource || handle.is_some_and(|h| c.tex.handle == h);
+        if !self.pending_clears.iter().any(&matches) {
             return;
         }
         self.end_pass();
         let mut keep = Vec::new();
         let pending = std::mem::take(&mut self.pending_clears);
         for c in pending {
-            if c.resource == resource {
+            if matches(&c) {
                 self.emit_clear(c);
             } else {
                 keep.push(c);
             }
         }
         self.pending_clears = keep;
+    }
+
+    fn flush_clears_for_handle(&mut self, handle: Handle) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        if !self.pending_clears.iter().any(|c| c.tex.handle == handle) {
+            return;
+        }
+        self.end_pass();
+        let mut keep = Vec::new();
+        let pending = std::mem::take(&mut self.pending_clears);
+        for c in pending {
+            if c.tex.handle == handle {
+                self.emit_clear(c);
+            } else {
+                keep.push(c);
+            }
+        }
+        self.pending_clears = keep;
+    }
+
+    fn open_pass_uses_handle(&self, handle: Handle) -> bool {
+        self.pass.is_some()
+            && (self
+                .colors
+                .iter()
+                .flatten()
+                .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == handle))
+                || self
+                    .depth
+                    .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -1099,6 +1169,19 @@ impl Recording {
         if layers == u32::MAX || layers == 0 {
             layers = 1;
         }
+        // Pre-validate layered slice-offset views so `layers` is finalized
+        // before any attachment consumes a pending clear or creates a layered view.
+        if layers > 1 {
+            let color_ok = color_meta.iter().flatten().all(|(a, t, _, vf)| {
+                a.slice == 0 || t.view((*vf, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)).is_some()
+            });
+            let depth_ok = depth.as_ref().is_none_or(|(a, t, vf, _)| {
+                a.slice == 0 || t.view((*vf, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)).is_some()
+            });
+            if !color_ok || !depth_ok {
+                layers = 1;
+            }
+        }
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
             let (a, clear_color) = match entry {
@@ -1118,13 +1201,11 @@ impl Recording {
                         a.load = 1;
                         cval = c.color;
                     }
-                    if layers > 1 && a.slice > 0 {
-                        if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
-                            a.texture = v.handle;
-                            a.slice = 0;
-                        } else {
-                            layers = 1;
-                        }
+                    if layers > 1 && a.slice > 0
+                        && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
+                    {
+                        a.texture = v.handle;
+                        a.slice = 0;
                     }
                     self.current.keep.push(t);
                     (a, cval)
@@ -1157,13 +1238,11 @@ impl Recording {
                     sval = c.sval;
                 }
             }
-            if layers > 1 && a.slice > 0 {
-                if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
-                    a.texture = v.handle;
-                    a.slice = 0;
-                } else {
-                    layers = 1;
-                }
+            if layers > 1 && a.slice > 0
+                && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
+            {
+                a.texture = v.handle;
+                a.slice = 0;
             }
             self.current.keep.push(t);
             let d = Attachment { load: d_load, ..a };
@@ -1203,10 +1282,13 @@ impl Recording {
         self.bind_draw_rects(None)
     }
 
-    /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
+    /// Records the draw's state and arguments; when `expand` is `Some((rects, first, indexed))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
-    fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+    fn bind_draw_rects(
+        &mut self,
+        expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+    ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -1243,7 +1325,7 @@ impl Recording {
         }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u32)> = Vec::new();
-        if let Some((rects, first)) = expand {
+        if let Some((rects, first, indexed)) = expand {
             let Some(m) = crate::metal::metal() else {
                 self.stage_args = stages;
                 return None;
@@ -1273,13 +1355,19 @@ impl Recording {
                     self.stage_args = stages;
                     return None;
                 };
-                let src_va = v.address + u64::from(first) * u64::from(v.stride);
+                let src_va = if indexed.is_some() {
+                    v.address
+                } else {
+                    v.address + u64::from(first) * u64::from(v.stride)
+                };
                 self.current.rect_expands.push(RectExpand {
                     src_va,
+                    src_size: v.size as usize,
                     dst_ptr: buf.cpu as *mut u8,
                     rects: rects as usize,
                     stride,
                     elements: elems,
+                    indexed,
                     handle: buf.handle,
                 });
                 expanded_slots.push((slot, buf.handle, v.stride));
@@ -1600,7 +1688,13 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Default::default() };
+        *r = Recording {
+            pipeline: pipeline as usize,
+            arg_buf,
+            stage_args,
+            blend: [1.0; 4],
+            ..Default::default()
+        };
     });
     drop(old);
     crate::object::S_OK
@@ -1818,7 +1912,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
+            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None))).is_some() {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
             }
             return;
@@ -1841,6 +1935,24 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
     with(this, |r| {
+        if r.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
+        {
+            let rects = indices / 3;
+            if let Some((idx_addr, idx_size, idx_fmt)) = r.index
+                && rects > 0
+                && instances > 0
+            {
+                let wide = idx_fmt == 42;
+                let skip = u64::from(first) * if wide { 4 } else { 2 };
+                if skip < u64::from(idx_size)
+                    && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base))))).is_some()
+                {
+                    r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+                }
+            }
+            return;
+        }
         let Ok(geometry) = r.geometry_draw() else {
             return;
         };
@@ -2096,8 +2208,10 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
-        r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(&t);
+            r.note_texback(record.resource);
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
                     && rects[0].left <= 0
@@ -2106,7 +2220,8 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
             if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
-                r.flush_clears_for(record.resource);
+                r.end_pass();
+                r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
                     crate::metal::texture::kind::TWO_ARRAY
                 } else if t.kind == crate::metal::texture::kind::THREE {
@@ -2121,7 +2236,25 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
                     };
-                    let vals = colour.map(f32::to_bits);
+                    let type_off = match view_format {
+                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                        _ => 0,
+                    };
+                    let vals = match type_off {
+                        1 => colour.map(|c| c as u32),
+                        2 => colour.map(|c| (c as i32) as u32),
+                        _ => colour.map(f32::to_bits),
+                    };
+                    let z_param = if kind == crate::metal::texture::kind::THREE {
+                        u64::from(slice_count) | (u64::from(first) << 32)
+                    } else {
+                        u64::from(slice_count)
+                    };
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
@@ -2129,11 +2262,11 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         let y1 = (rc.bottom.max(0) as u32).min(size.1);
                         if x1 > x0 && y1 > y0 {
                             r.current.stream.clear_uav(
-                                base,
+                                base + type_off,
                                 v.handle,
                                 u64::from(x0) | (u64::from(y0) << 32),
                                 u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
-                                u64::from(slice_count),
+                                z_param,
                                 vals,
                             );
                         }
@@ -2142,10 +2275,23 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     return;
                 }
             }
+            if r.open_pass_uses_handle(t.handle) {
+                r.end_pass();
+            }
+            // Drop identical superseded clears; flush any different overlapping clears
+            // on the same texture handle so newer slice clears cannot be inverted.
+            let exact = |c: &PendingClear| {
+                !c.depth
+                    && c.a.texture == a.texture
+                    && c.a.level == a.level
+                    && c.a.slice == a.slice
+                    && c.slice_count == slice_count
+            };
+            r.pending_clears.retain(|c| !exact(c));
+            if r.pending_clears.iter().any(|c| c.tex.handle == t.handle) {
+                r.flush_clears_for_handle(t.handle);
+            }
             // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
-            r.pending_clears.retain(|c| {
-                !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
-            });
             r.pending_clears.push(PendingClear {
                 resource: record.resource,
                 a,
@@ -2168,8 +2314,10 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
-        r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(&t);
+            r.note_texback(record.resource);
             if !rects.is_empty()
                 && !(rects.len() == 1
                     && rects[0].left <= 0
@@ -2179,6 +2327,9 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
             {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
+            }
+            if r.open_pass_uses_handle(t.handle) {
+                r.end_pass();
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
             // Merge with an existing pending clear on the exact same DSV subresource
@@ -2194,6 +2345,9 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                     prev.sval = stencil;
                 }
             } else {
+                if r.pending_clears.iter().any(|c| c.tex.handle == t.handle) {
+                    r.flush_clears_for_handle(t.handle);
+                }
                 r.pending_clears.push(PendingClear {
                     resource: record.resource,
                     a,
@@ -2410,6 +2564,9 @@ impl Recording {
                     if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
                         self.current.stream.fix_place(6, 7, idx_va, idx_len);
                     }
+                    // The pass replaces vertex buffer `slot` with `rect_scratch`,
+                    // so subsequent draws in this pass must rebind their real VB.
+                    self.pass_vb_valid &= !(1 << slot);
                 }
                 let what = match rect_index {
                     Some((ih, io, wide, ..)) => Indirect::Indexed { primitive: 3, wide, index: (ih, io) },
@@ -2873,7 +3030,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         },
         _ => (None, None),
     };
-    with_state(this, |r| {
+    with(this, |r| {
         if let Some((at, len, desc)) = buf_target {
             let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, true, len));
             if size == 0 {
@@ -2984,7 +3141,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         let level = level.min(dst_tex.mips.saturating_sub(1));
         let is_3d = dst_tex.kind == crate::metal::texture::kind::THREE;
         let max_slices = if is_3d { (dst_tex.depth_or_layers >> level).max(1) } else { dst_tex.depth_or_layers.max(1) };
-        let first_slice = if is_3d { 0 } else { first_slice.min(max_slices.saturating_sub(1)) };
+        let first_slice = first_slice.min(max_slices.saturating_sub(1));
         let avail_slices = max_slices.saturating_sub(first_slice).max(1);
         let view_kind = if is_3d {
             crate::metal::texture::kind::THREE
@@ -3009,18 +3166,37 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(true) => 2,
         };
         let clear_vals = if !float && int_kind.is_none() {
-            vals.map(|u| (u as f32).to_bits())
+            let norm = match view_format {
+                format::mtl::R8_UNORM | format::mtl::RG8_UNORM | format::mtl::RGBA8_UNORM
+                | format::mtl::RGBA8_UNORM_SRGB | format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB => Some((255.0f32, false)),
+                format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => Some((127.0f32, true)),
+                format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => Some((65535.0f32, false)),
+                format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => Some((32767.0f32, true)),
+                format::mtl::RGB10A2_UNORM => Some((1023.0f32, false)),
+                _ => None,
+            };
+            match norm {
+                Some((den, signed)) => vals.map(|u| {
+                    let f = if signed { ((u as i32) as f32 / den).clamp(-1.0, 1.0) } else { (u as f32 / den).clamp(0.0, 1.0) };
+                    f.to_bits()
+                }),
+                None => vals.map(|u| (u as f32).to_bits()),
+            }
         } else {
             vals
         };
-        let z = if is_3d { max_slices } else { view_slices };
+        let z_param = if is_3d {
+            u64::from(view_slices) | (u64::from(first_slice) << 32)
+        } else {
+            u64::from(view_slices)
+        };
         if rects.is_empty() {
             r.current.stream.clear_uav(
                 base + type_off,
                 v.handle,
                 0,
                 u64::from(mip_w) | (u64::from(mip_h) << 32),
-                u64::from(z),
+                z_param,
                 clear_vals,
             );
         } else {
@@ -3035,7 +3211,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                         v.handle,
                         u64::from(x0) | (u64::from(y0) << 32),
                         u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
-                        u64::from(z),
+                        z_param,
                         clear_vals,
                     );
                 }
