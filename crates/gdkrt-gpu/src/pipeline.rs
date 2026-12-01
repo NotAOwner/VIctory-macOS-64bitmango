@@ -1229,6 +1229,8 @@ static FUNCTIONS: Table<24> = {
 mod builder;
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(any(windows, test))]
+pub(crate) mod layout;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use gdkrt_shader::emit::{MEMORY_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use gdkrt_shader::emit::root::{ParamKind, RootLayout, Visibility};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -20,19 +20,19 @@ use crate::host::host;
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
-    blend: D3D12_BLEND_DESC,
-    sample_mask: u32,
-    rasterizer: D3D12_RASTERIZER_DESC,
-    depth: D3D12_DEPTH_STENCIL_DESC,
+    pub(crate) blend: D3D12_BLEND_DESC,
+    pub(crate) sample_mask: u32,
+    pub(crate) rasterizer: D3D12_RASTERIZER_DESC,
+    pub(crate) depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
-    inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
+    pub(crate) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     names: Vec<CString>,
     strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
-    depth_format: DXGI_FORMAT,
-    samples: DXGI_SAMPLE_DESC,
+    pub(crate) depth_format: DXGI_FORMAT,
+    pub(crate) samples: DXGI_SAMPLE_DESC,
 }
 
 impl Default for GraphicsState {
@@ -126,7 +126,7 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
-fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+pub(super) fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
@@ -352,8 +352,8 @@ pub(crate) struct Input {
 }
 
 /// The console's own primitive topology types.
-const RECTANGLES: i32 = 19;
-const QUADS: i32 = 32;
+pub(super) const RECTANGLES: i32 = 19;
+pub(super) const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
@@ -568,132 +568,35 @@ impl HostPipeline {
 
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
-        // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        let mut samplers = Vec::new();
-        let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
-            let mut stage = Stage {
-                shader: shader.clone(),
-                user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                memory: None,
-                memory_dirty: None,
-                view_addresses: None,
-            };
-            let dwords = t.user_data_dwords();
-            if dwords > 0 {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
-            for (slots, kind, out) in [
-                (
-                    &t.root_cbvs,
-                    D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    &mut stage.root_cbvs,
-                ),
-                (
-                    &t.root_srvs,
-                    D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    &mut stage.root_srvs,
-                ),
-                (
-                    &t.root_uavs,
-                    D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    &mut stage.root_uavs,
-                ),
-            ] {
-                for &slot in slots {
-                    out.push((slot, params.len() as u32));
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                            },
-                        },
-                        ShaderVisibility: visibility,
-                    });
-                }
-            }
-            for (used, kind, register, out) in [
-                (t.memory, D3D12_ROOT_PARAMETER_TYPE_SRV, 0, &mut stage.memory),
-                (t.memory_writes, D3D12_ROOT_PARAMETER_TYPE_UAV, 0, &mut stage.memory_dirty),
-                (t.view_addresses, D3D12_ROOT_PARAMETER_TYPE_SRV, 1, &mut stage.view_addresses),
-            ] {
-                if used {
-                    *out = Some(params.len() as u32);
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: register,
-                                RegisterSpace: MEMORY_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                            },
-                        },
-                        ShaderVisibility: visibility,
-                    });
-                }
-            }
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
-            }
-            bound.push(stage);
-        }
-        // One pair for all stages: they share the heap and the bitmap.
-        let marks = stages
+        // The root signature the translated shaders' bindings define
+        // (`super::layout`), as D3D12 descriptions.
+        let visibility = |v: D3D12_SHADER_VISIBILITY| match v {
+            D3D12_SHADER_VISIBILITY_VERTEX => Visibility::Vertex,
+            D3D12_SHADER_VISIBILITY_PIXEL => Visibility::Pixel,
+            D3D12_SHADER_VISIBILITY_MESH => Visibility::Mesh,
+            _ => Visibility::All,
+        };
+        let translated: Vec<(&gdkrt_shader::emit::HostShader, Visibility)> = stages
             .iter()
-            .any(|(s, _)| s.translated().is_some_and(|t| t.host.view_marks))
-            .then(|| {
-                let first = params.len() as u32;
-                for (kind, register) in [
-                    (D3D12_ROOT_PARAMETER_TYPE_SRV, gdkrt_shader::emit::VIEW_MARKS),
-                    (D3D12_ROOT_PARAMETER_TYPE_UAV, gdkrt_shader::emit::VIEW_WRITES),
-                ] {
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: register,
-                                RegisterSpace: MEMORY_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                            },
-                        },
-                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-                    });
-                }
-                (first, first + 1)
-            });
+            .map(|(s, v)| Some((&s.translated()?.host, visibility(*v))))
+            .collect::<Option<_>>()?;
+        let layout = super::layout::layout(&translated, compute.is_some(), aniso_point_mip_supported);
+        let (params, samplers) = d3d12_root(&layout.root);
+        let bound: Vec<Stage> = stages
+            .iter()
+            .zip(&layout.stages)
+            .map(|(&(shader, _), b)| Stage {
+                shader: shader.clone(),
+                user_data: b.user_data,
+                root_cbvs: b.root_cbvs.clone(),
+                root_srvs: b.root_srvs.clone(),
+                root_uavs: b.root_uavs.clone(),
+                memory: b.memory,
+                memory_dirty: b.memory_dirty,
+                view_addresses: b.view_addresses,
+            })
+            .collect();
+        let marks = layout.marks;
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1040,6 +943,66 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
         .to_vec()
+}
+
+/// A [`RootLayout`]'s D3D12 parameters and static samplers.
+fn d3d12_root(layout: &RootLayout) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_STATIC_SAMPLER_DESC>) {
+    let params = layout
+        .params
+        .iter()
+        .map(|p| {
+            let descriptor = |kind| D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: p.register,
+                        RegisterSpace: p.space,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY(p.visibility as i32),
+            };
+            match p.kind {
+                ParamKind::Constants { dwords } => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: p.register,
+                            RegisterSpace: p.space,
+                            Num32BitValues: dwords,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY(p.visibility as i32),
+                },
+                ParamKind::Cbv => descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV),
+                ParamKind::Srv => descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV),
+                ParamKind::Uav => descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV),
+            }
+        })
+        .collect();
+    let samplers = layout
+        .samplers
+        .iter()
+        .map(|r| {
+            let s = &r.sampler;
+            D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(r.filter as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ShaderRegister: r.register,
+                RegisterSpace: r.space,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY(r.visibility as i32),
+            }
+        })
+        .collect();
+    (params, samplers)
 }
 
 fn root_signature(
