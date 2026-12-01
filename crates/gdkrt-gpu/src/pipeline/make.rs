@@ -41,6 +41,8 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// The Metal pipeline (`GPU=metal`), made where `made` is.
+    metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `SKIP_PIPELINES`, if one is: it has no
@@ -86,6 +88,7 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
+            metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
         }
@@ -94,6 +97,30 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let (started, cpu) = (Instant::now(), super::thread_cpu());
+            if crate::metal::on() {
+                let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+                })) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = e
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| e.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("?");
+                        tracing::error!(shaders = ?self.shaders, panic = msg, "metal pipeline panicked");
+                        None
+                    }
+                };
+                tracing::debug!(
+                    shaders = ?self.shaders,
+                    ms = started.elapsed().as_millis() as u64,
+                    made = made.is_some(),
+                    "metal pipeline made"
+                );
+                let _ = self.metal.set(made);
+                return None;
+            }
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
@@ -219,6 +246,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// The Metal pipeline (`GPU=metal`), queued on first use and waited for
+/// within the per-frame budget just like [`ready`].
+pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
+    let _ = ready(p);
+    p.metal.get()?.as_ref()
+}
+
 /// Starts making `p` now, without waiting for it.
 pub(crate) fn begin(p: &Arc<Pending>) {
     if !p.shaders.is_empty() {
@@ -229,6 +263,9 @@ pub(crate) fn begin(p: &Arc<Pending>) {
 /// Whether `p`'s host pipeline is made (`Some(true)`), refused or not
 /// translated (`Some(false)`), or not yet (`None`); never waits.
 pub(crate) fn state(p: &Pending) -> Option<bool> {
+    if crate::metal::on() {
+        return p.made.get().map(|_| p.metal.get().is_some_and(Option::is_some));
+    }
     p.made.get().map(Option::is_some)
 }
 
@@ -344,7 +381,8 @@ fn queue(p: Arc<Pending>, now: bool) {
             );
             screen::WORKERS
         } else {
-            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8))
+            let max_workers = if crate::metal::on() { 12 } else { 8 };
+            std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
         };
         let name = if p.screen { "gdkrt-pipelines-screen" } else { "gdkrt-pipelines" };
         (0..n)

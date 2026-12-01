@@ -924,6 +924,174 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
     true
 }
 
+static METAL_SKY: Mutex<Option<std::sync::Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(None);
+
+/// Metal equivalent of [`crate::ambient::sky_drawn`]: remembers the sky dome
+/// render target (`RGBA16_FLOAT`) for `AMBIENT=estimate`'s floor.
+pub(crate) fn metal_sky_drawn(resource: This) {
+    use crate::metal::format::mtl;
+    use crate::metal::texture::kind;
+    let Some(t) = crate::metal::texture::texture(resource) else { return };
+    if (t.kind != kind::TWO && t.kind != kind::TWO_ARRAY) || t.format != mtl::RGBA16_FLOAT {
+        return;
+    }
+    let mut held = METAL_SKY.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &t)) {
+        *held = Some(t);
+    }
+}
+
+fn constants_bytes(given: &set::Pass) -> Vec<u8> {
+    set::constants(given).into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+/// Metal equivalent of [`keep`]: averages `radiance` into the 64x36 cells and
+/// updates the slow mean and sky-following floor.
+pub(crate) fn metal_keep(
+    stream: &mut crate::metal::Stream,
+    keep: &mut Vec<std::sync::Arc<crate::metal::texture::MetalTexture>>,
+    radiance: This,
+) -> bool {
+    use crate::metal::format::{self, mtl};
+    use crate::metal::texture::kind;
+    let Some(share) = share() else { return false };
+    if left_out() & set::NO_KEEP != 0 {
+        return false;
+    }
+    let Some(t) = crate::metal::texture::texture(radiance) else { return false };
+    if (t.kind != kind::TWO && t.kind != kind::TWO_ARRAY) || !format::view_compatible(t.format, mtl::RG11B10_FLOAT) {
+        return false;
+    }
+    let Some(rad_view) = t.view((mtl::RG11B10_FLOAT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
+    let (level, tint, follows) = crate::ambient::light_settings();
+    let dome = METAL_SKY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (sky, floor) = set::floor_of(floor_share(), level, tint, follows, dome.is_some());
+    let dome = dome.filter(|_| sky[0] > 0.0);
+    let mut sky_size = [0u32; 2];
+    let mut sky_handle = 0u64;
+    if let Some(d) = &dome
+        && let Some(sv) = d.view((mtl::RGBA16_FLOAT, kind::TWO, 0, 1, 0, 1, 0))
+    {
+        sky_size = [d.width, d.height];
+        sky_handle = sv.handle;
+        keep.push(d.clone());
+    }
+    let ms = frame_ms();
+    let given = set::Pass {
+        size: [t.width, t.height],
+        follow: set::follow(settle(), ms),
+        dt: ms / 1000.0,
+        sky,
+        floor,
+        sky_size,
+        ..settings(share)
+    };
+    let bytes = constants_bytes(&given);
+    stream.ambient(0, 0, rad_view.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
+    stream.ambient(1, 0, 0, sky_handle, [1, 1, 1], &bytes);
+    keep.push(t);
+    KEPT.store(true, Ordering::Relaxed);
+    RECORDED[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Metal equivalent of [`raise`]: places cells by `depth`, gathers 160x90 SH
+/// points, and writes indirect diffuse light into `light`.
+pub(crate) fn metal_raise(
+    stream: &mut crate::metal::Stream,
+    keep: &mut Vec<std::sync::Arc<crate::metal::texture::MetalTexture>>,
+    light: This,
+    depth: Option<This>,
+) -> bool {
+    use crate::metal::format::{self, mtl};
+    use crate::metal::texture::kind;
+    let Some(share) = share() else { return false };
+    if !KEPT.load(Ordering::Relaxed) || left_out() & set::NO_RAISE != 0 {
+        return false;
+    }
+    let Some(lt) = crate::metal::texture::texture(light) else { return false };
+    if (lt.kind != kind::TWO && lt.kind != kind::TWO_ARRAY) || !format::view_compatible(lt.format, mtl::R32_UINT) {
+        return false;
+    }
+    let Some(light_view) = lt.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
+    let depth_tex = depth
+        .and_then(crate::metal::texture::texture)
+        .filter(|dt| format::has_depth(dt.format) && (dt.width, dt.height) == (lt.width, lt.height));
+    let depth_view = depth_tex
+        .as_ref()
+        .and_then(|dt| dt.view((dt.format, kind::TWO, 0, 1, 0, 1, 0)));
+    let given = set::Pass {
+        size: [lt.width, lt.height],
+        flat: depth_view.is_none(),
+        ..settings(share)
+    };
+    let bytes = constants_bytes(&given);
+    let dh = depth_view.map_or(0, |v| v.handle);
+    if dh != 0 && left_out() & set::NO_GATHER == 0 {
+        stream.ambient(2, 0, dh, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
+        stream.ambient(3, 0, dh, 0, [set::PX / 8, set::PY / 2, 1], &bytes);
+    }
+    stream.ambient(4, light_view.handle, dh, 0, [lt.width.div_ceil(8), lt.height.div_ceil(8), 1], &bytes);
+    keep.push(lt);
+    if let Some(dt) = depth_tex {
+        keep.push(dt);
+        RAISED.fetch_add(1, Ordering::Relaxed);
+    }
+    RECORDED[1].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Metal equivalent of [`air`]: caps the volumetric inscattering texture.
+pub(crate) fn metal_air(
+    stream: &mut crate::metal::Stream,
+    keep: &mut Vec<std::sync::Arc<crate::metal::texture::MetalTexture>>,
+    scattered: This,
+) -> bool {
+    use crate::metal::format::{self, mtl};
+    use crate::metal::texture::kind;
+    let Some(share) = share() else { return false };
+    if air_bound() <= 0.0 || !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(t) = crate::metal::texture::texture(scattered) else { return false };
+    if t.kind != kind::THREE || !format::view_compatible(t.format, mtl::RG11B10_FLOAT) {
+        return false;
+    }
+    let Some(view) = t.view((mtl::RG11B10_FLOAT, kind::THREE, 0, 1, 0, 1, 0)) else { return false };
+    let slices = t.depth_or_layers.max(1);
+    let given = set::Pass { size: [t.width, t.height], slices, ..settings(share) };
+    let bytes = constants_bytes(&given);
+    stream.ambient(5, view.handle, 0, 0, [t.width.div_ceil(8), t.height.div_ceil(8), slices.div_ceil(2)], &bytes);
+    keep.push(t);
+    RECORDED[2].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Metal equivalent of [`hold`]: clamps/floors reflections against local light.
+pub(crate) fn metal_hold(
+    stream: &mut crate::metal::Stream,
+    keep: &mut Vec<std::sync::Arc<crate::metal::texture::MetalTexture>>,
+    image: This,
+) -> bool {
+    use crate::metal::format::{self, mtl};
+    use crate::metal::texture::kind;
+    let Some(share) = share() else { return false };
+    if reflect_part() <= 0.0 || RAISED.load(Ordering::Relaxed) == 0 || left_out() & set::NO_HOLD != 0 {
+        return false;
+    }
+    let Some(t) = crate::metal::texture::texture(image) else { return false };
+    if (t.kind != kind::TWO && t.kind != kind::TWO_ARRAY) || !format::view_compatible(t.format, mtl::R32_UINT) {
+        return false;
+    }
+    let Some(view) = t.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
+    let given = set::Pass { size: [t.width, t.height], ..settings(share) };
+    let bytes = constants_bytes(&given);
+    stream.ambient(6, view.handle, 0, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
+    keep.push(t);
+    RECORDED[3].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

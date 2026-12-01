@@ -1862,7 +1862,7 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// The byte stride of a buffer view (its element size, at least 1), 0 for
 /// other views: what the view-stride table holds for it.
-fn view_stride(view: &View) -> u32 {
+pub(super) fn view_stride(view: &View) -> u32 {
     let (unordered, words): (bool, &[u32; 10]) = match view {
         // Read as raw buffers (`make`).
         View::Constant(..) => return 4,
@@ -1899,7 +1899,7 @@ fn view_stride(view: &View) -> u32 {
 /// `VIEW_INTEGER`, a signed one also `VIEW_SIGNED`; anything else none.
 /// Translated shaders select integer typed-buffer overloads for such views,
 /// and pass their 16-bit typed data as bits (`gdkrt_shader::emit`, "d16").
-fn view_kind(view: &View) -> u32 {
+pub(super) fn view_kind(view: &View) -> u32 {
     use gdkrt_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (unordered, words): (bool, &[u32; 10]) = match view {
         View::Shader(_, Some(desc)) => (false, desc),
@@ -1973,7 +1973,7 @@ pub(crate) fn three_channel_srv(view: &View) -> bool {
 
 /// Whether a DXGI format is an integer one, and if so whether signed:
 /// `Some(false)` for `UINT`, `Some(true)` for `SINT`, `None` otherwise.
-fn integer_format(format: u32) -> Option<bool> {
+pub(super) fn integer_format(format: u32) -> Option<bool> {
     match format {
         3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => Some(false),
         4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Some(true),
@@ -2025,7 +2025,7 @@ fn write_address(data: usize, index: usize, view: Option<&View>) {
 /// a buffer view's dword 2 is its record count (from ScarlettMac 4921b7e6,
 /// for programs that read a descriptor's dwords as data,
 /// `gdkrt_shader::emit::Options::descriptor_as_data`), else 0 as before.
-fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
+pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
     let address = view.and_then(buffer_range).map_or(0, |(a, _)| a);
     match view.and_then(texture_words) {
         Some(words) => words,

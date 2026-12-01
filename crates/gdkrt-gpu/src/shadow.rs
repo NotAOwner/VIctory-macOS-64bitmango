@@ -2650,17 +2650,31 @@ fn changed() {
 /// hold it. Changed under `BUFFERS`' lock.
 static MAX_SPAN: AtomicU64 = AtomicU64::new(0);
 
+/// Title buffers longer than [`BIG_THRESHOLD`], indexed identically to
+/// [`BUFFERS`], so [`buffer_holding`] scans only a small window of `BUFFERS`
+/// and falls back here instead of walking across thousands of smaller placed
+/// buffers. Always locked after `BUFFERS` (never before).
+const BIG_THRESHOLD: u64 = 256 << 10;
+static BIG_BUFFERS: RwLock<BTreeMap<(u64, usize), u64>> = RwLock::new(BTreeMap::new());
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    let end = start.saturating_add(len);
     MAX_SPAN.fetch_max(len, Ordering::Relaxed);
     map.insert(
         (start, resource),
         Entry {
-            end: start.saturating_add(len),
+            end,
             shadow: None,
         },
     );
+    if len > BIG_THRESHOLD {
+        BIG_BUFFERS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((start, resource), end);
+    }
     lookup_changed();
 }
 
@@ -2668,12 +2682,89 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
     if let Some(entry) = map.remove(&(start, resource)) {
+        if entry.end.saturating_sub(start) > BIG_THRESHOLD {
+            BIG_BUFFERS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(start, resource));
+        }
+        #[cfg(windows)]
+        if crate::metal::on() {
+            crate::metal::pages::buffer_released(start, entry.end - start);
+        }
         if entry.shadow.is_some() {
             changed();
         } else {
             lookup_changed();
         }
     }
+}
+
+/// The innermost title buffer `(start, len)` holding `[address, address + len)`.
+pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
+    let end = address.checked_add(len.max(1))?;
+    let epoch = LOOKUP_EPOCH.load(Ordering::Acquire);
+    thread_local! {
+        // Direct-mapped cache of `(addr, end, found_start, found_len)` where
+        // `found_len == u64::MAX` caches a miss.
+        static HOLD_CACHE: std::cell::RefCell<(u64, [(u64, u64, u64, u64); 256])> =
+            const { std::cell::RefCell::new((0, [(0, 0, 0, 0); 256])) };
+    }
+    let slot = (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ end) as usize & 255;
+    let cached = HOLD_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.0 != epoch {
+            g.0 = epoch;
+            g.1.fill((0, 0, 0, 0));
+            return None;
+        }
+        let (ca, ce, start, blen) = g.1[slot];
+        if ca == address && ce == end && (start != 0 || blen == u64::MAX) {
+            Some(if blen == u64::MAX { None } else { Some((start, blen)) })
+        } else {
+            None
+        }
+    });
+    if let Some(res) = cached {
+        return res;
+    }
+    let res = {
+        let map = buffers_read();
+        let lowest = end.saturating_sub(BIG_THRESHOLD);
+        let small = if lowest <= address {
+            map.range((lowest, 0)..=(address, usize::MAX))
+                .rev()
+                .find(|(_, e)| e.end >= end)
+                .map(|(k, e)| (k.0, e.end - k.0))
+        } else {
+            None
+        };
+        if small.is_some() {
+            small
+        } else {
+            let big = BIG_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+            let max_span = MAX_SPAN.load(Ordering::Relaxed);
+            let big_low = end.saturating_sub(max_span);
+            if big_low <= address {
+                big.range((big_low, 0)..=(address, usize::MAX))
+                    .rev()
+                    .find(|&(_, &e)| e >= end)
+                    .map(|(k, &e)| (k.0, e - k.0))
+            } else {
+                None
+            }
+        }
+    };
+    HOLD_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.0 == epoch {
+            g.1[slot] = match res {
+                Some((s, l)) => (address, end, s, l),
+                None => (address, end, 0, u64::MAX),
+            };
+        }
+    });
+    res
 }
 
 /// The innermost entry holding `[address, end)`: the one starting closest

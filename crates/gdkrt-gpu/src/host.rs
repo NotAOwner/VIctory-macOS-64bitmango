@@ -291,12 +291,13 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
-            None
+    HOST.get_or_init(|| {
+        if crate::metal::on() {
+            return None;
         }
+        create()
+            .map_err(|e| tracing::warn!(error = %e, "no host D3D12 device; command lists will not run"))
+            .ok()
     })
     .as_ref()
 }
@@ -5745,7 +5746,7 @@ fn move_mapped(dst: *mut u8, src: *const u8, len: usize) {
 }
 
 /// The end and readability of the region containing `at`.
-fn source_region(at: usize) -> (usize, bool) {
+pub(crate) fn source_region(at: usize) -> (usize, bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -6757,7 +6758,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -7110,7 +7111,7 @@ pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 }
 
 /// A window of the given client size, owned by its own message thread.
-fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
+pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("gdkrt-window".into())

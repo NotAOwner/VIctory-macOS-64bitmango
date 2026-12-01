@@ -106,6 +106,8 @@ pub mod list;
 mod list_bench;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+pub(crate) mod metal;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -239,11 +241,47 @@ pub use alias::{
 };
 // mac: in every build (`ALIAS_PHYSICAL=cpu`).
 #[cfg(windows)]
-pub use alias::{PhysicalHeap, physical_heap};
+pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_physical_heaps, physical_heap};
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]
-pub use physical_runs::{mapped as physical_mapped, unmapped as physical_unmapped};
+pub use physical_runs::{
+    mapped as physical_mapped, mapped_metal as physical_mapped_metal, unmapped as physical_unmapped,
+};
+
+/// Wraps committed title memory `[at, at + len)` for Metal (`GPU=metal`).
+#[cfg(windows)]
+pub fn title_memory_committed(at: usize, len: usize) {
+    if metal::on() && at != 0 {
+        metal::memory::wrap(at, len);
+    }
+}
+
+/// Unwraps title memory `[at, at + len)` before it is freed or unmapped under Metal.
+#[cfg(windows)]
+pub fn metal_memory_unmapping(at: usize, len: usize) {
+    if metal::on() && at != 0 {
+        metal::memory::unwrap(at, len);
+    }
+}
+
+/// Defers the GPU wait when unmapping an XMem view backed by a `MetalPhysicalHeap`.
+#[cfg(windows)]
+pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
+    if metal::on() && at != 0 {
+        metal::memory::unwrap_deferred(at, len)
+    } else {
+        None
+    }
+}
+
+/// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
+#[cfg(windows)]
+pub fn metal_wait_serial(serial: u64) {
+    if metal::on() && serial != 0 {
+        metal::memory::wait_for_serial(serial);
+    }
+}
 // mac: stage 2's counts (`notes/alias-physical-design.md`, I0).
 #[cfg(windows)]
 pub use physical_runs::{

@@ -693,6 +693,15 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// The Metal pipeline of a title pipeline (`GPU=metal`).
+#[cfg(windows)]
+pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_metal(&pipeline(this).host)
+}
+
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
 /// with the title pipeline.
 #[cfg(windows)]
@@ -716,6 +725,29 @@ pub(crate) fn counted<'a>(this: This) -> Counted<'a> {
         Some(p) => Counted::Form(p, t.group),
         None => Counted::Missing(format!(
             "a DispatchX counted in threads with compute {}, whose form for it is not made",
+            pipeline(this).shaders.first().map_or("?", |s| s.hash.as_str())
+        )),
+    }
+}
+
+/// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs on Metal.
+#[cfg(windows)]
+pub(crate) enum MetalCounted<'a> {
+    Groups,
+    Form(&'a metal::MetalPipeline, [u32; 3]),
+    Missing(String),
+}
+
+/// How a dispatch counted in threads runs on Metal with the title pipeline.
+#[cfg(windows)]
+pub(crate) fn metal_counted<'a>(this: This) -> MetalCounted<'a> {
+    let Some(t) = (!this.is_null()).then(|| pipeline(this).threads.as_ref()).flatten() else {
+        return MetalCounted::Groups;
+    };
+    match make::ready_metal(&t.pending) {
+        Some(p) => MetalCounted::Form(p, t.group),
+        None => MetalCounted::Missing(format!(
+            "a DispatchX counted in threads with compute {}, whose Metal form for it is not made",
             pipeline(this).shaders.first().map_or("?", |s| s.hash.as_str())
         )),
     }
@@ -1231,6 +1263,8 @@ mod builder;
 pub(crate) mod host;
 #[cfg(any(windows, test))]
 pub(crate) mod layout;
+#[cfg(windows)]
+pub(crate) mod metal;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

@@ -182,6 +182,9 @@ pub extern "system" fn XMemVirtualAlloc(
             );
         }
     }
+    if !at.is_null() && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        gdkrt_gpu::title_memory_committed(at as usize, size);
+    }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
             && kind & MEM_RESERVE_PLACEHOLDER == 0
@@ -374,6 +377,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             if gdkrt_gpu::alias_buffers() {
                 gdkrt_gpu::unalias_region(address as usize);
             }
+            gdkrt_gpu::metal_memory_unmapping(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -408,6 +412,8 @@ struct Section {
     /// (`gdkrt_gpu::physical_heap`); every title view of the section's
     /// pages is remapped onto it ([`map`]), and [`Section::whole`] is it.
     shared: Option<gdkrt_gpu::PhysicalHeap>,
+    /// Optional shared Metal backing (`GPU=metal`).
+    metal: Option<gdkrt_gpu::MetalPhysicalHeap>,
     /// Our own view of the whole section, mapped the first time a
     /// DirectStorage request writes its pages and kept while the section
     /// lives (0: it could not be mapped). A view per request cost a map
@@ -429,6 +435,9 @@ impl Section {
     fn whole(&self) -> Option<usize> {
         if let Some(shared) = &self.shared {
             return Some(shared.cpu_address());
+        }
+        if let Some(metal) = &self.metal {
+            return Some(metal.cpu_address());
         }
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let at = *self.whole.get_or_init(|| {
@@ -487,6 +496,9 @@ struct Physical {
     /// every live number under this lock. `None` until then; from then on
     /// they hold [`Physical::next_page`]'s numbers too, so it gives none.
     free: Option<BTreeMap<usize, usize>>,
+    /// Metal serial that must complete before an unmapped physical slice
+    /// `(section_ptr, page_index)` is remapped or overwritten by DirectStorage.
+    unmapped_until: HashMap<(usize, usize), u64>,
 }
 
 /// The first page number given out; 0 stays unused.
@@ -522,10 +534,11 @@ impl Physical {
 
     /// Forgets page `number`; once numbers are given again, it is free.
     fn free(&mut self, number: usize) {
-        if self.pages.remove(&number).is_some()
-            && let Some(free) = &mut self.free
-        {
-            free_number(free, number);
+        if let Some(slice) = self.pages.remove(&number) {
+            self.unmapped_until.remove(&slice.key(0));
+            if let Some(free) = &mut self.free {
+                free_number(free, number);
+            }
         }
     }
 }
@@ -678,6 +691,65 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    if gdkrt_gpu::metal_physical_heaps() {
+        let Some(sections) = allocate_sections(n, |pages| {
+            let size = pages * PAGE;
+            let metal_heap = gdkrt_gpu::MetalPhysicalHeap::new(size)?;
+            // SAFETY: plain section creation; file supplies Wine's placeholder metadata.
+            let handle = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            };
+            (!handle.is_null()).then(|| {
+                Arc::new(Section {
+                    handle,
+                    size,
+                    shared: None,
+                    metal: Some(metal_heap),
+                    whole: OnceLock::new(),
+                })
+            })
+        }) else {
+            tracing::warn!(n, "XMemAllocatePhysicalPages could not allocate Metal backing");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        tracing::debug!(
+            n,
+            flags = format_args!("{flags:#x}"),
+            "XMemAllocatePhysicalPages"
+        );
+        let mut physical = physical();
+        let Some(first) = physical.take(n) else {
+            drop(physical);
+            tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        let mut page = 0;
+        for (length, section) in sections {
+            for index in 0..length {
+                let slice = Slice {
+                    section: section.clone(),
+                    index,
+                };
+                let number = first + page * FRAMES;
+                physical.pages.insert(number, slice);
+                // SAFETY: the title passes room for all `n` page numbers.
+                unsafe { pages.add(page).write(number) };
+                page += 1;
+            }
+        }
+        return 1;
+    }
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -712,6 +784,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         handle,
         size,
         shared: gdkrt_gpu::physical_heap(size),
+        metal: None,
         whole: OnceLock::new(),
     });
     // mac: stage 2's counts.
@@ -738,6 +811,26 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(number) };
     }
     1
+}
+
+/// Splits a physical-page allocation across multiple Metal heaps if a single
+/// allocation exceeds Metal's maximum buffer length.
+fn allocate_sections<T>(n: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
+    let mut left = n;
+    let mut limit = n;
+    let mut sections = Vec::new();
+    while left != 0 {
+        let size = left.min(limit);
+        if let Some(section) = make(size) {
+            sections.push((size, section));
+            left -= size;
+        } else if size > 1 {
+            limit = size.div_ceil(2);
+        } else {
+            return None;
+        }
+    }
+    Some(sections)
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -840,19 +933,29 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let physical = physical();
-    let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let slice = physical.pages.get(page)?;
-        match runs.last_mut() {
-            Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
-            {
-                *n += 1;
+    let mut wait_serial = 0u64;
+    let runs = {
+        let mut physical = physical();
+        let mut runs: Vec<(Slice, usize)> = Vec::new();
+        for page in pages {
+            let slice = physical.pages.get(page)?.clone();
+            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
+                wait_serial = wait_serial.max(s);
             }
-            _ => runs.push((slice.clone(), 1)),
+            match runs.last_mut() {
+                Some((first, n))
+                    if Arc::ptr_eq(&first.section, &slice.section)
+                        && slice.index == first.index + *n =>
+                {
+                    *n += 1;
+                }
+                _ => runs.push((slice, 1)),
+            }
         }
+        runs
+    };
+    if wait_serial != 0 {
+        gdkrt_gpu::metal_wait_serial(wait_serial);
     }
     Some(runs)
 }
@@ -1122,6 +1225,17 @@ fn shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
+    // Wait only if any of these exact physical pages was unmapped from a Metal
+    // view whose GPU work has not yet finished.
+    let mut wait_serial = 0u64;
+    for k in 0..len / PAGE {
+        if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
+            wait_serial = wait_serial.max(s);
+        }
+    }
+    if wait_serial != 0 {
+        gdkrt_gpu::metal_wait_serial(wait_serial);
+    }
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
@@ -1158,7 +1272,20 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             .section
             .shared
             .as_ref()
-            .is_none_or(|shared| view_on_heap(shared, base, slice.index, len));
+            .is_none_or(|shared| view_on_heap(shared, base, slice.index, len))
+        && slice.section.metal.as_ref().is_none_or(|metal| {
+            // SAFETY: this live view is ours. The slice holds the section
+            // (and its backing MetalPhysicalHeap) until the view is unmapped.
+            let aliased = unsafe { metal.alias_view(base, slice.index * PAGE, len) };
+            if !aliased {
+                tracing::warn!(
+                    address = format_args!("{base:#x}"),
+                    len,
+                    "sharing the mapped XMem view with the Metal heap failed"
+                );
+            }
+            aliased
+        });
     if !mapped {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
@@ -1182,7 +1309,20 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         gdkrt_gpu::physical_shown_changed(twice);
     }
     // mac: `PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages.
-    gdkrt_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    if let Some(metal) = &slice.section.metal {
+        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+        gdkrt_gpu::physical_mapped_metal(
+            base,
+            len,
+            handle,
+            offset,
+            gpu,
+            Arc::as_ptr(&slice.section) as usize,
+            slice.index,
+        );
+    } else {
+        gdkrt_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    }
     // mac: stage 2's GPU side (`=gpu`): the tiles the view's pages are.
     if gdkrt_gpu::physical_gpu_mode() {
         let heap = slice
@@ -1355,6 +1495,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        let wait_serial = if slice.section.metal.is_some() {
+            gdkrt_gpu::metal_memory_unmapping_physical(at, size)
+        } else {
+            gdkrt_gpu::metal_memory_unmapping(at, size);
+            None
+        };
         gdkrt_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if gdkrt_gpu::physical_gpu_mode() {
@@ -1364,9 +1510,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let (counting, mut twice) = (gdkrt_gpu::physical_counts(), [0; 2]);
         for k in 0..size / PAGE {
             let key = slice.key(k);
+            let page = at + k * PAGE;
+            if let Some(serial) = wait_serial
+                && page >= base
+                && page < end
+            {
+                physical
+                    .unmapped_until
+                    .entry(key)
+                    .and_modify(|s| *s = (*s).max(serial))
+                    .or_insert(serial);
+            }
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 let before = addresses.len();
-                addresses.retain(|&a| a != at + k * PAGE);
+                addresses.retain(|&a| a != page);
                 if counting {
                     let [d, e] = gdkrt_gpu::physical_shown_delta(before, addresses.len());
                     twice = [twice[0] + d, twice[1] + e];
@@ -1465,6 +1622,30 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
             })
             .is_ok();
     moved.into()
+}
+
+/// Hooks the title's `VirtualFree` so Metal unwraps any GPU buffer covering
+/// the allocation before the OS frees or recycles the address range.
+extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
+        gdkrt_gpu::metal_memory_unmapping(address as usize, len);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualFree(address, size, kind) }
+}
+
+/// [`title_virtual_free`] for the title's imports of `VirtualFree`.
+pub(crate) fn virtual_free_module() -> HleModule {
+    HleModule {
+        name: "xmem-virtual-free",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![crate::HleExport {
+            name: "VirtualFree",
+            address: title_virtual_free as *const () as usize,
+        }],
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1616,6 +1797,7 @@ mod tests {
                 handle: std::ptr::null_mut(),
                 size: 0,
                 shared: None,
+                metal: None,
                 whole: OnceLock::new(),
             })
         });

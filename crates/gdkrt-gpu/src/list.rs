@@ -114,7 +114,7 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Upload>>,
+    uploads: std::sync::Mutex<Vec<std::sync::Arc<Upload>>>,
     /// The host lists the calls record into, in order: one, and one more
     /// for every wait the title records after commands ([`wait`]). Shared
     /// with the queues that hold them until their waits hold
@@ -131,6 +131,9 @@ struct List {
     /// (`crate::host::HostList::ab`): a list is recorded on one side.
     #[cfg(windows)]
     ab: std::sync::atomic::AtomicBool,
+    /// mac: what the list recorded for Metal (`GPU=metal`, [`metal`]).
+    #[cfg(windows)]
+    metal: std::sync::Mutex<Option<metal::Recording>>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -446,8 +449,8 @@ pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
 /// descriptor slots and title-memory page table. Freed once that host list
 /// (the list's last held one, so the last to run) is gone.
 #[cfg(windows)]
-fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<Upload>, state: crate::draw::State) {
-    struct Kept(#[allow(dead_code)] Vec<Upload>, #[allow(dead_code)] crate::draw::State);
+fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<std::sync::Arc<Upload>>, state: crate::draw::State) {
+    struct Kept(#[allow(dead_code)] Vec<std::sync::Arc<Upload>>, #[allow(dead_code)] crate::draw::State);
     // SAFETY: only dropped, with the host list, after it has run.
     unsafe impl Send for Kept {}
     if let Some(held) = to {
@@ -523,10 +526,11 @@ fn new_list(
     }
     tracing::debug!(kind, "command list");
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+        object: match (crate::device::newer(), metal_lists()) {
+            (true, true) => Object::new(&METAL_NEWER_LIST_FUNCTIONS),
+            (false, true) => Object::new(&METAL_LIST_FUNCTIONS),
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -559,6 +563,8 @@ fn new_list(
         },
         #[cfg(windows)]
         ab: false.into(),
+        #[cfg(windows)]
+        metal: std::sync::Mutex::new(None),
     });
     #[cfg(windows)]
     take_side(&list);
@@ -1493,16 +1499,23 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::new(block));
     at
 }
+
+/// Pooled wrapped upload blocks on Metal (`(at, len)` and total pooled bytes)
+/// so `AllocateFromCommandAllocatorX` does not churn `VirtualAlloc2` or Metal
+/// residency sets every frame.
+#[cfg(windows)]
+static METAL_UPLOAD_POOL: std::sync::Mutex<(Vec<(usize, usize)>, usize)> =
+    std::sync::Mutex::new((Vec::new(), 0));
 
 /// Memory [`allocate_upload`] hands out, zeroed, freed when the list is
 /// reset. On Windows it lies in [4 GiB, 2^40), where translated shaders
 /// find title memory by address (`crate::memory`; the console's GPU
 /// addresses have 40 bits), and is a buffer of its own to the host copies
 /// (`crate::shadow`), so its copy is exactly it.
-struct Upload {
+pub(crate) struct Upload {
     #[cfg(windows)]
     at: usize,
     #[cfg(windows)]
@@ -1518,6 +1531,29 @@ impl Upload {
             MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
             MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
         };
+        let on_metal = crate::metal::on();
+        let alloc_len = if on_metal { len.next_multiple_of(1 << 16) } else { len };
+        if on_metal {
+            let reused = {
+                let mut pool = METAL_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let pos = pool
+                    .0
+                    .iter()
+                    .position(|&(_, plen)| plen >= alloc_len && plen <= alloc_len.saturating_mul(4));
+                pos.map(|idx| {
+                    let (at, plen) = pool.0.swap_remove(idx);
+                    pool.1 = pool.1.saturating_sub(plen);
+                    (at, plen)
+                })
+            };
+            if let Some((at, plen)) = reused {
+                // SAFETY: exclusive ownership of our pooled upload block (`plen >= alloc_len >= len`).
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+                UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                UPLOADS[1].fetch_add(plen as u64, std::sync::atomic::Ordering::Relaxed);
+                return Some(Upload { at, len: plen });
+            }
+        }
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: (1usize << 32) as *mut _,
@@ -1534,7 +1570,7 @@ impl Upload {
             VirtualAlloc2(
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                len,
+                alloc_len,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
                 &mut parameter,
@@ -1544,10 +1580,14 @@ impl Upload {
         if at == 0 {
             return None;
         }
-        crate::shadow::register(at, at as u64, len as u64);
+        crate::shadow::register(at, at as u64, alloc_len as u64);
+        if on_metal {
+            crate::metal::memory::wrap(at, alloc_len);
+            crate::metal::pages::name_buffer(at as u64, alloc_len as u64);
+        }
         UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        UPLOADS[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-        Some(Upload { at, len })
+        UPLOADS[1].fetch_add(alloc_len as u64, std::sync::atomic::Ordering::Relaxed);
+        Some(Upload { at, len: alloc_len })
     }
 
     #[cfg(not(windows))]
@@ -1569,9 +1609,22 @@ impl Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-        crate::shadow::unregister(self.at, self.at as u64);
         UPLOADS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS[1].fetch_sub(self.len as u64, std::sync::atomic::Ordering::Relaxed);
+        if crate::metal::on() {
+            const MAX_BLOCK: usize = 4 << 20;
+            const MAX_POOL: usize = 64 << 20;
+            if self.len <= MAX_BLOCK {
+                let mut pool = METAL_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.1 + self.len <= MAX_POOL {
+                    pool.0.push((self.at, self.len));
+                    pool.1 += self.len;
+                    return;
+                }
+            }
+            crate::metal::memory::unwrap(self.at, self.len);
+        }
+        crate::shadow::unregister(self.at, self.at as u64);
         // Not guarded any more: memory allocated here next is new.
         crate::watch::title_memory_remapped(self.at, self.len);
         // SAFETY: our allocation; lists that still use its copy hold that.
@@ -1899,6 +1952,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TITLE_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// mac: a draw recorded into `list`, for `MASK_COUNT=1`
@@ -2001,6 +2055,7 @@ extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TITLE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
@@ -2008,6 +2063,13 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+}
+
+/// Cumulative draws recorded by the title (used under `GPU=metal`
+/// where D3D12's `draw::drawn()` stays 0).
+#[cfg(windows)]
+pub(crate) fn title_draws() -> u64 {
+    TITLE_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 
@@ -2056,14 +2118,35 @@ extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, fla
 }
 pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
     crate::sync_census::note(crate::sync_census::Site::Write64, flush, flags, 0, 0);
+    defer_write(this, address, written_kind(value, flags), 8);
+}
+
+/// What a 64-bit bottom-of-pipe write with `flags` stores: flag 1 the GPU
+/// timestamp, flag 2 the system timestamp, else `value`.
+fn written_kind(value: u64, flags: u32) -> Written {
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
-    let what = match flags {
+    match flags {
         GPU_TIMESTAMP => Written::GpuTimestamp,
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
-    };
-    defer_write(this, address, what, 8);
+    }
+}
+
+/// What a resolved query of `kind` stores, and its size.
+#[cfg(windows)]
+fn query_value(kind: u32) -> (Written, u64) {
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    const TIMESTAMP: u32 = 2;
+    const PIPELINE_STATISTICS: u32 = 3;
+    match kind {
+        OCCLUSION => (Written::Value(1 << 20), 8),
+        BINARY => (Written::Value(1), 8),
+        TIMESTAMP => (Written::GpuTimestamp, 8),
+        PIPELINE_STATISTICS => (Written::Value(0), 88),
+        _ => (Written::Value(0), 16),
+    }
 }
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
@@ -2203,13 +2286,31 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+#[cfg(windows)]
+static METAL_LIST_FUNCTIONS: Table<160> = Table(metal::table(false));
+#[cfg(windows)]
+static METAL_NEWER_LIST_FUNCTIONS: Table<160> = Table(metal::table(true));
+#[cfg(not(windows))]
+static METAL_LIST_FUNCTIONS: Table<160> = Table(list_table(false));
+#[cfg(not(windows))]
+static METAL_NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+fn metal_lists() -> bool {
+    #[cfg(windows)]
+    return crate::metal::on();
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(windows)]
+pub(crate) mod metal;
 
 #[cfg(all(test, windows))]
 pub(crate) fn has_newer_table(list: This) -> bool {
     // SAFETY: one of our lists; its first field is the table. The device
     // tests can switch layouts, so use this list's table.
     let table = unsafe { *list.cast::<*const *const ()>() };
-    table == NEWER_LIST_FUNCTIONS.0.as_ptr()
+    table == NEWER_LIST_FUNCTIONS.0.as_ptr() || table == METAL_NEWER_LIST_FUNCTIONS.0.as_ptr()
 }
 
 #[cfg(test)]

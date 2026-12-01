@@ -5,6 +5,7 @@ use std::{env, path::PathBuf, process::Command};
 // ignored test `hardware_uses_precompiled_clamp` (see docs/macos.md).
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(gdkrt_dxc_clamp)");
+    println!("cargo:rustc-check-cfg=cfg(gdkrt_dxc_metal)");
     println!("cargo:rerun-if-env-changed=HELPER_DXC");
     println!("cargo:rerun-if-env-changed=DXC_EXE");
     println!("cargo:rerun-if-changed=src/indirect-clamp.hlsl");
@@ -21,16 +22,45 @@ fn main() {
     if let Some(exe) = env::var_os("DXC_EXE") {
         println!("cargo:rerun-if-changed={}", PathBuf::from(exe).display());
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("indirect-clamp.dxil");
-    let status = Command::new(compiler)
-        .args(["-T", "cs_6_0", "-E", "main", "-Fo"])
-        .arg(out)
-        .arg("src/indirect-clamp.hlsl")
-        .status()
-        .expect("start the configured DXC compiler");
-    assert!(
-        status.success(),
-        "DXC failed for the indirect argument clamp"
-    );
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let compile = |profile: &str, entry: &str, src: &std::path::Path, dst: &str| {
+        let status = Command::new(&compiler)
+            .args(["-T", profile, "-E", entry, "-Fo"])
+            .arg(out_dir.join(dst))
+            .arg(src)
+            .status()
+            .expect("start the configured DXC compiler");
+        assert!(status.success(), "DXC failed for {} ({entry})", src.display());
+    };
+    for (src, dst) in [
+        ("src/metal/binding-test.hlsl", "metal-binding.dxil"),
+        ("src/metal/pages-test.hlsl", "metal-pages.dxil"),
+        ("src/metal/typed-test.hlsl", "metal-typed.dxil"),
+        ("src/metal/kind-test.hlsl", "metal-kind.dxil"),
+        ("src/metal/oob-write-test.hlsl", "metal-oob-write.dxil"),
+        ("src/metal/bounds-test.hlsl", "metal-bounds.dxil"),
+        ("src/metal/root-view-test.hlsl", "metal-root-view.dxil"),
+        ("src/metal/count-test.hlsl", "metal-count.dxil"),
+    ] {
+        println!("cargo:rerun-if-changed={src}");
+        compile("cs_6_6", "main", std::path::Path::new(src), dst);
+    }
+    let bare_source = out_dir.join("binding-test-bare.hlsl");
+    let source = std::fs::read_to_string("src/metal/binding-test.hlsl").expect("read binding-test.hlsl");
+    std::fs::write(&bare_source, format!("#define BARE 1\n{source}")).expect("write binding-test-bare.hlsl");
+    compile("cs_6_6", "main", &bare_source, "metal-binding-bare.dxil");
+    println!("cargo:rerun-if-changed=src/metal/draw-test.hlsl");
+    for (profile, entry, dst) in [
+        ("vs_6_6", "vs_main", "metal-draw-vs.dxil"),
+        ("ps_6_6", "ps_main", "metal-draw-ps.dxil"),
+        ("ms_6_6", "ms_main", "metal-draw-ms.dxil"),
+        ("vs_6_6", "vs_rect", "metal-draw-rect.dxil"),
+        ("ps_6_6", "ps_dual", "metal-draw-dual.dxil"),
+        ("vs_6_6", "vs_input", "metal-draw-input.dxil"),
+    ] {
+        compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
+    }
+    println!("cargo:rustc-cfg=gdkrt_dxc_metal");
+    compile("cs_6_0", "main", std::path::Path::new("src/indirect-clamp.hlsl"), "indirect-clamp.dxil");
     println!("cargo:rustc-cfg=gdkrt_dxc_clamp");
 }

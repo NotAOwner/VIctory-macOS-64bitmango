@@ -135,12 +135,15 @@ fn verdict<S>(
     waits: &[ValueWait],
     piece: &[(S, bool)],
     leaves: &dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
+    pending_leaves: Option<&dyn Fn(&ValueWait) -> Option<Option<bool>>>,
     read: &dyn Fn(u64, u8) -> Option<u64>,
     met_ahead: &dyn Fn(&ValueWait) -> bool,
 ) -> Verdict {
     let (mut via, mut unknown, mut memory) = (0, 0, false);
     for wait in waits {
-        match piece.iter().rev().find_map(|(s, _)| leaves(s, wait)) {
+        let from_piece = piece.iter().rev().find_map(|(s, _)| leaves(s, wait));
+        let resolved = from_piece.or_else(|| pending_leaves.and_then(|f| f(wait)));
+        match resolved {
             Some(Some(true)) => via += 1,
             Some(_) => return Verdict::Piece,
             None => match wait.holds(read) {
@@ -212,8 +215,9 @@ impl<S> Held<S> {
                         None => Decision::Blocked,
                         Some((Item::Segment(head, waits), since, fresh)) => {
                             let joining = w.joining.as_ref().expect("joining");
-                            let (leaves, can_join) = (joining.leaves, joining.can_join);
-                            let mut v = verdict(waits, &piece.segments, leaves, w.read, w.met_ahead);
+                            let (leaves, pending_leaves, can_join) =
+                                (joining.leaves, joining.pending_leaves, joining.can_join);
+                            let mut v = verdict(waits, &piece.segments, leaves, pending_leaves, w.read, w.met_ahead);
                             // What a piece left to the host GPU owes may be
                             // what they wait for: finished first, as
                             // without the switch, and looked at again.
@@ -228,7 +232,7 @@ impl<S> Held<S> {
                                     Vec::new()
                                 };
                                 if (w.owed)(waits.as_slice(), &next) {
-                                    v = verdict(waits, &piece.segments, leaves, w.read, w.met_ahead);
+                                    v = verdict(waits, &piece.segments, leaves, pending_leaves, w.read, w.met_ahead);
                                 }
                             }
                             match v {
@@ -440,7 +444,7 @@ mod tests {
             owed: &mut owed,
             ahead: false,
             met_ahead: &|_| false,
-            joining: Some(Joining { leaves: &leaves, can_join: &can_join, run: &mut run }),
+            joining: Some(Joining { leaves: &leaves, pending_leaves: None, can_join: &can_join, run: &mut run }),
         })
     }
 

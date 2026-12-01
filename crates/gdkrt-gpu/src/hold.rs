@@ -170,6 +170,9 @@ pub(crate) struct Joining<'a, S> {
     /// `Some(Some(holds))` if that one stores all of them as a known value,
     /// else `Some(None)` (a timestamp, or part of the bytes).
     pub(crate) leaves: &'a dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
+    /// Optional lookahead into writes already submitted ahead on the same FIFO
+    /// GPU queue (consulted when `leaves` returns `None`, before CPU memory).
+    pub(crate) pending_leaves: Option<&'a dyn Fn(&ValueWait) -> Option<Option<bool>>>,
     /// Whether a segment may join a piece (not empty) that holds segments of
     /// another queue, or that it joins through the piece's writes or
     /// Signals: the order of what the submission does on the CPU, and a cap.

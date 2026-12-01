@@ -805,6 +805,90 @@ pub(crate) fn physical_on() -> bool {
     })
 }
 
+/// CPU-visible Metal backing for XMem physical pages (`GPU=metal`):
+/// one shared `MTLBuffer` per physical section, with mapped title views
+/// remapped directly onto it via `mach_vm_remap` instead of wrapping each
+/// 64 KiB view separately.
+pub struct MetalPhysicalHeap {
+    handle: crate::metal::Handle,
+    gpu: u64,
+    address: usize,
+    len: usize,
+}
+
+impl MetalPhysicalHeap {
+    /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
+    /// (64 KiB aligned).
+    pub fn new(len: usize) -> Option<Self> {
+        if len == 0 || !len.is_multiple_of(PAGE) {
+            return None;
+        }
+        let buf = crate::metal::metal()?.new_buffer(len)?;
+        Some(Self {
+            handle: buf.handle,
+            gpu: buf.gpu,
+            address: buf.cpu,
+            len,
+        })
+    }
+
+    /// The CPU view, valid for the lifetime of this heap.
+    pub fn cpu_address(&self) -> usize {
+        self.address
+    }
+
+    /// The backing `(handle, byte_offset, gpu_address)` for a mapped slice at
+    /// `offset` bytes into this section.
+    pub fn slice(&self, offset: usize) -> (crate::metal::Handle, usize, u64) {
+        (self.handle, offset, self.gpu + offset as u64)
+    }
+
+    /// Replaces a Windows file view with the corresponding Metal buffer pages.
+    ///
+    /// # Safety
+    /// The caller owns the destination view and keeps this heap alive as
+    /// long as the view is mapped.
+    pub unsafe fn alias_view(&self, at: usize, offset: usize, len: usize) -> bool {
+        if at == 0
+            || len == 0
+            || [at, offset, len].iter().any(|n| !n.is_multiple_of(PAGE))
+            || offset.checked_add(len).is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        // SAFETY: the caller owns the view; the source range is in the live
+        // shared Metal buffer and checked above.
+        let remap = unsafe {
+            mach::remap_shared(
+                at as u64,
+                (self.address + offset) as u64,
+                len as u64,
+                mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
+            )
+        };
+        remap.msg == 0 && remap.kr == 0 && remap.address == at as u64
+    }
+}
+
+impl Drop for MetalPhysicalHeap {
+    fn drop(&mut self) {
+        crate::metal::memory::bury(self.handle);
+    }
+}
+
+/// Whether Metal backs XMem physical-page sections with shared `MTLBuffer`s
+/// remapped via `mach_vm_remap`.
+pub fn metal_physical_heaps() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = crate::metal::on() && crate::watch::rosetta() && crate::metal::metal().is_some();
+        if on {
+            tracing::info!("Metal physical-section heaps enabled (mach_vm_remap onto shared MTLBuffers)");
+        }
+        on
+    })
+}
+
 /// CPU-visible backing for a physical section of `len` bytes
 /// (`gdkrt_hle`'s `XMemAllocatePhysicalPages`), when [`physical_on`];
 /// `None` keeps the section a pagefile section.

@@ -117,6 +117,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     #[cfg(windows)]
+    if crate::metal::on() {
+        // SAFETY: the title passes `count` lists.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        crate::metal::queue::execute(this, lists);
+        return;
+    }
+    #[cfg(windows)]
     if crate::host::host().is_some() {
         let _inside = crate::flights::threads::Inside::enter();
         // SAFETY: the title passes `count` lists.
@@ -326,6 +333,7 @@ fn pump(held: &mut Holding, why: Why) {
     };
     let joining = crate::hold::joined::on().then_some(crate::hold::Joining {
         leaves: &leaves,
+        pending_leaves: None,
         can_join: &can_join,
         run: &mut run_joined,
     });
@@ -516,6 +524,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
+    if crate::metal::on() {
+        crate::metal::queue::signal(this, fence, value);
+        return S_OK;
+    }
+    #[cfg(windows)]
     {
         let _inside = crate::flights::threads::Inside::enter();
         let mut held = held();
@@ -548,6 +561,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    #[cfg(windows)]
+    if crate::metal::on() {
+        crate::metal::queue::wait(this, fence, value);
+        return S_OK;
     }
     #[cfg(windows)]
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
@@ -746,10 +764,16 @@ fn shown_plane(found: &[Vec<This>]) -> usize {
     let areas: Vec<u64> = found
         .iter()
         .map(|plane| {
-            plane.first().and_then(|&r| crate::resource::host_resource(r)).map_or(0, |t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
-                d.Width * u64::from(d.Height)
+            plane.first().map_or(0, |&r| {
+                if crate::metal::on() {
+                    crate::resource::texture_kind(r).map_or(0, |(w, h, _)| w * u64::from(h))
+                } else {
+                    crate::resource::host_resource(r).map_or(0, |t| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { t.GetDesc() };
+                        d.Width * u64::from(d.Height)
+                    })
+                }
             })
         })
         .collect();
@@ -800,7 +824,10 @@ extern "system" fn present(
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // mac: the frame's draws, for `KEYS=menu:` (`last_presented`).
     #[cfg(windows)]
-    note_last_frame(frame, crate::draw::drawn());
+    note_last_frame(
+        frame,
+        if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
+    );
     // mac: the auto-exposure's step (`EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
     // mac: `RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
@@ -863,6 +890,21 @@ extern "system" fn present(
     let shown = shown_plane(&found);
     #[cfg(windows)]
     log_planes(frame, planes, &found, shown);
+    #[cfg(windows)]
+    if crate::metal::on() {
+        crate::metal::queue::run_ready();
+        let plane = |i: usize| found.get(i).and_then(|p| p.first()).copied();
+        let size = plane(shown)
+            .and_then(crate::resource::texture_kind)
+            .map(|(w, h, _)| (w as u32, h));
+        let texture = plane(shown).and_then(crate::metal::texture::texture);
+        let overlay = (found.len() == 2 && crate::composite::wanted())
+            .then(|| plane(1 - shown))
+            .flatten()
+            .filter(|&o| Some(o) != plane(shown))
+            .and_then(crate::metal::texture::texture);
+        crate::metal::queue::present(frame, size, texture, overlay);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {
         // A frame's end for the frame recorder too, without its picture.

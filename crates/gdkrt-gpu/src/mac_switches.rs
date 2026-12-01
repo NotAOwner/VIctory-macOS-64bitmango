@@ -647,9 +647,22 @@ pub(crate) fn cross_page_reads() -> bool {
 pub(crate) fn wide_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = shader_opt_wide(std::env::var("SHADER_OPT").ok().as_deref());
+        let env = std::env::var("SHADER_OPT").ok();
+        let on = match env.as_deref() {
+            Some(v) => shader_opt_wide(Some(v)),
+            None => {
+                #[cfg(windows)]
+                {
+                    crate::metal::on()
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            }
+        };
         if on {
-            tracing::info!("SHADER_OPT=64: the dwords of one console load are read four a call where that is exact");
+            tracing::info!("wide_loads on: the dwords of one console load are read four a call where that is exact");
         }
         on
     })

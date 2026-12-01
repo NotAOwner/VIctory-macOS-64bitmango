@@ -188,6 +188,12 @@ pub(crate) fn light_now() -> (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync:
     (live_level().unwrap_or_else(level), tint(), follow(), sky)
 }
 
+/// Same level, tint and sky-following parameters as [`light_now`], without the
+/// D3D12 sky texture (for the Metal backend's `AMBIENT=estimate`).
+pub(crate) fn light_settings() -> (f32, [f32; 3], Option<[f32; 3]>) {
+    (live_level().unwrap_or_else(level), tint(), follow())
+}
+
 /// The light follows the sky: its level and colour are the sky image's mean
 /// times a gain, over a least bluish level. Hand-set levels that looked
 /// right in the fork were 0.07 at night, 0.3 at dusk and 1.4 at noon (runs

@@ -73,7 +73,7 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
-    crate::host::host().is_some_and(crate::host::Host::wave32)
+    crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
 }
 
 /// This file, whose `encode` and `decode` define the entries.
@@ -587,6 +587,15 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     // `READ_MARKS=0|host|verify`, `WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
     let key = marks_key(key, options);
+    // Metal omits view-mark writes (`view_marks: false`), which gets its own cache key.
+    let key = if !options.view_marks {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no view marks");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -634,7 +643,7 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         [false; 2]
     };
     gdkrt_shader::emit::Options {
-        view_marks: true,
+        view_marks: !crate::metal::on(),
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),

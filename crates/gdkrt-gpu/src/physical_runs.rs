@@ -39,6 +39,36 @@ static VIEWS: Mutex<BTreeMap<usize, (usize, usize, usize)>> = Mutex::new(BTreeMa
 
 /// `xmem` mapped `len` bytes of `section` from page `index` at `at`.
 pub fn mapped(at: usize, len: usize, section: usize, index: usize) {
+    #[cfg(windows)]
+    if crate::metal::on() {
+        crate::metal::memory::wrap(at, len);
+    }
+    if counting() {
+        VIEWS_NOW.fetch_add(1, Relaxed);
+    }
+    if on() {
+        VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at, (len, section, index));
+    }
+}
+
+/// `xmem` mapped `len` bytes of a Metal-backed `section` (`handle`, byte
+/// `base_offset`, GPU address `gpu`) from page `index` at `at`.
+#[cfg(windows)]
+pub fn mapped_metal(
+    at: usize,
+    len: usize,
+    handle: u64,
+    base_offset: usize,
+    gpu: u64,
+    section: usize,
+    index: usize,
+) {
+    if crate::metal::on() {
+        crate::metal::memory::wrap_slice(at, len, handle, base_offset, gpu);
+    }
     if counting() {
         VIEWS_NOW.fetch_add(1, Relaxed);
     }

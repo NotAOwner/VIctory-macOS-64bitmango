@@ -14,6 +14,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod ahead;
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod metal;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
@@ -73,6 +75,10 @@ pub(crate) struct Heap {
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
+    /// mac: the Metal twin (`GPU=metal`), heap-allocated in `Arc` so
+    /// its address is pinned before `scan()` registers slots.
+    #[cfg(windows)]
+    metal: std::sync::OnceLock<Option<std::sync::Arc<metal::MetalHeap>>>,
     /// A shader-visible heap in the title's memory, tracked: the title also
     /// copies descriptors into it itself, as bytes (`sync_heaps`).
     #[cfg(windows)]
@@ -125,6 +131,46 @@ impl Heap {
                 Some(h)
             })
             .as_ref()
+    }
+
+    /// The Metal twin, made on first use with every slot the title wrote so
+    /// far (`GPU=metal`).
+    #[cfg(windows)]
+    pub(crate) fn metal(&self) -> Option<&metal::MetalHeap> {
+        if let Some(h) = self.metal.get() {
+            return h.as_deref();
+        }
+        if !crate::metal::on()
+            || self.desc.flags & SHADER_VISIBLE == 0
+            || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+        {
+            return None;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.metal
+            .get_or_init(|| {
+                let step = u64::from(increment(self.desc.kind)?);
+                let h = metal::MetalHeap::new(self.samplers(), self.desc.count)?;
+                h.scan(self.start, step);
+                pending.clear();
+                Some(h)
+            })
+            .as_deref()
+    }
+
+    /// The Metal twin if it is already made (never allocates).
+    #[cfg(windows)]
+    pub(crate) fn metal_made(&self) -> Option<&metal::MetalHeap> {
+        self.metal.get()?.as_deref()
+    }
+
+    /// `(start, end, step, twin)` cached on a command list when bound via `SetDescriptorHeaps`.
+    #[cfg(windows)]
+    pub(crate) fn metal_span(&'static self) -> Option<(u64, u64, u64, &'static metal::MetalHeap)> {
+        let step = u64::from(increment(self.desc.kind)?);
+        let twin = self.metal()?;
+        let end = self.start.saturating_add(u64::from(self.desc.count).saturating_mul(step));
+        Some((self.start, end, step, twin))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
@@ -217,6 +263,18 @@ fn mirror(handle: u64) {
         return;
     };
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::metal::on() {
+        match heap.metal.get() {
+            None => pending.push(index),
+            Some(twin) => {
+                drop(pending);
+                if let Some(twin) = twin {
+                    twin.mirror(index, handle);
+                }
+            }
+        }
+        return;
+    }
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
@@ -318,6 +376,101 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
+        if crate::metal::on() {
+            if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) {
+                let step = u64::from(step);
+                let told = reports::told(start, heap.desc.count);
+                if told == reports::Told::Use {
+                    let reported = reports::take(start);
+                    if !reported.is_empty() {
+                        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
+                        let mut reg_end = 0u64;
+                        let mut reg_ok = false;
+                        let mut slots_n = 0u64;
+                        for (first, n) in reported {
+                            let end = (first + n).min(heap.desc.count);
+                            let mut cur = first;
+                            while cur < end {
+                                let at = start + u64::from(cur) * step;
+                                if at >= reg_end {
+                                    let (rend, ok) = crate::host::source_region(at as usize);
+                                    reg_end = rend as u64;
+                                    reg_ok = ok;
+                                }
+                                let seg_end =
+                                    ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
+                                let next = seg_end.max(cur + 1).min(end);
+                                if reg_ok && seg_end > cur {
+                                    ranges.push((cur, seg_end));
+                                    slots_n += u64::from(seg_end - cur);
+                                }
+                                cur = next;
+                            }
+                        }
+                        if slots_n >= 4096 && ranges.len() >= 4 {
+                            use rayon::prelude::*;
+                            let workers = rayon::current_num_threads().clamp(1, 6);
+                            let chunk = ranges.len().div_ceil(workers);
+                            ranges.par_chunks(chunk).for_each(|slice| {
+                                twin.sync_ranges(slice, start, step);
+                            });
+                        } else if !ranges.is_empty() {
+                            twin.sync_ranges(&ranges, start, step);
+                        }
+                    }
+                }
+                let need_written = told != reports::Told::Use || reports::ask_due(crate::frame::current());
+                if need_written && let Some(written) = &heap.written && !written.clean() {
+                    let runs = written.take(start as usize, usize::MAX);
+                    let mut ranges: Vec<(u32, u32)> = Vec::new();
+                    let mut reg_end = 0u64;
+                    let mut reg_ok = false;
+                    for (from, to) in runs {
+                        let (from, to) = (from as u64, to as u64);
+                        let mut at = from;
+                        while at < to {
+                            if at >= reg_end {
+                                let (rend, ok) = crate::host::source_region(at as usize);
+                                reg_end = rend as u64;
+                                reg_ok = ok;
+                            }
+                            let seg_end = reg_end.min(to);
+                            if reg_ok {
+                                let first = (at.max(start) - start) / step;
+                                let last = (seg_end.saturating_sub(start))
+                                    .div_ceil(step)
+                                    .min(u64::from(heap.desc.count));
+                                if first < last {
+                                    let mut c = first as u32;
+                                    let end_u = last as u32;
+                                    while c < end_u {
+                                        let next = (c + 2048).min(end_u);
+                                        ranges.push((c, next));
+                                        c = next;
+                                    }
+                                }
+                            }
+                            at = seg_end.max(at + 1);
+                        }
+                    }
+                    if ranges.len() >= 4 {
+                        use rayon::prelude::*;
+                        let workers = rayon::current_num_threads().clamp(1, 6);
+                        let chunk = ranges.len().div_ceil(workers);
+                        ranges.par_chunks(chunk).for_each(|slice| {
+                            twin.sync_ranges(slice, start, step);
+                        });
+                    } else if !ranges.is_empty() {
+                        twin.sync_ranges(&ranges, start, step);
+                    }
+                }
+                twin.sync_forgotten(start, step);
+                if heap.written.is_none() && twin.scan_due(crate::frame::current()) {
+                    twin.scan(start, step);
+                }
+            }
+            continue;
+        }
         let (Some(Some(host)), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
@@ -1207,6 +1360,16 @@ impl std::fmt::Debug for ViewPin {
 }
 
 #[cfg(any(windows, test))]
+impl ViewPin {
+    /// Whether dropping this pin releases any underlying COM resource reference.
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn has_held(&self) -> bool {
+        self.held[0] != 0 || self.held[1] != 0
+    }
+}
+
+#[cfg(any(windows, test))]
 impl Drop for ViewPin {
     fn drop(&mut self) {
         for r in self.held.into_iter().filter(|&r| r != 0) {
@@ -1253,6 +1416,53 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     // the references taken on the others may be their last.
     let pin = ViewPin { view, held };
     all.then_some(pin)
+}
+
+/// Resolves a batch of `(index, generation)` records under at most one shared
+/// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
+#[cfg(windows)]
+fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
+    let mut out: Vec<Option<ViewPin>> = Vec::with_capacity(records.len());
+    let mut failed: Vec<ViewPin> = Vec::new();
+    let mut views = None;
+    for &(i, generation) in records {
+        if inline::kind(generation) != 0 {
+            out.push(inline::view_of(i, generation).map(|view| ViewPin { view, held: [0; 2] }));
+            continue;
+        }
+        let guard = views.get_or_insert_with(views_read);
+        let Some((view, current)) = guard.list.get(i as usize) else {
+            out.push(None);
+            continue;
+        };
+        if *current != generation {
+            out.push(None);
+            continue;
+        }
+        let view = view.clone();
+        let mut held = [0usize; 2];
+        let mut all = true;
+        for (slot, r) in view.resources().into_iter().enumerate() {
+            if r == 0 {
+                continue;
+            }
+            if crate::object::try_add_ref(r as This) {
+                held[slot] = r;
+            } else {
+                all = false;
+            }
+        }
+        let pin = ViewPin { view, held };
+        if all {
+            out.push(Some(pin));
+        } else {
+            failed.push(pin);
+            out.push(None);
+        }
+    }
+    drop(views);
+    drop(failed);
+    out
 }
 
 /// For each record (tag, index, generation): whether it names a view that
@@ -1515,6 +1725,8 @@ pub(crate) extern "system" fn create_heap(
         host: std::sync::OnceLock::new(),
         #[cfg(windows)]
         pending: Default::default(),
+        #[cfg(windows)]
+        metal: std::sync::OnceLock::new(),
         #[cfg(windows)]
         // From notmytempo gdkrt-buffer-tracking.patch (`buffer_only`,
         // `TRACK_BUFFER_ONLY`; ours `NMT_PAGES=heaps`): no

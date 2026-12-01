@@ -78,10 +78,18 @@ pub enum Mode {
     Use,
 }
 
-/// `HEAP_REPORTS`, read once.
+/// `HEAP_REPORTS`, read once. Defaults on under `GPU=metal`
+/// unless explicitly set (e.g. `HEAP_REPORTS=0`).
 pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| mode_of(std::env::var("HEAP_REPORTS").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let var = std::env::var("HEAP_REPORTS").ok();
+        #[cfg(windows)]
+        if var.is_none() && crate::metal::on() {
+            return Mode::Use;
+        }
+        mode_of(var.as_deref())
+    })
 }
 
 /// The switch's rule: unset, empty or `0` off; `check`; anything else on.
@@ -99,10 +107,17 @@ pub fn wanted() -> bool {
 }
 
 /// Frames between the fallback's askings of the write watch
-/// (`HEAP_REPORTS_EVERY=<frames>`, 8 if not given, 1 at least).
+/// (`HEAP_REPORTS_EVERY=<frames>`, 8 if not given, 30 on Metal, 1 at least).
 fn every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| every_of(std::env::var("HEAP_REPORTS_EVERY").ok().as_deref()))
+    *N.get_or_init(|| {
+        let var = std::env::var("HEAP_REPORTS_EVERY").ok();
+        #[cfg(windows)]
+        if var.is_none() && crate::metal::on() {
+            return 30;
+        }
+        every_of(var.as_deref())
+    })
 }
 
 fn every_of(value: Option<&str>) -> u64 {
