@@ -645,7 +645,18 @@ pub(crate) fn land_all(backs: &[Arc<Back>]) {
 /// or its texels cannot be tiled.
 #[cfg(windows)]
 fn land(back: &Back) {
-    let ticket = &back.ticket;
+    land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes as usize);
+}
+
+#[cfg(windows)]
+fn land_raw(
+    ticket: &Ticket,
+    layout: &gdkrt_formats::texture::Layout,
+    mips: u32,
+    subs: &[Sub],
+    data: usize,
+    bytes: usize,
+) {
     if !ticket.valid() {
         count(STALE, 1);
         return;
@@ -658,12 +669,12 @@ fn land(back: &Back) {
         return;
     }
     // SAFETY: the read-back buffer's persistent mapping, `bytes` long,
-    // which the list that has run copied into; the buffer lives with `back`.
-    let mapped = unsafe { std::slice::from_raw_parts(back.data as *const u8, back.bytes as usize) };
-    if let Err((e, mip, slice)) = tile_all(&back.layout, back.mips, &back.subs, mapped, &mut tiled) {
+    // which the list that has run copied into; the buffer lives with its owner.
+    let mapped = unsafe { std::slice::from_raw_parts(data as *const u8, bytes) };
+    if let Err((e, mip, slice)) = tile_all(layout, mips, subs, mapped, &mut tiled) {
         count(UNTILED, 1);
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(?e, mip, slice, desc = ?back.layout.desc, "a texture copied back could not be tiled (logged once)"));
+        ONCE.call_once(|| tracing::warn!(?e, mip, slice, desc = ?layout.desc, "a texture copied back could not be tiled (logged once)"));
         return;
     }
     if TICKETS.while_valid(ticket, || write_title(ticket.at, &tiled)) {
@@ -672,6 +683,180 @@ fn land(back: &Back) {
     } else {
         count(STALE, 1);
     }
+}
+
+/// A Metal texture written by shaders/passes that will be copied back into
+/// tiled title memory when its command-list segment closes.
+#[cfg(windows)]
+pub(crate) struct MetalTarget {
+    texture: Arc<crate::metal::texture::MetalTexture>,
+    layout: gdkrt_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+}
+
+#[cfg(windows)]
+impl MetalTarget {
+    pub(crate) fn new(resource: This) -> Option<MetalTarget> {
+        let kind = crate::resource::texture_kind(resource)?;
+        let texture = crate::metal::texture::texture(resource)?;
+        let refused = |why: std::fmt::Arguments| {
+            if first_time(kind, 1) {
+                tracing::warn!(kind = describe(&kind), ?resource, "a texture of a kind copied back is not: {why}");
+            }
+        };
+        if crate::metal::format::has_depth(texture.format) || crate::metal::format::has_stencil(texture.format) {
+            refused(format_args!("a depth/stencil texture"));
+            return None;
+        }
+        let Some((layout, at, size)) = crate::resource::title_texture(resource) else {
+            refused(format_args!("no console layout of one plane inside its memory"));
+            return None;
+        };
+        if !layout.addressable() {
+            refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
+            return None;
+        }
+        let end = at.checked_add(size).filter(|_| at != 0 && size != 0)?;
+        // Mark GPU-written so our tiled write-back to title memory is never
+        // mistaken for a title CPU write and re-uploaded to Metal.
+        texture.gpu_wrote();
+        if first_time(kind, 0) {
+            tracing::info!(
+                kind = describe(&kind),
+                ?resource,
+                at = format_args!("{at:#x}"),
+                size,
+                swizzle = ?layout.desc.swizzle,
+                mips = layout.desc.mips,
+                "the first texture of a kind copied back written through a bound view (Metal)"
+            );
+        }
+        Some(MetalTarget { texture, layout, ticket: TICKETS.track(resource as usize, at, end) })
+    }
+
+    pub(crate) fn owner(&self) -> usize {
+        self.ticket.owner
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.ticket.valid()
+    }
+}
+
+/// Recorded Metal GPU->CPU texture copy-back awaiting GPU completion.
+#[cfg(windows)]
+pub(crate) struct MetalBack {
+    buffer: crate::metal::Handle,
+    data: usize,
+    bytes: usize,
+    subs: Vec<Sub>,
+    mips: u32,
+    layout: gdkrt_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+}
+
+// SAFETY: `data` points into Metal shared buffer `buffer`, kept alive until Drop.
+#[cfg(windows)]
+unsafe impl Send for MetalBack {}
+#[cfg(windows)]
+unsafe impl Sync for MetalBack {}
+
+#[cfg(windows)]
+impl Drop for MetalBack {
+    fn drop(&mut self) {
+        if self.buffer != 0 {
+            crate::metal::memory::bury(self.buffer);
+        }
+    }
+}
+
+/// Records Metal blit downloads for every subresource of `target` into a shared
+/// read-back buffer; lands into tiled title memory once the GPU finishes.
+#[cfg(windows)]
+pub(crate) fn record_metal(
+    stream: &mut crate::metal::Stream,
+    target: MetalTarget,
+) -> Option<(Arc<MetalBack>, Arc<crate::metal::texture::MetalTexture>)> {
+    if !target.valid() {
+        count(STALE, 1);
+        return None;
+    }
+    let m = crate::metal::metal()?;
+    let t = target.texture;
+    let mips = t.mips.max(1);
+    let slices = if t.kind == crate::metal::texture::kind::THREE { 1 } else { t.depth_or_layers.max(1) };
+    if (mips, slices) != (target.layout.desc.mips, target.layout.slices) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                mips,
+                slices,
+                layout = ?target.layout.desc,
+                "a Metal texture copied back has other mips or slices: not copied"
+            );
+        });
+        return None;
+    }
+    let element = u64::from(target.layout.desc.element_bytes);
+    if element == 0 {
+        return None;
+    }
+    let mut subs = Vec::with_capacity((mips * slices) as usize);
+    let mut total = 0u64;
+    for _slice in 0..slices {
+        for mip in 0..mips {
+            let info = target.layout.mips.get(mip as usize)?;
+            let pitch = (u64::from(info.width) * element).next_multiple_of(256);
+            let rows = info.height;
+            let image = pitch.checked_mul(u64::from(rows))?;
+            let offset = total.next_multiple_of(256);
+            total = offset.checked_add(image)?;
+            subs.push(Sub { offset, pitch: u32::try_from(pitch).ok()?, rows, depth: 1 });
+        }
+    }
+    let bytes = usize::try_from(total).ok().filter(|&b| b > 0)?;
+    let buf = m.new_buffer(bytes.next_multiple_of(256))?;
+    for slice in 0..slices {
+        for mip in 0..mips {
+            let s = subs[(slice * mips + mip) as usize];
+            let mip_w = (t.width >> mip).max(1);
+            let mip_h = (t.height >> mip).max(1);
+            let image = u64::from(s.pitch) * u64::from(s.rows);
+            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, 1], buf.handle, s.offset, u64::from(s.pitch), image);
+        }
+    }
+    count(RECORDED, 1);
+    Some((
+        Arc::new(MetalBack {
+            buffer: buf.handle,
+            data: buf.cpu,
+            bytes,
+            subs,
+            mips,
+            layout: target.layout,
+            ticket: target.ticket,
+        }),
+        t,
+    ))
+}
+
+/// Lands completed Metal texture copy-backs in submission order (deduplicating
+/// multiple writes to the same texture within one completed batch).
+#[cfg(windows)]
+pub(crate) fn land_all_metal(backs: &[Arc<MetalBack>]) {
+    if backs.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let keys: Vec<(usize, usize)> = backs.iter().map(|b| (b.ticket.owner, b.ticket.at)).collect();
+    for (back, lands) in backs.iter().zip(last_of_each(&keys)) {
+        if lands {
+            land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes);
+        } else {
+            count(LATER, 1);
+        }
+    }
+    count(MICROS, started.elapsed().as_micros() as u64);
 }
 
 /// Writes `bytes` into title memory at `at` as the layer writes its other

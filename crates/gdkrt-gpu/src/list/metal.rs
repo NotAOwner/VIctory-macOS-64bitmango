@@ -170,6 +170,8 @@ pub(crate) struct Segment {
     buffer_uploads: Vec<BufferUpload>,
     /// Unwrapped texture-to-buffer staging downloads copied back on completion.
     buffer_downloads: Vec<BufferDownload>,
+    /// `TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
+    pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
@@ -291,6 +293,8 @@ pub(crate) struct Recording {
     twin_uses: std::collections::HashMap<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
+    /// `TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
+    texback_targets: Vec<crate::texback::MetalTarget>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -449,8 +453,29 @@ impl Recording {
         self.close_with(Vec::new());
     }
 
+    fn note_texback(&mut self, resource: This) {
+        if !crate::texback::wanted(resource)
+            || self.texback_targets.iter().any(|t| t.owner() == resource as usize && t.valid())
+        {
+            return;
+        }
+        if let Some(target) = crate::texback::MetalTarget::new(resource) {
+            self.texback_targets.push(target);
+        }
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.end_pass();
+        if !self.texback_targets.is_empty() {
+            self.current.stream.barrier();
+            for target in self.texback_targets.drain(..) {
+                if let Some((back, tex)) = crate::texback::record_metal(&mut self.current.stream, target) {
+                    self.current.texbacks.push(back);
+                    self.current.keep.push(tex);
+                }
+            }
+            self.current.stream.barrier();
+        }
         self.wrap_cache = [None; 8];
         self.root_cache = [None; 16];
         self.cache_epoch = 0;
@@ -785,6 +810,9 @@ impl Recording {
                                     if let Some(dt) = prev.depth_at(idx) {
                                         self.pending_twin_uses.push(dt);
                                     }
+                                    if let Some(res) = prev.texback_at(idx) {
+                                        self.note_texback(res);
+                                    }
                                 }
                                 dirty_heap.clear();
                             } else {
@@ -792,6 +820,9 @@ impl Recording {
                                 for &(idx, _) in &dirty_stack[..dirty_len] {
                                     if let Some(dt) = prev.depth_at(idx) {
                                         self.pending_twin_uses.push(dt);
+                                    }
+                                    if let Some(res) = prev.texback_at(idx) {
+                                        self.note_texback(res);
                                     }
                                 }
                             }
@@ -807,8 +838,13 @@ impl Recording {
                             dirty_heap.extend_from_slice(&dirty_stack);
                             dirty_heap.push((index, at));
                         }
-                    } else if let Some(dt) = twin.depth_at(index) {
-                        self.pending_twin_uses.push(dt);
+                    } else {
+                        if let Some(dt) = twin.depth_at(index) {
+                            self.pending_twin_uses.push(dt);
+                        }
+                        if let Some(res) = twin.texback_at(index) {
+                            self.note_texback(res);
+                        }
                     }
                 }
             }
@@ -820,12 +856,18 @@ impl Recording {
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
                     }
+                    if let Some(res) = twin.texback_at(idx) {
+                        self.note_texback(res);
+                    }
                 }
             } else if dirty_len > 0 {
                 twin.sync_indices(&mut dirty_stack[..dirty_len]);
                 for &(idx, _) in &dirty_stack[..dirty_len] {
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
+                    }
+                    if let Some(res) = twin.texback_at(idx) {
+                        self.note_texback(res);
                     }
                 }
             }
@@ -910,20 +952,27 @@ impl Recording {
         self.end_pass();
         let mut colors = Vec::new();
         let mut size = (0, 0);
+        let mut back_colors = Vec::new();
         for record in &self.colors {
-            let attachment = match record.and_then(|r| attachment(&r, false)) {
-                Some((a, t, dims)) => {
+            let attachment = match record.and_then(|r| attachment(&r, false).map(|x| (r.resource, x))) {
+                Some((res, (a, t, dims))) => {
                     // What every target holds, as D3D12 renders only
                     // there (a store past a smaller target faults).
                     size = smallest(size, dims);
                     t.written.store(crate::frame::current(), Ordering::Relaxed);
                     crate::metal::texture::note_target(&t);
                     self.current.keep.push(t);
+                    if crate::texback::wanted(res) {
+                        back_colors.push(res);
+                    }
                     a
                 }
                 None => Attachment::default(),
             };
             colors.push((attachment, [0.0; 4]));
+        }
+        for res in back_colors {
+            self.note_texback(res);
         }
         let depth = self.depth.and_then(|r| {
             let (_, words) = r.key();
@@ -2133,6 +2182,7 @@ impl Recording {
                 s.barrier();
                 to.gpu_wrote();
                 self.current.keep.extend([from, to]);
+                self.note_texback(dst.resource);
                 true
             }
             (true, false) => {

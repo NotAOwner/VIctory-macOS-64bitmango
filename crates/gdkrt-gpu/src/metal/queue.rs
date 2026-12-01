@@ -322,8 +322,13 @@ fn complete() -> bool {
 }
 
 fn pay(owed: Owed) {
+    let mut texbacks = Vec::new();
     for seg in &owed.segments {
         seg.finish_downloads();
+        texbacks.extend_from_slice(&seg.texbacks);
+    }
+    if !texbacks.is_empty() {
+        crate::texback::land_all_metal(&texbacks);
     }
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);

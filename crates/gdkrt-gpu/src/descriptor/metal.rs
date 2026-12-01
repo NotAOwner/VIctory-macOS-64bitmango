@@ -84,6 +84,7 @@ struct SlotMeta {
     missed_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    texback: Option<usize>,
 }
 
 /// A title heap's Metal twin.
@@ -122,6 +123,10 @@ pub(crate) struct MetalHeap {
     depth_slots: RwLock<HashMap<u32, (Arc<crate::metal::texture::MetalTexture>, bool)>>,
     /// Lock-free bitset mirroring keys in `depth_slots` so non-depth slots skip locking.
     depth_bits: Box<[AtomicU64]>,
+    /// Slots holding an unordered view of a texture kind named by `crate::texback`.
+    texback_slots: RwLock<HashMap<u32, usize>>,
+    /// Lock-free bitset mirroring keys in `texback_slots`.
+    texback_bits: Box<[AtomicU64]>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -191,6 +196,8 @@ impl MetalHeap {
             strides: None,
             depth_slots: RwLock::new(HashMap::new()),
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            texback_slots: RwLock::new(HashMap::new()),
+            texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -266,6 +273,15 @@ impl MetalHeap {
             return None;
         }
         self.depth_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
+    }
+
+    /// If slot `index` holds an unordered view of a `crate::texback` texture, returns its title resource.
+    pub(crate) fn texback_at(&self, index: u32) -> Option<This> {
+        let idx = index as usize;
+        if idx >= self.count as usize || (self.texback_bits[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63))) == 0 {
+            return None;
+        }
+        self.texback_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).map(|&r| r as This)
     }
 
     /// Makes every slot's entry again where its record changed: slot `i`'s
@@ -537,6 +553,10 @@ impl MetalHeap {
             old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
         // SAFETY: inside our entries.
@@ -583,6 +603,7 @@ impl MetalHeap {
         };
         let new_tex = meta.texture;
         let new_depth = meta.depth;
+        let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
         let words = if self.memory.is_some() {
@@ -630,6 +651,13 @@ impl MetalHeap {
         } else if (self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
             old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        }
+        if let Some(tb) = new_texback {
+            self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tb);
+            self.texback_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+        } else if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), entry) };
@@ -975,6 +1003,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     Some(e) => e,
                     None => {
                         meta.depth = None;
+                        meta.texback = None;
                         null_view(desc.as_ref(), unordered)
                     }
                 },
@@ -1182,6 +1211,9 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
     if unordered {
         crate::metal::texture::note_unordered(&t);
+        if crate::texback::wanted(resource) {
+            meta.texback = Some(resource as usize);
+        }
         // Depth/stencil textures written via compute UAV route to their writable
         // colour twin (matching `crate::twin` on D3D12, e.g. 16-bit material depth
         // and shadow-map copies).

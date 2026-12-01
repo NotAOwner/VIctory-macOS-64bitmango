@@ -107,6 +107,7 @@ fn make() -> Result<Metal, String> {
         call_ns,
         "Metal device ready through the bridge"
     );
+    crate::texback::announce();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -438,6 +439,7 @@ impl Metal {
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
+            crate::texback::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),

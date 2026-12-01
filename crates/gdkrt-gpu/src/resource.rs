@@ -4148,6 +4148,99 @@ mod tests {
         }
     }
 
+    /// Metal counterpart of `a_texture_shaders_wrote_lands_tiled_in_title_memory`:
+    /// uploads known texels across 3 mips of a 64x64 R32G32_FLOAT texture,
+    /// records Metal copy-backs via `texback::record_metal`, releases the second
+    /// texture before landing, and checks that tiled texels land accurately for
+    /// the live texture while the released one stays untouched.
+    #[cfg(windows)]
+    #[test]
+    fn a_metal_texture_shaders_wrote_lands_tiled_in_title_memory() {
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED a_metal_texture_shaders_wrote_lands_tiled_in_title_memory: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 3) };
+        let h = heap(1 << 20);
+        let place = |offset: u64| {
+            let mut out = null;
+            assert_eq!(create_placed(null, h, offset, &desc, 0, null.cast(), iid, &mut out), S_OK);
+            out
+        };
+        let (image, freed) = (place(0), place(1 << 19));
+        let (layout, at, size) = title_texture(image).expect("one plane inside its memory");
+        let (_, freed_at, _) = title_texture(freed).unwrap();
+        for p in [at, freed_at] {
+            // SAFETY: the textures' title memory, inside our heap.
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0xcd, size) };
+        }
+        let texel = |mip: u32, x: u32, y: u32| ((u64::from(mip) + 1) << 48 | u64::from(y) << 16 | u64::from(x)).to_le_bytes();
+        let mut staging_bytes = 0usize;
+        let mut mip_locs = Vec::new();
+        for mip in 0..3u32 {
+            let (w, h) = ((64u32 >> mip).max(1), (64u32 >> mip).max(1));
+            let pitch = (w as usize * 8).next_multiple_of(256);
+            let offset = staging_bytes.next_multiple_of(256);
+            staging_bytes = offset + pitch * h as usize;
+            mip_locs.push((mip, w, h, pitch, offset));
+        }
+        let src = m.new_buffer(staging_bytes.next_multiple_of(256)).expect("staging buffer");
+        for &(mip, w, h, pitch, offset) in &mip_locs {
+            for y in 0..h {
+                for x in 0..w {
+                    let dst = src.cpu + offset + y as usize * pitch + x as usize * 8;
+                    // SAFETY: inside `src`, allocated for `staging_bytes`.
+                    unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, 8) }.copy_from_slice(&texel(mip, x, y));
+                }
+            }
+        }
+        let mut stream = crate::metal::Stream::default();
+        let mut backs = Vec::new();
+        let mut keep = Vec::new();
+        for target_res in [image, freed] {
+            let mt = crate::metal::texture::texture(target_res).expect("metal texture");
+            for &(mip, w, h, pitch, offset) in &mip_locs {
+                let image_bytes = (pitch * h as usize) as u64;
+                stream.upload(src.handle, offset as u64, pitch as u64, image_bytes, mt.handle, mip, 0, [0, 0, 0], [w, h, 1]);
+            }
+            stream.barrier();
+            let target = crate::texback::MetalTarget::new(target_res).expect("metal texback target");
+            let (back, tex) = crate::texback::record_metal(&mut stream, target).expect("record metal texback");
+            backs.push(back);
+            keep.push(tex);
+        }
+        let serial = m.submit(&mut stream).expect("metal submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "metal wait timed out");
+        // Release the second texture before landing: its ticket must prevent any write.
+        assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
+        crate::texback::land_all_metal(&backs);
+        crate::texback::force(false);
+        // SAFETY: the textures' title memory, inside our heap.
+        let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
+        let landed = memory(at);
+        let mut covered = vec![false; size];
+        for &(mip, w, h, _, _) in &mip_locs {
+            for y in 0..h {
+                for x in 0..w {
+                    let t = layout.offset(mip, x, y, 0).unwrap() as usize;
+                    assert_eq!(landed[t..t + 8], texel(mip, x, y), "mip {mip} ({x}, {y})");
+                    covered[t..t + 8].fill(true);
+                }
+            }
+        }
+        assert!(landed.iter().zip(&covered).all(|(&b, &c)| c || b == 0xcd), "bytes no texel covers kept");
+        assert!(memory(freed_at).iter().all(|&b| b == 0xcd), "nothing lands for a released texture");
+        drop(backs);
+        drop(keep);
+        m.release(src.handle);
+        for r in [image, h] {
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        }
+    }
+
     /// Two queues, as the title's: a compute list copies a buffer,
     /// then waits for a value a graphics list writes at its end, then reads
     /// back the texture that graphics list fills. Submitted first, its first
