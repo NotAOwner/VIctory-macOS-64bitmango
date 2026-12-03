@@ -593,7 +593,7 @@ fn results(waves: usize, lanes: usize, reads: &[usize], sets: usize) -> Vec<Vec<
 /// The console's result: every lane gets the read lane's value.
 fn console(all: usize, reads: &[usize]) -> Vec<u32> {
     (0..reads.len())
-        .flat_map(|e| std::iter::repeat(value(e, reads[e])).take(all))
+        .flat_map(|e| std::iter::repeat_n(value(e, reads[e]), all))
         .collect()
 }
 

@@ -589,6 +589,9 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
 /// Past this many ranges, [`reach`] joins across the smallest gaps.
 const REACH_MOST: usize = 4096;
 
+/// What a page table's programs can write: byte ranges of title memory.
+pub(crate) type Reach = Arc<Vec<(usize, usize)>>;
+
 /// mac (`LANDER=2`, `crate::host::relay`; 30 November): what the
 /// programs of a list using view heap `key`'s page table can write in title
 /// memory, as the table stands (a flight's plan at its hand-over; the table
@@ -597,7 +600,7 @@ const REACH_MOST: usize = 4096;
 /// (an address reaches memory only through the table, and memory no copy
 /// holds takes no writes), joined; past [`REACH_MOST`] ranges across the
 /// smallest gaps. Made once per table. `None`: the heap has no table.
-pub(crate) fn reach(key: usize) -> Option<Arc<Vec<(usize, usize)>>> {
+pub(crate) fn reach(key: usize) -> Option<Reach> {
     let shared = shared();
     let (_, s) = shared.iter().find(|(k, _)| *k == key)?;
     let layout = &s.layout;

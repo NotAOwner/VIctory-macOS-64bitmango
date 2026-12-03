@@ -30,6 +30,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once from the command line: boxing a variant's fields would only clutter the clap derive.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.

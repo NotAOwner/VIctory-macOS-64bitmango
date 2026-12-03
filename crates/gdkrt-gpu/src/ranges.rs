@@ -290,7 +290,8 @@ mod tests {
             set
         };
         let (x, other, none) = (reads(&[(0x1fe0, 0x2000)]), reads(&[(0x9000, 0x9040)]), reads(&[]));
-        let splits = |lists: &[(&Ranges, &[(usize, usize)], bool)]| copy_order_splits(lists.iter().copied());
+        type List<'a> = (&'a Ranges, &'a [(usize, usize)], bool);
+        let splits = |lists: &[List<'_>]| copy_order_splits(lists.iter().copied());
         // Nothing to split: no copies, a copy elsewhere, a copy before any
         // read, a copy into what only a later list reads.
         assert!(splits(&[]).is_empty());

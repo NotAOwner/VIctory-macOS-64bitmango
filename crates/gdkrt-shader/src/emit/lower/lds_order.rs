@@ -851,7 +851,7 @@ fn implicit(inst: &Inst) -> (Vec<Reg>, Vec<Reg>) {
             ..
         } => {
             let loads = !(name.contains("_store") || name.contains("_atomic_"));
-            named.extend(Some(data).filter(|_| !loads));
+            named.extend((!loads).then_some(data));
             named.extend(addr.iter().chain([rsrc]).chain(sampler));
             loads && !d16
         }

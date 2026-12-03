@@ -93,6 +93,9 @@ impl<S> Unordered<S> {
     }
 }
 
+/// An answer of [`Fast::answer`] and the generation it is of.
+type KeptAnswer<S> = (u64, Arc<[Write<S>]>);
+
 /// The parts of a census outside its lock.
 pub(crate) struct Fast<S> {
     /// Counted up, under the census lock, at every change of the census's
@@ -100,7 +103,7 @@ pub(crate) struct Fast<S> {
     generation: AtomicU64,
     /// The last answer of [`Fast::answer`] and the generation it is of;
     /// none since the last change.
-    kept: Mutex<Option<(u64, Arc<[Write<S>]>)>>,
+    kept: Mutex<Option<KeptAnswer<S>>>,
     /// The last ticket drawn ([`Fast::ticket`]).
     tickets: AtomicU64,
 }
@@ -411,8 +414,8 @@ mod tests {
                 let c = (rng.next() % 5) as usize;
                 let start = 0x1000 + (rng.next() % 40) * 16;
                 // Now and then an empty range (end at the start).
-                let len = if rng.next() % 50 == 0 { 0 } else { 16 + rng.next() % 64 };
-                let key = (Arc::as_ptr(&copies[c]) as usize, start, start + len, rng.next() % 3 == 0);
+                let len = if rng.next().is_multiple_of(50) { 0 } else { 16 + rng.next() % 64 };
+                let key = (Arc::as_ptr(&copies[c]) as usize, start, start + len, rng.next().is_multiple_of(3));
                 (key, copies[c].clone())
             });
             {
@@ -575,21 +578,22 @@ mod tests {
             let mut census = Census::new();
             // The last making of each slot, in the order of the makings.
             let mut last: HashMap<u32, Option<Range>> = HashMap::new();
-            let mut batch: Vec<(u32, u64, Option<(Range, Arc<Copy>)>)> = Vec::new();
+            type Entry = (u32, u64, Option<(Range, Arc<Copy>)>);
+            let mut batch: Vec<Entry> = Vec::new();
             let mut late_after_newer = 0;
             // Without tickets every update wins as it is entered: each gets
             // a ticket of its own at entry.
             let mut entered = 0u64;
             for step in 0..40_000u64 {
                 let slot = (rng.next() % 64) as u32;
-                let seen = (rng.next() % 5 != 0).then(|| {
+                let seen = (!rng.next().is_multiple_of(5)).then(|| {
                     let start = (rng.next() % 32) * 16;
-                    ((pc, start, start + 16, rng.next() % 4 == 0), copy.clone())
+                    ((pc, start, start + 16, rng.next().is_multiple_of(4)), copy.clone())
                 });
                 last.insert(slot, seen.as_ref().map(|s| s.0));
                 // The making draws its ticket (under the slot's lock).
                 let ticket = fast.ticket();
-                if rng.next() % 2 == 0 {
+                if rng.next().is_multiple_of(2) {
                     batch.push((slot, ticket, seen));
                 } else {
                     if batch.iter().any(|(s, ..)| *s == slot) {
@@ -598,7 +602,7 @@ mod tests {
                     entered += 1;
                     census.set(&fast, slot, if with_tickets { ticket } else { entered }, seen);
                 }
-                if rng.next() % 16 == 0 || step == 39_999 {
+                if rng.next().is_multiple_of(16) || step == 39_999 {
                     for (slot, ticket, seen) in batch.drain(..) {
                         entered += 1;
                         census.set(&fast, slot, if with_tickets { ticket } else { entered }, seen);
@@ -639,7 +643,7 @@ mod tests {
         let next = AtomicU64::new(1);
         let copy = Arc::new(Copy(0));
         let pc = Arc::as_ptr(&copy) as usize;
-        let range = |v: u64| ((pc, 16 * (v % 997), 16 * (v % 997) + 16, v % 3 == 0), copy.clone());
+        let range = |v: u64| ((pc, 16 * (v % 997), 16 * (v % 997) + 16, v.is_multiple_of(3)), copy.clone());
         std::thread::scope(|s| {
             s.spawn(|| {
                 let mut batch = Vec::new();

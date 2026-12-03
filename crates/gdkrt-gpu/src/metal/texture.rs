@@ -193,8 +193,9 @@ impl Drop for MetalTexture {
 static TEXTURES: [RwLock<Option<TextureShardMap>>; TEXTURE_SHARDS] = [const { RwLock::new(None) }; TEXTURE_SHARDS];
 const TEXTURE_SHARDS: usize = 64;
 type TextureShardMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>>;
+type ByMemoryMap = HashMap<usize, Vec<(MemoryKey, u64)>>;
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
-static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
+static BY_MEMORY: Mutex<Option<ByMemoryMap>> = Mutex::new(None);
 
 /// mac: `METAL_TEXTURE_SHARDS=1` (off by default; from macbox 68188b2a): the
 /// textures by memory are kept in 64 maps with a lock each, by the 64 KiB page their
@@ -723,10 +724,10 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
     } else {
         for t in todo {
-            if wanted(&t) {
-                if let Some(dw) = t.take_dirty(frame) {
-                    work.push(dw);
-                }
+            if wanted(&t)
+                && let Some(dw) = t.take_dirty(frame)
+            {
+                work.push(dw);
             }
         }
     }
@@ -1465,6 +1466,9 @@ fn quiet_list() -> bool {
     })
 }
 
+/// Two lists of textures, as [`look_settled`] gives them.
+type TexturePair = (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>);
+
 /// mac (`METAL_QUIET_LIST`): what the pass of [`refresh_viewed`] over [`VIEWED`]
 /// gives, the textures to take and those to detach (`None` with no texture viewed), with
 /// the settled ones in [`QUIET`] found by their dirty bits. `asked`: the textures a finer
@@ -1487,7 +1491,7 @@ fn quiet_list() -> bool {
 /// written first) is only giving it up: one no heap slot views any more, or one the GPU
 /// writes now, keeps its place and its tracker until then. Neither is uploaded meanwhile
 /// unless written (the takes pass over a texture the GPU writes).
-fn look_settled(asked: Vec<Arc<MetalTexture>>) -> Option<(Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>)> {
+fn look_settled(asked: Vec<Arc<MetalTexture>>) -> Option<TexturePair> {
     let mut quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner());
     let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
     if viewed.is_empty() && quiet.is_empty() {
@@ -1782,7 +1786,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 (i, w)
             })
             .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        order.sort_unstable_by_key(|&(_, w)| std::cmp::Reverse(w));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; workers];
         for (idx, weight) in order {
@@ -1854,7 +1858,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     let host = crate::resource::pc_format(desc.format);
     if desc.flags & DEPTH_FLAG != 0 {
         return match host {
-            39 | 40 | 41 => mtl::DEPTH32_FLOAT,
+            39..=41 => mtl::DEPTH32_FLOAT,
             53 | 55 | 56 => mtl::DEPTH16_UNORM,
             19..=22 | 44..=47 => mtl::DEPTH32_FLOAT_STENCIL8,
             f => format::pixel(f),
@@ -2433,10 +2437,10 @@ impl StagingBatch {
     }
 
     fn finish(mut self) -> Option<Staging> {
-        if let Some((chunk, used)) = self.current.take() {
-            if used > 0 {
-                self.done.push(chunk);
-            }
+        if let Some((chunk, used)) = self.current.take()
+            && used > 0
+        {
+            self.done.push(chunk);
         }
         (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
     }
@@ -2494,8 +2498,8 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
     let mut h3 = 0x517c_c1b7_2722_0a95u64;
     let mut nz = 0u64;
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for b in blocks {
         let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
@@ -2507,13 +2511,13 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         h3 = (h3 ^ w3).wrapping_mul(PRIME);
     }
     let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (tail, last) = rest.as_chunks::<8>();
+    for c in tail {
+        let w = u64::from_le_bytes(*c);
         nz |= w;
         h = (h ^ w).wrapping_mul(PRIME);
     }
-    for &b in tail.remainder() {
+    for &b in last {
         nz |= u64::from(b);
         h = (h ^ u64::from(b)).wrapping_mul(PRIME);
     }
@@ -2602,6 +2606,9 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
         sum | 1
     })
 }
+
+/// A take's parts, as [`DirtyWork`] keeps them: tracked, tried, copy, zero, sum.
+type DirtyParts = (bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64);
 
 impl MetalTexture {
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
@@ -2912,7 +2919,7 @@ impl MetalTexture {
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
     }
 
-    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyParts> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
         }
@@ -2935,7 +2942,7 @@ impl MetalTexture {
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = g.as_ref() else { return None };
+            let t = g.as_ref()?;
             if tried && !mip_needed && t.clean() {
                 return None;
             }
@@ -3044,6 +3051,7 @@ impl MetalTexture {
         mine[3].fetch_add(kib.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn detile_dirty_inner(
         &self,
         is_tracked: bool,

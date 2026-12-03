@@ -56,6 +56,8 @@ pub(crate) struct RectExpand {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for RectExpand {}
+// SAFETY: the one write through a shared reference, `Segment::expand_rects`,
+// runs once on the queue's submission path, before the segment is submitted.
 unsafe impl Sync for RectExpand {}
 
 impl Drop for RectExpand {
@@ -92,6 +94,8 @@ pub(crate) struct BufferUpload {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferUpload {}
+// SAFETY: the one write through a shared reference, `Segment::expand_rects`,
+// runs once on the queue's submission path, before the segment is submitted.
 unsafe impl Sync for BufferUpload {}
 
 impl Drop for BufferUpload {
@@ -115,6 +119,8 @@ pub(crate) struct BufferDownload {
 
 // SAFETY: `src_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferDownload {}
+// SAFETY: through a shared reference the buffer is only read
+// (`Segment::finish_downloads`, once the GPU has finished the segment).
 unsafe impl Sync for BufferDownload {}
 
 impl Drop for BufferDownload {
@@ -211,7 +217,7 @@ impl Segment {
                 let idx_stride = if wide { 4 } else { 2 };
                 let mut raw_idx = vec![0u8; count.saturating_mul(idx_stride)];
                 if crate::host::read_into(idx_va as *const u8, &mut raw_idx) {
-                    let max_vtx = if r.stride > 0 { r.src_size / r.stride } else { 0 };
+                    let max_vtx = r.src_size.checked_div(r.stride).unwrap_or(0);
                     for i in 0..count {
                         let raw = if wide {
                             u32::from_le_bytes(raw_idx[i * 4..i * 4 + 4].try_into().unwrap()) as i64
@@ -448,6 +454,11 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     r.as_ref().map(|r| r.done.clone()).unwrap_or_default()
 }
+
+/// Rectangles to expand into triangles: their count, the first, and, if
+/// indexed, the index buffer's address, whether its indices are 32-bit, and
+/// the base vertex.
+type RectsToExpand = (u32, u32, Option<(u64, bool, i32)>);
 
 impl Recording {
     fn reset_pass_state(&mut self) {
@@ -896,7 +907,7 @@ impl Recording {
             if address == 0 || !crate::host::read_into(address as *const u8, &mut bytes) {
                 continue;
             }
-            let words: Vec<String> = bytes.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect();
+            let words: Vec<String> = bytes.as_chunks::<4>().0.iter().map(|w| format!("{:08x}", u32::from_le_bytes(*w))).collect();
             tracing::info!("frame generation: resolve constants register {} at {address:#x} ({size} bytes): {}", u.lower_bound, words.join(" "));
         }
     }
@@ -994,17 +1005,16 @@ impl Recording {
                                     let byte = base + u.index as usize * 4;
                                     if u.dword == gdkrt_shader::emit::ROOT_VIEW_OFFSET {
                                         arg_fixes.push(ArgFix::WrapOffset { byte, va: address });
-                                    } else if u.dword == gdkrt_shader::emit::ROOT_SRV_VIEW
-                                        || u.dword == gdkrt_shader::emit::ROOT_UAV_VIEW
+                                    } else if (u.dword == gdkrt_shader::emit::ROOT_SRV_VIEW
+                                        || u.dword == gdkrt_shader::emit::ROOT_UAV_VIEW)
+                                        && let Some(first) = self.view_twin().and_then(|tw| tw.pair_first())
                                     {
-                                        if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
-                                            arg_fixes.push(ArgFix::PairIndex {
-                                                byte,
-                                                va: address,
-                                                first,
-                                                uav: u.dword == gdkrt_shader::emit::ROOT_UAV_VIEW,
-                                            });
-                                        }
+                                        arg_fixes.push(ArgFix::PairIndex {
+                                            byte,
+                                            va: address,
+                                            first,
+                                            uav: u.dword == gdkrt_shader::emit::ROOT_UAV_VIEW,
+                                        });
                                     }
                                 }
                             }
@@ -1275,7 +1285,8 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
+        type ColorMeta = Option<(Attachment, Arc<MetalTexture>, u32, u64)>;
+        let mut color_meta: Vec<ColorMeta> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
@@ -1437,7 +1448,7 @@ impl Recording {
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(
         &mut self,
-        expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+        expand: Option<RectsToExpand>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
@@ -1448,8 +1459,8 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
-        for i in 0..n_stages {
-            let stage = match p.stages[i].1 {
+        for (i, (_, visibility)) in p.stages.iter().enumerate() {
+            let stage = match visibility {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
@@ -1753,7 +1764,10 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 /// texture has not (a pass with one faults the GPU).
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
 
-fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
+/// A view's attachment, texture, size, and the rest [`attachment`] gives.
+type AttachmentOf = (Attachment, Arc<MetalTexture>, (u32, u32), u32, u64);
+
+fn attachment(r: &RtvRecord, depth: bool) -> Option<AttachmentOf> {
     let t = crate::metal::texture::texture(r.resource)?;
     let (_, words) = r.key();
     let (described, format) = (words[0] != 0, words[1]);
@@ -2249,7 +2263,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.apply_pending_twin_uses();
         crate::program_stats::dispatched(&p.stages[0].0.hash, groups);
-        crate::program_stats::pipeline(&p.stages[0].0.hash, p.handle as u64);
+        crate::program_stats::pipeline(&p.stages[0].0.hash, p.handle);
         if (crate::frame_gen::on() || crate::frame_gen::logging()) && crate::frame_gen::is_resolve(&p.stages[0].0.hash) {
             if crate::frame_gen::on() {
                 r.note_resolve_views(p);
@@ -2664,7 +2678,7 @@ impl Recording {
                 return true;
             }
             crate::program_stats::dispatched_indirect(&p.stages[0].0.hash);
-            crate::program_stats::pipeline(&p.stages[0].0.hash, p.handle as u64);
+            crate::program_stats::pipeline(&p.stages[0].0.hash, p.handle);
             if self.pass.is_some() {
                 crate::program_stats::ended_pass(&p.stages[0].0.hash);
             }
@@ -2839,7 +2853,7 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
     });
 }
 
-/// Resolves and unordered clears: dropped for now, counted.
+// Resolves and unordered clears: dropped for now, counted.
 
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
@@ -3799,8 +3813,8 @@ mod tests {
         assert_eq!(m.errors(), 0);
         // SAFETY: GPU finished; 16 dwords written.
         let words = unsafe { std::slice::from_raw_parts(buf.cpu as *const u32, 16) };
-        for i in 0..16 {
-            assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
+        for (i, &word) in words.iter().enumerate() {
+            assert_eq!(word, if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
     }

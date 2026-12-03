@@ -793,7 +793,8 @@ fn track_as_many(reqs: &[(usize, usize, bool)], kind: crate::nmt_pages::Kind) ->
     let copy = kind == crate::nmt_pages::Kind::Copy;
     // Per request, as `track_as` makes them: its range, its pages, the rest
     // of the range as byte runs, and its changed set.
-    let mut made: Vec<Option<(usize, usize, Vec<usize>, Vec<(usize, usize)>, Arc<Changed>)>> =
+    type Made = (usize, usize, Vec<usize>, Vec<(usize, usize)>, Arc<Changed>);
+    let mut made: Vec<Option<Made>> =
         Vec::with_capacity(reqs.len());
     for &(start, len, views) in reqs {
         if len == 0 {
@@ -1814,7 +1815,8 @@ impl Tracked {
         // Per request: its range in its tracker, its changed pages, the whole
         // pages of them to guard, and (`HOT_OPEN`) those found changed
         // in `k` frames in a row ([`Tracked::streak_recent_at`]).
-        let mut asked: Vec<(usize, usize, Vec<usize>, Vec<usize>, Vec<usize>)> = Vec::with_capacity(reqs.len());
+        type Asked = (usize, usize, Vec<usize>, Vec<usize>, Vec<usize>);
+        let mut asked: Vec<Asked> = Vec::with_capacity(reqs.len());
         for &(t, from, to) in reqs {
             let (from, to) = (from.max(t.start), to.min(t.end));
             if from >= to {
@@ -3645,14 +3647,14 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
                 || g.alias_of.range(first..last).next().is_some()
         })
     };
-    if crate::nmt_copies::locks() && !touches(&*guards_read()) {
+    if crate::nmt_copies::locks() && !touches(&guards_read()) {
         return;
     }
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
     if stripes() {
         {
             let mut g = guards();
-            if !touches(&*g) {
+            if !touches(&g) {
                 return;
             }
             for &(first, last) in &runs {
@@ -3663,7 +3665,7 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
         return;
     }
     let mut g = guards();
-    if !touches(&*g) {
+    if !touches(&g) {
         return;
     }
     for &(first, last) in &runs {
@@ -3691,11 +3693,11 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             || g.vetted.range(first..last).next().is_some()
             || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && g.open.range(first..last).next().is_some())
     };
-    if crate::nmt_copies::locks() && !touches(&*guards_read()) {
+    if crate::nmt_copies::locks() && !touches(&guards_read()) {
         return;
     }
     let mut g = guards();
-    if !touches(&*g) {
+    if !touches(&g) {
         return;
     }
     // What it showed is gone already: nothing to keep.
@@ -3765,11 +3767,11 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     let held = |g: &Guards| {
         g.holders.range(first..last).next().is_some() || g.alias_of.range(first..last).next().is_some()
     };
-    if crate::nmt_copies::locks() && !held(&*guards_read()) {
+    if crate::nmt_copies::locks() && !held(&guards_read()) {
         return 0;
     }
     let mut g = guards();
-    if !held(&*g) {
+    if !held(&g) {
         return 0;
     }
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();

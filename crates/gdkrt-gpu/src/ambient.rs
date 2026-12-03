@@ -179,11 +179,14 @@ pub(crate) fn sky_drawn(image: usize) {
     }
 }
 
+/// [`light_now`]'s answer: level, colour, how it follows the sky, sky image.
+type LightNow = (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync::Arc<HostTexture>>);
+
 /// What the constant light is made of now, for the floor under the
 /// estimate (`crate::ambient_estimate`): its level and colour, the gain,
 /// least level and power with which it follows the sky (if it does), and
 /// the sky image the title last drew (if any).
-pub(crate) fn light_now() -> (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync::Arc<HostTexture>>) {
+pub(crate) fn light_now() -> LightNow {
     let sky = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (live_level().unwrap_or_else(level), tint(), follow(), sky)
 }

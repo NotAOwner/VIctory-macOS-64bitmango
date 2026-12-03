@@ -362,6 +362,9 @@ thread_local! {
     static BATCH_LISTS: std::cell::Cell<Option<Box<BatchLists>>> = const { std::cell::Cell::new(None) };
 }
 
+/// A slot stripe's CPU-fed textures, by slot.
+type SlotTextures = HashMap<u32, Arc<crate::metal::texture::MetalTexture>>;
+
 /// A title heap's Metal twin.
 pub(crate) struct MetalHeap {
     sampler: bool,
@@ -381,7 +384,7 @@ pub(crate) struct MetalHeap {
     chunk_seen: Box<[[AtomicU64; 8]]>,
     /// Per-slot stripe locks guarding `entries`/`addresses`/`strides`/`keys`
     /// and the currently-bound CPU-fed texture per slot (for `live_slots`).
-    slot_locks: Box<[Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>]>,
+    slot_locks: Box<[Mutex<SlotTextures>]>,
     /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
     tex_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
@@ -1694,9 +1697,12 @@ fn forget_uses(wrap_id: u64) {
     }
 }
 
+/// Slots waiting for a wrap, by 64 KiB page.
+type MissedWaits = HashMap<u64, Vec<(usize, u32)>>;
+
 /// Slots whose buffer lookup missed a wrap, keyed by 64 KiB page (`va >> 16`),
 /// so only newly arriving wraps covering that exact page re-queue those slots.
-static MISSED_WAITS: Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>> = Mutex::new(None);
+static MISSED_WAITS: Mutex<Option<MissedWaits>> = Mutex::new(None);
 static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn note_missed_slot(page: u64, heap: usize, slot: u32) {
@@ -2370,6 +2376,7 @@ fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Op
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shadow_typed_view(
     wrap_id: u64,
     address: u64,
@@ -2563,10 +2570,13 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     }
 }
 
+/// Sampler states by D3D12 description.
+type SamplerStates = HashMap<[u32; 13], (Handle, u64)>;
+
 /// Metal sampler states by D3D12 description, made once each. From macbox 68188b2a: read
 /// shared (the title has a few dozen descriptions and writes sampler slots for every
 /// material: the threads making them took turns at one lock to find a state made long ago).
-static SAMPLERS: RwLock<Option<HashMap<[u32; 13], (Handle, u64)>>> = RwLock::new(None);
+static SAMPLERS: RwLock<Option<SamplerStates>> = RwLock::new(None);
 
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
@@ -3140,9 +3150,11 @@ mod tests {
             h.note_use_chunk(meta.wrap_id, 2 >> WRAP_CHUNK_SHIFT);
             h
         });
+        // SAFETY: slot 2 of the heap's 8 entries, written above.
         let before = unsafe { placed.entries.add(2).read() };
         assert_ne!(before.gpu, 0, "live entry found before unwrap");
         crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: as above; the heap is still alive.
         let after = unsafe { placed.entries.add(2).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (0, 7, 0), "slot forgotten after moving twin");
         // SAFETY: ours, no longer used.

@@ -1759,8 +1759,8 @@ mod tests {
 
     #[test]
     fn the_layout_is_off_unless_asked_for() {
-        assert_eq!(Keyboard::default().pad(&keys(&[b'W']), Mouse::default()), None);
-        assert_eq!(Mac::default().keyboard(&keys(&[b'W']), Mouse::default()), None);
+        assert_eq!(Keyboard::default().pad(&keys(b"W"), Mouse::default()), None);
+        assert_eq!(Mac::default().keyboard(&keys(b"W"), Mouse::default()), None);
     }
 
     #[test]

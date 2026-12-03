@@ -201,11 +201,7 @@ pub(crate) fn parse(text: &str) -> Result<Probe, String> {
     let mut next = 0;
     for prim in [false, true] {
         let mut at = 0;
-        for i in 0..elements.len() {
-            if elements[i].1 != prim {
-                continue;
-            }
-            let (e, _, placed) = &mut elements[i];
+        for (e, _, placed) in elements.iter_mut().filter(|el| el.1 == prim) {
             if !*placed {
                 if e.col == 0 {
                     at = next;
@@ -583,10 +579,10 @@ mod gpu {
                 }
             }
         }
-        if let Some(drawn) = m.given.drawn {
-            if drawn != (m.given.total.is_none() && m.given.other.is_none()) {
-                write!(m.note, " [drawn {drawn}]").expect("a string");
-            }
+        if let Some(drawn) = m.given.drawn
+            && drawn != (m.given.total.is_none() && m.given.other.is_none())
+        {
+            write!(m.note, " [drawn {drawn}]").expect("a string");
         }
         Ok(m)
     }

@@ -871,7 +871,7 @@ pub(crate) mod tests {
                     // did not write are not its to tell.
                     4..=5 => {
                         for (k, record) in source.iter_mut().enumerate() {
-                            *record = if (next() + k as u64) % 5 == 0 { [0x1111_1111; 8] } else { view(next()) };
+                            *record = if (next() + k as u64).is_multiple_of(5) { [0x1111_1111; 8] } else { view(next()) };
                         }
                         let records = 1 + (next() % 30) as usize;
                         let (lead, tail) = ((next() % 32) as usize, (next() % 32) as usize);
@@ -928,9 +928,9 @@ pub(crate) mod tests {
             }
             // Both hosts show the same view in every slot that holds a
             // view record.
-            for slot in 0..SLOTS {
+            for (slot, &told) in told_made.iter().enumerate() {
                 if scan.is_view(slot) {
-                    assert_eq!(told_made[slot], scan.made[slot], "round {round}, slot {slot}");
+                    assert_eq!(told, scan.made[slot], "round {round}, slot {slot}");
                 }
             }
             // What differs: slots whose record is no view any more, which

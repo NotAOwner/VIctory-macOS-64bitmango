@@ -5030,6 +5030,9 @@ fn refresh(shadow: &crate::shadow::Shadow, address: usize, len: usize, early: bo
     })
 }
 
+/// One worker's results in [`refresh_in_two_phases`].
+type RefreshResults = Mutex<Vec<(usize, usize, usize, u64)>>;
+
 /// mac (`PREP_FLUSH`, `crate::prep_cut`): a refresh flush's
 /// refreshes `work` in two phases, into `results` as `Batch::flush_made`'s
 /// parallel form leaves them (per copy, per range: from, to, bytes copied,
@@ -5042,7 +5045,7 @@ fn refresh(shadow: &crate::shadow::Shadow, address: usize, len: usize, early: bo
 /// and the bytes copied are an update's; each copy comes after its guard.
 fn refresh_in_two_phases(
     work: &[(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)],
-    results: &[Mutex<Vec<(usize, usize, usize, u64)>>],
+    results: &[RefreshResults],
     total_requested: usize,
 ) {
     use crate::prep_cut::{C, add, since};
@@ -5555,7 +5558,7 @@ impl Batch {
                 continue;
             }
             let floats = |b: &[u8]| -> Vec<f32> {
-                b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
             };
             tracing::info!(
                 target: "gdkrt_gpu::trace",

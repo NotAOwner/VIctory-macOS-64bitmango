@@ -154,7 +154,7 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// lock; else from the index ([`shape_number_shared`]), and remembered.
 fn shape_number(shape: Shape) -> Option<u32> {
     use std::hash::BuildHasher;
-    let place = FastBuild.hash_one(&shape) as usize & (REMEMBERED - 1);
+    let place = FastBuild.hash_one(shape) as usize & (REMEMBERED - 1);
     let remembered = NUMBERS.with(|numbers| match numbers.borrow().get(place) {
         Some((number, of)) if *number != 0 && *of == shape => Some(*number - 1),
         _ => None,
@@ -357,7 +357,7 @@ mod tests {
             let mut desc: [u32; 16] = std::array::from_fn(|k| 0x5a5a_0000 + n * 3 + k as u32);
             let address = 0x1_c525_0000 + u64::from(n) * 0x1_0000;
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-            View::Placed(n % 5 == 0, resource, desc)
+            View::Placed(n.is_multiple_of(5), resource, desc)
         };
         let number = |words: [u32; 2]| payload(words[0], words[1]) >> PLACED_ADDRESS_BITS;
         // Thread 0's shapes are asked for by every thread at once; the

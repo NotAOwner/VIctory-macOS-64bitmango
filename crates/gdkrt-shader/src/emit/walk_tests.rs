@@ -680,7 +680,7 @@ fn a_hand_over_in_a_loop_needs_the_second_barrier() {
         let want: Vec<u32> = (0..3)
             .flat_map(|r| (0..waves).map(move |w| (10 * (r + 1) + (w ^ 1)) as u32))
             .collect();
-        assert_eq!(looped(waves, 3, true), [want.clone()]);
+        assert_eq!(looped(waves, 3, true), std::slice::from_ref(&want));
         let one = looped(waves, 3, false);
         assert!(one.len() > 1 && one.contains(&want));
     }
@@ -768,13 +768,13 @@ fn results(group: &[Half], flag_on: bool, how: How) -> (Vec<Got>, bool) {
             stack.push(next);
             moved = true;
         }
-        for w in 0..n {
+        for (w, half) in group.iter().enumerate() {
             let mut next = s.clone();
-            let ballot = group[w].inside & group[w].flags;
+            let ballot = half.inside & half.flags;
             match (s.pcs[w], how) {
                 (0, How::Local) => {
                     for l in 0..32 {
-                        if group[w].inside >> l & 1 == 1 {
+                        if half.inside >> l & 1 == 1 {
                             next.got[32 * w + l] = Some(ballot.count_ones());
                         }
                     }
@@ -787,7 +787,7 @@ fn results(group: &[Half], flag_on: bool, how: How) -> (Vec<Got>, bool) {
                 (2, _) => {
                     let count = s.slots[w & !1].count_ones() + s.slots[w | 1].count_ones();
                     for l in 0..32 {
-                        if group[w].inside >> l & 1 == 1 {
+                        if half.inside >> l & 1 == 1 {
                             next.got[32 * w + l] = Some(count);
                         }
                     }

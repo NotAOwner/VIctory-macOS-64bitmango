@@ -161,6 +161,9 @@ pub(crate) struct World<'a, S> {
     pub(crate) joining: Option<Joining<'a, S>>,
 }
 
+/// A look at writes submitted ahead on the same queue: as `leaves`, for one wait.
+pub(crate) type PendingLeaves<'a> = &'a dyn Fn(&ValueWait) -> Option<Option<bool>>;
+
 /// mac: what the pump needs to join ready segments of several queues into
 /// one host submission ([`joined`]).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -172,7 +175,7 @@ pub(crate) struct Joining<'a, S> {
     pub(crate) leaves: &'a dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
     /// Optional lookahead into writes already submitted ahead on the same FIFO
     /// GPU queue (consulted when `leaves` returns `None`, before CPU memory).
-    pub(crate) pending_leaves: Option<&'a dyn Fn(&ValueWait) -> Option<Option<bool>>>,
+    pub(crate) pending_leaves: Option<PendingLeaves<'a>>,
     /// Whether a segment may join a piece (not empty) that holds segments of
     /// another queue, or that it joins through the piece's writes or
     /// Signals: the order of what the submission does on the CPU, and a cap.

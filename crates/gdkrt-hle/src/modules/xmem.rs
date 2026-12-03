@@ -1159,6 +1159,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     });
     let direct_overwrite = !pages.is_null()
         && in_direct_reservation(base, n * PAGE)
+        // SAFETY: not null, and the title passes `n` page numbers.
         && unsafe { std::slice::from_raw_parts(pages, n) }
             .iter()
             .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
@@ -2121,8 +2122,8 @@ mod tests {
         let mut given = vec![false; total];
         for k in 0..1024 {
             table.pages.insert(f(k), dummy_slice());
-            given[k] = true;
         }
+        given[..1024].fill(true);
         // Every number given, marked: none may come out twice.
         let mut give = |table: &mut Physical, n: usize| {
             let Some(first) = table.take(n) else { return };
@@ -2654,10 +2655,10 @@ mod tests {
         // The GPU's page-mapping copy: page 2 at `b` too.
         assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
         assert!(gdkrt_gpu::alias_physical_flush_now());
-        for k in 0..3 {
+        for (k, &page) in pages.iter().enumerate() {
             assert_eq!(
                 gdkrt_gpu::alias_physical_tile_at(at(a, k)),
-                Some((id, index(pages[k]))),
+                Some((id, index(page))),
                 "page {k}"
             );
         }
@@ -2690,10 +2691,10 @@ mod tests {
         let swapped = [pages[2], pages[1], pages[0]];
         assert_eq!(XMemMapPhysicalPages(a, 3, swapped.as_ptr()), a);
         assert!(gdkrt_gpu::alias_physical_flush_now());
-        for k in 0..3 {
+        for (k, &page) in swapped.iter().enumerate() {
             assert_eq!(
                 gdkrt_gpu::alias_physical_tile_at(at(a, k)),
-                Some((id, index(swapped[k]))),
+                Some((id, index(page))),
                 "swapped {k}"
             );
         }

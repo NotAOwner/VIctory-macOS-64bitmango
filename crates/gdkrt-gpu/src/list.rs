@@ -3088,9 +3088,9 @@ void main(uint3 g : SV_GroupID) {
         );
         // A caller passing 32-bit arguments leaves the registers' high
         // halves as they were: they are not part of the size or alignment.
+        let narrow: extern "system" fn(This, u32, u32) -> *mut u8 = allocate_upload;
         // SAFETY: on x64 a u32 argument takes the whole register, so this is
         // how a caller with stale high halves reaches the function.
-        let narrow: extern "system" fn(This, u32, u32) -> *mut u8 = allocate_upload;
         let dirty: extern "system" fn(This, u64, u64) -> *mut u8 =
             unsafe { std::mem::transmute(narrow) };
         let q = dirty(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100);

@@ -1157,22 +1157,18 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     let mut next_base = w.base_offset + w.len;
     let mut run_end = first + w.len;
     while run_end < end {
-        match map.get(&run_end) {
-            Some(next) => {
-                if !next.touched.load(Ordering::Relaxed) {
-                    next.touched.store(true, Ordering::Release);
-                }
-                if next.owned {
-                    all_slices = false;
-                }
-                if next.handle != first_handle || next.base_offset != next_base {
-                    same_section = false;
-                }
-                next_base = next.base_offset + next.len;
-                run_end += next.len;
-            }
-            None => return None,
+        let next = map.get(&run_end)?;
+        if !next.touched.load(Ordering::Relaxed) {
+            next.touched.store(true, Ordering::Release);
         }
+        if next.owned {
+            all_slices = false;
+        }
+        if next.handle != first_handle || next.base_offset != next_base {
+            same_section = false;
+        }
+        next_base = next.base_offset + next.len;
+        run_end += next.len;
     }
     let mut run_start = first;
     let orig_start = first;
@@ -1569,6 +1565,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapp
     let mut changed = Vec::new();
     let mut here = at;
     while here < end {
+        // SAFETY: a plain C struct of integers and pointers; all zeros is a valid value.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
         if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {

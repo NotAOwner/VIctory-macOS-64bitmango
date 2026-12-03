@@ -181,13 +181,8 @@ pub(crate) fn bound(list: &HostList, (base, gpu): (u64, u64), stride: u32) -> Op
     // The run's buffer first, then the latest others (every slot bound: a
     // root view has to be set).
     let mut sources = [base; SOURCES];
-    let mut n = 1;
-    for r in b.recent.iter().filter(|r| **r != base) {
-        if n == SOURCES {
-            break;
-        }
+    for (n, r) in (1..SOURCES).zip(b.recent.iter().filter(|r| **r != base)) {
         sources[n] = *r;
-        n += 1;
     }
     b.recent.retain(|r| *r != base);
     b.recent.insert(0, base);
