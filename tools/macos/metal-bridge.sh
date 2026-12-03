@@ -143,7 +143,8 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    // v2 on Apple 9: its converter flags changed, so older entries must not be reused.
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v%d-f%d", gpu_family == 1009 ? 2 : 1, gpu_family];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -1689,7 +1690,8 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
+    // Not on Apple 9: with these an M4 Max drew flashing flat colours.
+    if (family < 1010 && family != 1009) flags |= 8 | 32 | 0x100;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
