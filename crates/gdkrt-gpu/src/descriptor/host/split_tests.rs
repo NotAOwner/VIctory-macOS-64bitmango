@@ -278,14 +278,16 @@ fn how_long_the_host_takes_to_make_and_to_copy_views() {
     // SAFETY: a plain query.
     let step = unsafe { host.device.GetDescriptorHandleIncrementSize(kind) } as usize;
     let at = |start: usize, i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
-    // A raw view of 16 dwords from dword `i % 1024` on.
+    // A raw view of 16 dwords from dword `4 * (i % 1024)` on. A raw view
+    // starts on 16 bytes (a first element a multiple of 4): WARP removes
+    // the device for one that does not, where D3DMetal takes it.
     let view = |i: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_SRV {
-                FirstElement: u64::from(i % 1024),
+                FirstElement: 4 * u64::from(i % 1024),
                 NumElements: 16,
                 StructureByteStride: 0,
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
