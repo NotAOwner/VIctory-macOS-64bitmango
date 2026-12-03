@@ -776,7 +776,9 @@ fn writes_through_views_mark_their_pages() {
                                     data: marks,
                                 },
                             ),
-                            (2, Root::Uav(8)),
+                            // The whole bitmap: unmarked views read their
+                            // capped bit's word before the guard.
+                            (2, Root::Uav(super::VIEW_WRITE_BITS / 32)),
                         ],
                         views: &[View::RawUav(8), View::RawUav(8), View::RawUav(8)],
                         samplers: &[],
