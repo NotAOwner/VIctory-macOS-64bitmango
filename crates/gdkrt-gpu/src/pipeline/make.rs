@@ -443,7 +443,7 @@ fn workers_live_rule(value: Option<&str>) -> Option<usize> {
 }
 
 /// Draws in a presented frame from which the world counts as rendering (the
-/// other fork's number: menus and loading screens draw less).
+/// other port's number: menus and loading screens draw less).
 const LIVE_DRAWS: u64 = 100;
 /// The world still counts as rendering this long after the last such frame
 /// was seen, in milliseconds: a cut or a fade to black of a few frames does

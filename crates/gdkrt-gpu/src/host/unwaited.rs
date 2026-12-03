@@ -3,7 +3,7 @@
 //! but the submission lock, [`Host::submissions`], and the counting of
 //! [`lines`]).
 //!
-//! The idea and its settle points are Belobug's (fork commits 2bfe95a,
+//! The idea and its settle points are Belobug's (port commits 2bfe95a,
 //! a049b48, eebcf07, 9b89ec2, bdecda3, cf57ca3, a59f3e5), written again for
 //! this line's submissions.
 //!
@@ -27,7 +27,7 @@
 //! - a queue's head whose wait does not hold, if the submission owes a
 //!   bottom-of-pipe write where the wait reads (`crate::hold::World::owed`,
 //!   [`settle_waits`]); with `ASYNC_SETTLE_ALL=1` every Signal and
-//!   every such head, as in the fork;
+//!   every such head, as in the port;
 //! - a present, before the picture is looked at (`crate::queue`);
 //! - a queue's page mapping (`CopyPageMappingsBatchX`), which the console
 //!   does after the queue's work before it: what that work owes title
@@ -46,7 +46,7 @@
 //! leaves its host list to us (`crate::list::restart`), as for a list a
 //! queue holds.
 //!
-//! The fork also refreshes the next submission's buffer copies while the
+//! The port also refreshes the next submission's buffer copies while the
 //! one before runs. There `Shadow::update` goes around the ranges a running
 //! submission's shaders write; here it copies under them and into their
 //! snapshot, which is right only once that submission has been copied back
@@ -86,7 +86,7 @@ pub(crate) fn on() -> bool {
 
 /// Whether every Signal and every wait that does not hold finishes the
 /// submission left, whatever queue it is of and whatever it owes
-/// (`ASYNC_SETTLE_ALL=1`): the fork's rule, to compare with.
+/// (`ASYNC_SETTLE_ALL=1`): the port's rule, to compare with.
 fn all() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     *ALL.get_or_init(|| {

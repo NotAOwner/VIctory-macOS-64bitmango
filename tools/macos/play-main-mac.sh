@@ -1,5 +1,5 @@
 #!/bin/sh
-# Starts the game with the settings main-mac is measured with (see README.md).
+# Starts the game with the settings main is measured with (see README.md).
 # Usage: tools/macos/play-main-mac.sh <the game's executable> [more gdkrt arguments]
 # Any switch you set yourself before running this wins over the defaults below.
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
@@ -48,8 +48,8 @@ d VETTED_PAGES 1;         d WATCH_RUNS 1
 d VIEW_INLINE all
 # Presses Enter on the first screens (20, 30 and 40 s in). Set KEYS= to turn it off.
 d KEYS 20:Enter,30:Enter,40:Enter
-# The keyboard as classic PC keys (docs/macos.md, Controls); the grave accent key
-# swaps the on-foot and vehicle keys. KEYBOARD=0 gives the old keys back.
+# The keyboard's second key map (docs/macos.md, Controls); the grave accent key
+# swaps its two layers. KEYBOARD=0 gives the plain keys back.
 d KEYBOARD classic
 # Native Metal backend only (GPU=metal): the bridge's own default is serial compute.
 # METAL_SERIAL_COMPUTE=0 (dispatches of one pass may overlap unless the title put a

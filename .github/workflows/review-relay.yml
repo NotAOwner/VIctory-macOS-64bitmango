@@ -1,4 +1,4 @@
-# Does nothing itself. A review on a pull request from a fork runs with a
+# Does nothing itself. A review on a pull request from another repository runs with a
 # read-only token, so this only wakes `Auto-merge`, which runs from main
 # with the rights to merge.
 name: Review relay

@@ -10,7 +10,7 @@
 //! host GPU), so with `--console series-s` the world is black
 //! (gdkrt-macOS #172).
 //!
-//! fxceless/gdkrt-fork#798 found the two functions that make the choice,
+//! fxceless/gdkrt-port#798 found the two functions that make the choice,
 //! the chooser and the copy of it the per-frame size query uses, and makes
 //! both `mov eax, 6; ret`. This does the same to the mapped image, before
 //! any title thread runs, and only if all of this holds:
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(RETURN_6[5], 0xc3, "ret");
     }
 
-    /// The fork's numbers (fxceless/gdkrt-fork#798), and what makes the
+    /// The port's numbers (fxceless/gdkrt-port#798), and what makes the
     /// six bytes safe to replace: each place is a function's first
     /// instruction, so nothing runs past the `ret`.
     #[test]

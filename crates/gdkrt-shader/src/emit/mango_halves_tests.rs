@@ -1,7 +1,7 @@
 //! 64bitMango's wave64 cases through this line's translator: the test
 //! programs of its halves (`emit/lower.rs` tests of 8c63a75e, cf3bf027,
 //! 734af2b5, 8b6fce1f, dff433b0, 72614cf6, f03490d3, 7a32c8ed and 99fcea86),
-//! of the other fork's cases it took (`halves_tests.rs`), of its wave walk
+//! of the other port's cases it took (`halves_tests.rs`), of its wave walk
 //! (`walk_tests.rs`, 76126b17) and of 24b3a05d (first-lane reads with only
 //! the upper half live, thread ids in halves), made here as `emit` makes any
 //! program.
@@ -554,7 +554,7 @@ fn lower_native(words: &[u32], threads: [u32; 3]) -> NativeProgram {
     }
 }
 
-// ---- the fork's cases and the walk's (mango `halves_tests.rs`, `walk_tests.rs`) ----
+// ---- the port's cases and the walk's (mango `halves_tests.rs`, `walk_tests.rs`) ----
 
 const VCC: u32 = 106;
 const EXEC: u32 = 126;
@@ -881,16 +881,16 @@ type WCase = (&'static str, Vec<u32>, u32, [u32; 3]);
 
 fn walk_cases() -> Vec<WCase> {
     let one = [64, 1, 1];
-    let fork = |body: Vec<u32>| {
+    let branch = |body: Vec<u32>| {
         let mut w = PROLOGUE[..3].to_vec();
         w.extend(body);
         w.push(S_ENDPGM);
         w
     };
     vec![
-        ("fork: a far early-out then a count, 128", fork(far_early_out()), 0, [128, 1, 1]),
-        ("fork: a prefix of wave totals, 256", fork(wave_prefix(false)), 512, [256, 1, 1]),
-        ("fork: a prefix read by lane, 256", fork(wave_prefix(true)), 512, [256, 1, 1]),
+        ("branch: a far early-out then a count, 128", branch(far_early_out()), 0, [128, 1, 1]),
+        ("branch: a prefix of wave totals, 256", branch(wave_prefix(false)), 512, [256, 1, 1]),
+        ("branch: a prefix read by lane, 256", branch(wave_prefix(true)), 512, [256, 1, 1]),
         ("walk: a count in a branch", count_in_branch(), 0, one),
         ("walk: a first lane in a branch", first_lane_in_branch(), 0, one),
         ("walk: a loop by lane", loop_by_lane(), 0, one),
@@ -996,7 +996,7 @@ const WIDE_THERE: [&str; 7] = [
     "counts in a loop from a wave's own start, 1024",
     "wave sum and a store under a wave's own skip, 256",
     "count in an if that leaves s10 changed, 256",
-    "fork: a prefix read by lane, 256",
+    "branch: a prefix read by lane, 256",
 ];
 
 /// The cases this line does not make exact.
@@ -1008,7 +1008,7 @@ const NOT_EXACT_HERE: [&str; 8] = [
     "wave sum and a store under a wave's own skip, 256",
     "count in an if that hands s10 back, 256",
     "count in an if that leaves s10 changed, 256",
-    "fork: a prefix read by lane, 256",
+    "branch: a prefix read by lane, 256",
 ];
 
 /// In halves there, not exact here.

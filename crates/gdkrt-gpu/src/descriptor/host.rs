@@ -1746,7 +1746,7 @@ impl HostHeap {
 
     /// How `make_read` should handle an unmade slot when `heap_worker::on()`.
     pub(crate) fn unmade_read_kind(&self, index: u32) -> UnmadeRead {
-        // mac: the slot's record and kept view through main-mac's split
+        // mac: the slot's record and kept view through main's split
         // locks (`slots::Made::peek`, `kept.get`).
         let Some(key) = self.made.peek(index) else {
             return UnmadeRead::None;

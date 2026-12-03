@@ -2,7 +2,7 @@
 //! shader-visible heap tells the layer which slots it wrote
 //! (`HEAP_REPORTS`, read in `gdkrt-gpu`'s `descriptor::reports`;
 //! off unless asked for). From avatarmanz 9997d255 ("renderer port 2"): the
-//! sites, their bytes and the code they jump to are that fork's.
+//! sites, their bytes and the code they jump to are that port's.
 //!
 //! What the title does (the title 1.0.2.1, b99f876b...): each
 //! draw's and each dispatch's descriptor tables are taken from its frame
@@ -10,7 +10,7 @@
 //! filled by two functions, +0x4d9efd0 (graphics) and +0x4eec8e0 (compute),
 //! three loops each, one record at a time: `and r, 7FE0h` (the slot's byte
 //! offset in the table), `vmovups ymm0, [record]`, `vmovups [table + r],
-//! ymm0`. The fork found them from the write faults they take and says a
+//! ymm0`. The port found them from the write faults they take and says a
 //! search of all of the code for that instruction shape finds these six
 //! stores and no other.
 //!
@@ -365,7 +365,7 @@ mod tests {
     /// run (under Wine: by Rosetta): the record is stored as before, the
     /// registers the window leaves are the same, and the slot and its chunk
     /// are marked when the table is in the heap, not otherwise. (The
-    /// fork's test, with this line's `apply`.)
+    /// port's test, with this line's `apply`.)
     #[cfg(windows)]
     #[test]
     fn a_hooked_site_stores_and_marks_its_slot() {

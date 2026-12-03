@@ -3,7 +3,7 @@
 //! compatible between versions beyond the number in [`VERSION`].
 
 /// Changes with every change of the layout. (From 100 on: the Mac branch's
-/// layout, which a capture of the Windows fork's recorder does not have.)
+/// layout, which a capture of the Windows port's recorder does not have.)
 pub const VERSION: u32 = 100;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";

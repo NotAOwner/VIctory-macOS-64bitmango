@@ -68,14 +68,14 @@
 //! fewer are one host wave. [`super::lds_order`] finds an exact order for some of
 //! the refused ones (`emit::Options::lds_order`).
 //!
-//! Approach after DexNom's fork (DexNom/Gdkrt 5f4c3df, `set_host_max_wave`
+//! Approach after DexNom's work (DexNom/Gdkrt 5f4c3df, `set_host_max_wave`
 //! and the thread relabelling into halves) and upstream PR #2176
 //! (n-romanovich: the setting keyed in the shader cache); here the setting
 //! is a translation option ([`super::super::Options::host_wave32`]), and
 //! cross-half reads are refused where they are lowered instead of by
 //! instruction name. Which values are the same in every lane of the console
 //! wave ([`lane_uniform`]): justrealyme's analysis (chippy01/gdkrt#1),
-//! ported from fxceless/gdkrt-fork (#497 there).
+//! ported from fxceless/gdkrt-port (#497 there).
 
 use super::*;
 

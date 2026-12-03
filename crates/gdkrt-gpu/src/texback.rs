@@ -43,7 +43,7 @@
 //!
 //! `TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
 //! water's four kinds, as `<width>x<height>f<DXGI format>` separated by
-//! commas. `1` (or `on`) stands for the same four: the forks differ on it
+//! commas. `1` (or `on`) stands for the same four: the ports differ on it
 //! (hyphennn and avatarmanz take it as these, DexNom as none). Unset,
 //! empty, `0` or `off`: nothing is copied back, and nothing here runs but
 //! one check of a stored value per texture bound for unordered access. A
@@ -63,7 +63,7 @@
 //! shaders write is copied back, whether the title reads it or not (about
 //! a megabyte per list for the water's). Writes through views shaders take
 //! from the heap themselves (`crate::bindless`) are not seen, as in every
-//! fork: the first-sight lines say which kinds were seen.
+//! port: the first-sight lines say which kinds were seen.
 //!
 //! With the frame line ([`log`]): textures landed per frame, their
 //! megabytes and milliseconds (part of the frame line's "copying back"

@@ -1371,7 +1371,7 @@ mod tests {
         let _ = tex.take(base, base + len);
         assert!(tex.clean());
 
-        // A range whose writes are not marked (main-mac: only those are told
+        // A range whose writes are not marked (main: only those are told
         // at their copy-back).
         shadow.writing(base, PAGE, false);
         assert_eq!(shadow.copy_back(base, PAGE), 0);

@@ -20,7 +20,7 @@
 //! pages. A page that is not committed (a stale or garbage pointer) stays
 //! missing, as before.
 //!
-//! The idea is fxceless/gdkrt-fork 578d459c and 9a9091d1 ("copies shaders
+//! The idea is fxceless/gdkrt-port 578d459c and 9a9091d1 ("copies shaders
 //! reached through pointers", from fault notes) and DexNom/gdkrt
 //! bc3cd4b0; their title memory has another layout, so the code is this
 //! line's. As avatarmanz/gdkrt-7900XTX b0ba5faa found, a bound on such
@@ -304,7 +304,7 @@ static OVER: AtomicU64 = AtomicU64::new(0);
 /// make in all (default 4,096); past it a miss gets no copy and reads 0, as
 /// without the switch.
 ///
-/// After fxceless/gdkrt-fork 3e573d25, whose pages from faults are a
+/// After fxceless/gdkrt-port 3e573d25, whose pages from faults are a
 /// budget of 512 MB held at a time, recycled oldest first. That recycling
 /// is not taken: there a page made from a fault is that line's alone,
 /// while here a miss makes or reuses an ordinary copy (its title buffer

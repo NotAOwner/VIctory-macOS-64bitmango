@@ -1629,7 +1629,7 @@ impl<'a> Lower<'a> {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
-            // Not as the fork lowers it (DXIL doubles): `lower::f64_sum`.
+            // Not as the port lowers it (DXIL doubles): `lower::f64_sum`.
             Shape::ActiveF64(lo, hi, mask, high) => {
                 return self.active_f64_sum(lo, hi, mask, high);
             }

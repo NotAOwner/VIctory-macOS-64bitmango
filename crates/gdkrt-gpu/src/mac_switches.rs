@@ -189,7 +189,7 @@ pub(crate) fn halves_order() -> bool {
     })
 }
 
-/// After notmytempo's `FAST_MATH` (ryriiiigh, `fork/gdkrt-shader-speed.patch`):
+/// After notmytempo's `FAST_MATH` (ryriiiigh, `port/gdkrt-shader-speed.patch`):
 /// whether the float lowering leaves out what a known operand makes
 /// unnecessary (`gdkrt_shader::emit::Options::fast_math`): the signed-zero
 /// fix-up of a minimum or maximum of one value twice or with a constant that
@@ -210,7 +210,7 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
-/// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/gdkrt-shader-speed.patch`,
+/// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `port/gdkrt-shader-speed.patch`,
 /// the fused pair exchange): whether, with `HALVES_WHOLE_WAVE=1`, a
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane
 /// halves at one group barrier, each half's ballot and its own first lane's
@@ -781,8 +781,8 @@ pub(crate) fn cross_page_reads() -> bool {
 /// Whether the dwords of one console load are read four a call
 /// (`gdkrt_shader::emit::Options::wide_loads`): bit 64 of
 /// `SHADER_OPT`, as in 64bitMango 759c4d6b and
-/// fxceless/gdkrt-fork (a number, decimal or `0x` hex; its other bits are
-/// the fork's and not read here). Off by default. 64bitMango measured 19
+/// fxceless/gdkrt-port (a number, decimal or `0x` hex; its other bits are
+/// the port's and not read here). Off by default. 64bitMango measured 19
 /// to 29 ms less GPU time of about 150 in a recorded frame on the same Wine
 /// and D3DMetal route.
 pub(crate) fn wide_loads() -> bool {
@@ -884,7 +884,7 @@ mod wide_load_tests {
         assert!(shader_opt_wide(Some(" 64 ")));
         assert!(shader_opt_wide(Some("0x40")));
         assert!(shader_opt_wide(Some("127")));
-        assert!(!shader_opt_wide(Some("31")), "the fork's other bits are not this one");
+        assert!(!shader_opt_wide(Some("31")), "the port's other bits are not this one");
         assert!(!shader_opt_wide(Some("on")));
     }
 }
@@ -1304,7 +1304,7 @@ pub(crate) fn placed_at_once() -> PlacedAtOnce {
 }
 
 /// Which views a record names whole instead of through the view table
-/// (`crate::descriptor::inline`, after fxceless's fork):
+/// (`crate::descriptor::inline`, after fxceless's work):
 /// `VIEW_INLINE=1`, constant buffer views; `all`, also views of
 /// placed memory. Unset or `0`: every view is a table entry, as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

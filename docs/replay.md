@@ -5,7 +5,7 @@ gdkrt can write down one frame of the D3D12 work its host layer sends
 again without the title, in seconds, as often as asked: to see what the
 frame costs the GPU, and to try changes on it (a shader left out, shaders
 translated again, the submissions sent another way). Code:
-`crates/gdkrt-gpu/src/replay`, after the Windows fork's tool of the same
+`crates/gdkrt-gpu/src/replay`, after the Windows port's tool of the same
 name (avatarmanz/gdkrt-7900XTX).
 
 ## Recording

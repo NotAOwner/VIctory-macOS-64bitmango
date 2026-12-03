@@ -17,7 +17,7 @@
 //! is a lane mask of its own ([`crate::ir::Program::thread_counts`]), whose
 //! bit this module gives each lane. Ballots, counts of EXEC and the guards
 //! of stores follow from it as from any other mask. Threads leaving early
-//! instead (gdkrt-macOS #527, fxceless/gdkrt-fork #646 where nothing
+//! instead (gdkrt-macOS #527, fxceless/gdkrt-port #646 where nothing
 //! waits) would be cheaper and is not done: the builder's unpackers have
 //! group barriers and hand-overs.
 

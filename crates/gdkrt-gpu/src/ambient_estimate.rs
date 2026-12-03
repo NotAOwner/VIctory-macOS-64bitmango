@@ -44,15 +44,15 @@
 //! occlusion but the creases'.
 //! shortcut: stands in for the title's traced probes; gone once rays run.
 //!
-//! What differs from the fork's file, for this line (as `crate::ambient`
+//! What differs from the port's file, for this line (as `crate::ambient`
 //! differs from Belobug's):
 //! - The mode is chosen by `AMBIENT=estimate[:<share>]`; in the
-//!   fork a number alone is the share and `constant:<level>` the constant.
+//!   port a number alone is the share and `constant:<level>` the constant.
 //! - The root signatures are built in code, and the shader keeps to what
 //!   Wine's compiler takes (`crate::ambient_estimate_set::SOURCE`).
 //! - The passes have a view heap of their own, made with other threads'
 //!   submissions held off (`Host::quiet`, gdkrt-macOS issue #31), and
-//!   make their own views of the title's images; the fork uses the views
+//!   make their own views of the title's images; the port uses the views
 //!   in the title's heap. The list's heaps, root signature and pipeline
 //!   are set again by the next draw (`State::host_state_lost`).
 //! - The light visible surfaces send out is read as a shader resource: its
@@ -61,22 +61,22 @@
 //! - An image is taken if a view of the format wanted can be made of its
 //!   host texture (one host texture per texture memory, castable).
 //! - What the title's resolve left is replaced unless
-//!   `AMBIENT_LEFT` says how much of it counts (the fork: 4 times
+//!   `AMBIENT_LEFT` says how much of it counts (the port: 4 times
 //!   the estimate, fixed).
 //! - Without a depth image of the light's size the slow mean alone is
-//!   written; the fork then leaves the title's output.
-//! - The fork's four fixed numbers of a texel's light (the slow mean's
+//!   written; the port then leaves the title's output.
+//! - The port's four fixed numbers of a texel's light (the slow mean's
 //!   part, the normal's turn, the least and the most) can be set
-//!   (`AMBIENT_MIX`); unset they are the fork's.
+//!   (`AMBIENT_MIX`); unset they are the port's.
 //! - No texel gets less than a floor: a share of the constant stand-in's
 //!   light (`AMBIENT_FLOOR`, 0.3; `set::floor`), worked out once a
 //!   frame from the sky dome at the keeping. Where little light is on
 //!   screen the estimate has nothing to spread (a room lit only by its own
-//!   bounce settles at black); in the fork the title's own resolve is under
+//!   bounce settles at black); in the port the title's own resolve is under
 //!   it there, which on this line leaves nothing.
 //! - Reflections are held to a part of the light around, as the constant
 //!   stand-in holds them to a part of its level ([`hold`],
-//!   `AMBIENT_REFLECT`); the fork leaves them alone (`0` here).
+//!   `AMBIENT_REFLECT`); the port leaves them alone (`0` here).
 //!   `AMBIENT_REFLECT_FLOOR` (off unless set) also holds them to
 //!   no less than a part of it, for metal, whose light comes all from them.
 
@@ -161,7 +161,7 @@ fn frame_ms() -> f32 {
 
 /// The most a reflection may hold, as a part of the light around: the
 /// constant stand-in's `AMBIENT_REFLECT=<part>` (0.5 by default; 0
-/// leaves the title's reflections alone, as the fork does).
+/// leaves the title's reflections alone, as the port does).
 ///
 /// Without rays the reflections are the sky's, unoccluded, wherever a
 /// surface is glossy (`crate::ambient`): that does not change with how the
@@ -180,7 +180,7 @@ fn reflect_floor() -> f32 {
 }
 
 /// How a texel's light is put together (`AMBIENT_MIX`, `set::mix`;
-/// the fork's fixed numbers unless set).
+/// the port's fixed numbers unless set).
 fn mix() -> [f32; 4] {
     static SET: OnceLock<[f32; 4]> = OnceLock::new();
     *SET.get_or_init(|| set::mix(var("AMBIENT_MIX").as_deref()))

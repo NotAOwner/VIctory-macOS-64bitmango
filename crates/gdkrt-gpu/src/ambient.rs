@@ -1,5 +1,5 @@
 //! A least amount of indirect light: a stand-in for the title's ray-traced
-//! one, from Belobug's fork (`gdkrt-gpu/src/ambient.rs` at 4f62c2a). Off
+//! one, from Belobug's work (`gdkrt-gpu/src/ambient.rs` at 4f62c2a). Off
 //! unless `AMBIENT=1`.
 //!
 //! The title's indirect diffuse light comes from probes it fills
@@ -16,7 +16,7 @@
 //!
 //! shortcut: the same light everywhere, from everywhere; gone once rays run.
 //!
-//! What differs from the fork's file, for this line (Wine's HLSL compiler
+//! What differs from the port's file, for this line (Wine's HLSL compiler
 //! and D3DMetal; one host texture per texture memory):
 //! - Off by default, behind `AMBIENT=1`; the level is
 //!   `AMBIENT_LEVEL` (0.6 by default). Off, nothing here runs: the
@@ -29,7 +29,7 @@
 //! - An image is taken if a 32-bit integer view can be made of its host
 //!   texture: on this line a texture memory's host texture has the format
 //!   of the first title texture there and is castable to the others, where
-//!   the fork made such textures `R32_UINT`.
+//!   the port made such textures `R32_UINT`.
 //! - Its view heap is made with other threads' submissions held off
 //!   (`Host::quiet`, gdkrt-macOS issue #31).
 
@@ -132,7 +132,7 @@ static LIVE: Mutex<Option<(f32, [f32; 3])>> = Mutex::new(None);
 /// Without rays the reflections are the sky's, unoccluded, wherever a
 /// surface is glossy: indoors a wooden floor, a counter and glass tops wore
 /// a white glaze five to ten times brighter than anything in the room (the
-/// fork's run ciel1, 2026-11-25; it did not move with the ambient level).
+/// port's run ciel1, 2026-11-25; it did not move with the ambient level).
 /// They are held to a part of the light around, after the program that
 /// writes them for the last time in a frame (`set::REFLECTED`); the
 /// lighting programs read that image next.
@@ -159,7 +159,7 @@ static LEAST: Mutex<f32> = Mutex::new(0.0);
 /// The program draws twice a frame, on two lists recorded at once: the dome
 /// (128x128, R16G16B16A16_FLOAT) and another image of the sky (R11G11B10).
 /// Following whichever was recorded last made the light jump between the
-/// two, three times apart, from frame to frame (the fork's run don1,
+/// two, three times apart, from frame to frame (the port's run don1,
 /// 2026-11-25).
 static SKY_IMAGE: Mutex<Option<std::sync::Arc<HostTexture>>> = Mutex::new(None);
 
@@ -196,7 +196,7 @@ pub(crate) fn light_settings() -> (f32, [f32; 3], Option<[f32; 3]>) {
 
 /// The light follows the sky: its level and colour are the sky image's mean
 /// times a gain, over a least bluish level. Hand-set levels that looked
-/// right in the fork were 0.07 at night, 0.3 at dusk and 1.4 at noon (runs
+/// right in the port were 0.07 at night, 0.3 at dusk and 1.4 at noon (runs
 /// lum1, pr1, av1, 2026-11-25), with sky means of 0.001 at night and 0.65
 /// at dawn; one level for all hours either drowned the title's own shadows
 /// or left what the sun does not reach black. On unless

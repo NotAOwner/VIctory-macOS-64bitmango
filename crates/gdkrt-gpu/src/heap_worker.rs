@@ -264,7 +264,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Fast lock-free check used by `Host::execute` to see if pre-staged uploads
-/// are waiting to be recorded and published (mac: tests only here; main-mac's
+/// are waiting to be recorded and published (mac: tests only here; main's
 /// `bindless::uploads` has no early return to guard).
 #[cfg(test)]
 pub(crate) fn has_ready() -> bool {

@@ -1,18 +1,17 @@
 # Developing
 
-How this fork is worked on, kept short. The Mac details are in [docs/macos.md](docs/macos.md), and the design of gdkrt itself is in [docs/architecture.md](docs/architecture.md).
+How gdkrt is worked on, kept short. The Mac details are in [docs/macos.md](docs/macos.md), and the design of gdkrt itself is in [docs/architecture.md](docs/architecture.md).
 
 ## Branch
 
-- `main-mac` is the working line. It updates by itself as work goes on, always as a fast-forward, so it's safe to track.
-- It started from gdkrt for macOS `main` (25 November 2026). It takes fixes from the Windows forks and merges the Mac port's `main` from time to time.
+- `main` is the working line. It updates by itself as work goes on, always as a fast-forward, so it's safe to track.
 
 ## Rules the code follows
 
 - **Nothing from the game goes into git:** no executables, shaders, textures, keys, dumps or screenshots. `cargo xtask policy` checks this. Run it before every commit, or once run `cargo xtask install-hooks`.
-- **One fix per commit.** A commit taken from another fork names its source at the start of the message, for example `from belobug da580e4e: ...`. Our own Mac changes start with `mac:`. This keeps a bad change easy to find and drop.
-- **New behaviour goes behind a environment switch,** off by default until it has been measured. Mac-only changes stay in their own files or functions, so fixes from the Windows forks still apply cleanly.
-- **Build from source only.** Never run prebuilt binaries from any fork.
+- **One fix per commit.** A commit taken from another port names its source at the start of the message, for example `from belobug da580e4e: ...`. Our own Mac changes start with `mac:`. This keeps a bad change easy to find and drop.
+- **New behaviour goes behind a environment switch,** off by default until it has been measured. Mac-only changes stay in their own files or functions, so fixes from the Windows ports still apply cleanly.
+- **Build from source only.** Never run prebuilt binaries from any port.
 
 ## Build and test
 

@@ -1911,7 +1911,7 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
 /// where another copy's first page follows (gdkrt-macOS #595's test, with
 /// the Mac switch): with `Mac::cross_page_reads` the first two are the first
 /// copy's last, the other two the second copy's first, and no page is
-/// marked. Without it, as on main-mac before, the two on the next page lie
+/// marked. Without it, as on main before, the two on the next page lie
 /// past the first copy's end and read 0. Each with and without four-dword
 /// loads (`Mac::wide_loads`, `SHADER_OPT=64` in our runs).
 #[test]

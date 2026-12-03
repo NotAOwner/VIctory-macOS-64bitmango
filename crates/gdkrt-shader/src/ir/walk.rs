@@ -42,7 +42,7 @@
 //! region outside EXEC. Then each lane does in the new program what it did
 //! in the old one.
 //!
-//! The idea is hyphennn's (fxceless/gdkrt-fork 578d459, `without_early_outs`
+//! The idea is hyphennn's (fxceless/gdkrt-port 578d459, `without_early_outs`
 //! and `without_skips`) with avatarmanz 4fd34fdd's far early-out; the code
 //! here is new: chosen skips only, the stricter rule for a region (no
 //! scalar followed through copies, no join left unread), and the EXEC

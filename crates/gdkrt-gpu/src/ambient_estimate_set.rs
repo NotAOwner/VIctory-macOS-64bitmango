@@ -28,7 +28,7 @@ pub(crate) fn share(value: Option<&str>) -> Option<f32> {
 /// default here): nothing of it, the estimate replaces the image, as the
 /// constant stand-in does.
 ///
-/// The fork has 4, fixed: there the resolve leaves the sky's light
+/// The port has 4, fixed: there the resolve leaves the sky's light
 /// outdoors. On this line it leaves next to nothing where the sun does not
 /// reach (the cell without a stand-in is dark, `notes/PLAN.md`, 26 November
 /// 17:25) and bright specks on foliage (the boat dump's frame 1766).
@@ -40,7 +40,7 @@ pub(crate) fn left(value: Option<&str>) -> f32 {
 }
 
 /// How a texel's light is put together from the points' and the slow mean
-/// (numbers fixed in the fork): the part of it that is the slow mean of the
+/// (numbers fixed in the port): the part of it that is the slow mean of the
 /// whole picture; how strongly the points' directions turn it by the
 /// texel's normal; and the least and the most it may be, as multiples of
 /// the points' mean there.
@@ -51,7 +51,7 @@ pub(crate) const MIX: [f32; 4] = [0.2, 1.2, 0.2, 2.5];
 /// default; the mean part is held to 0..1, the others to 0 and above, the
 /// most to no less than the least).
 ///
-/// For the first looks on this line. Outdoors the fork has the sky's light
+/// For the first looks on this line. Outdoors the port has the sky's light
 /// from the title's own resolve under the estimate; here the estimate is
 /// alone, and it sees the sky behind whatever faces the camera (the sky's
 /// cells lie far away along the view), so such a surface gets the least
@@ -111,7 +111,7 @@ pub(crate) const FLOOR: f32 = 0.3;
 /// the constant stand-in's light (`crate::ambient`: by default the light
 /// that follows the sky dome, `gain * mean^power + least`). The share cuts
 /// the sky's part; the formula's least level, the night's, is kept whole.
-/// 0: no floor, the estimate alone, as in the fork. 1: never darker than
+/// 0: no floor, the estimate alone, as in the port. 1: never darker than
 /// the constant stand-in.
 ///
 /// Where little light is on screen the estimate has nothing to spread: a
@@ -119,7 +119,7 @@ pub(crate) const FLOOR: f32 = 0.3;
 /// patch) settles at black, since each frame's light is the walls' colour
 /// times the last frame's, and a night street stays black where the
 /// constant shows the asphalt (the opening, run 21:38:20 of 26 November:
-/// 0.0002 to 0.03 written where the constant's least is 0.05). The fork has
+/// 0.0002 to 0.03 written where the constant's least is 0.05). The port has
 /// the title's own resolve under the estimate there; on this line that
 /// leaves nothing. The floor is the light from what is not on screen.
 pub(crate) fn floor(value: Option<&str>) -> f32 {
@@ -265,7 +265,7 @@ pub(crate) struct Settle {
 }
 
 /// What `AMBIENT_SETTLE` is when unset: by the clock, as in the
-/// fork from 9576c45f on (rooms stopped being too bright or too dark for
+/// port from 9576c45f on (rooms stopped being too bright or too dark for
 /// seconds after walking in). At this line's frame rates the slow mean
 /// then goes most of the way in one frame.
 const SETTLE_UNSET: &str = "250,3";
@@ -303,7 +303,7 @@ pub(crate) fn follow(settle: Option<Settle>, frame_ms: f32) -> f32 {
     }
 }
 
-/// The passes. From the fork's shader (`gdkrt-gpu/src/ambient.rs` at
+/// The passes. From the port's shader (`gdkrt-gpu/src/ambient.rs` at
 /// avatarmanz 9576c45f), with what Wine's HLSL compiler (vkd3d-shader 1.18
 /// in CrossOver 26.3; `docs/macos.md`) and D3DMetal need changed:
 /// - no `[RootSignature]`: Wine ignores it, so `crate::ambient_estimate`

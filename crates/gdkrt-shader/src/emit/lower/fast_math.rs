@@ -1,6 +1,6 @@
 //! Exact shortcuts in the float lowering ([`Mac::fast_math`],
 //! `emit::Options::fast_math`, `FAST_MATH=1`). After notmytempo's
-//! `FAST_MATH` (ryriiiigh, `fork/gdkrt-shader-speed.patch`: `max_min` and
+//! `FAST_MATH` (ryriiiigh, `port/gdkrt-shader-speed.patch`: `max_min` and
 //! `legacy_mul`), adapted to this line's float mode.
 //!
 //! The console runs with IEEE mode off and reads 32-bit denormals as zeros.

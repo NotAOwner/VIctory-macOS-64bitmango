@@ -716,7 +716,7 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// [`UserData::dword`] (0 to 2). Read only by translations made with
 /// [`Options::thread_counts`]; there a lane is on at entry when its thread
 /// lies below the count in each dimension wider than one thread, and a
-/// count of 0 puts every lane on. The code is the one fxceless/gdkrt-fork
+/// count of 0 puts every lane on. The code is the one fxceless/gdkrt-port
 /// and gdkrt-macOS #527 use.
 pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// `RootType::Other` code of a user-data dword the host fills with the
@@ -843,7 +843,7 @@ pub struct Options {
     /// `rawBufferLoad` for every four of them, not one each, where the
     /// four's offset is a constant they all lie below 2^32 from
     /// (`lower::Mac::wide_loads`; after 64bitMango 759c4d6b and
-    /// fxceless/gdkrt-fork c36971b2). The shader cache keys on it. Mac.
+    /// fxceless/gdkrt-port c36971b2). The shader cache keys on it. Mac.
     pub wide_loads: bool,
     /// 16-bit float results are the host's conversion
     /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
@@ -981,7 +981,7 @@ pub struct Options {
     /// 0 is +0, and a legacy square, or a positive normal constant times a
     /// value converted from an integer, is the plain product. Results are
     /// what they are without it, bit for bit. After notmytempo's
-    /// `FAST_MATH` (ryriiiigh, `fork/gdkrt-shader-speed.patch`). The
+    /// `FAST_MATH` (ryriiiigh, `port/gdkrt-shader-speed.patch`). The
     /// shader cache keys on it. Mac.
     pub fast_math: bool,
     /// With [`Options::halves_whole_wave`]: a first-lane read under a
@@ -990,7 +990,7 @@ pub struct Options {
     /// it, `lower::exchange`) instead of two (the ballot, then the chosen
     /// lane's value), and with one dword a host wave instead of one a
     /// thread. The same value. After notmytempo's `FAST_EXCHANGE`
-    /// (ryriiiigh, `fork/gdkrt-shader-speed.patch`: the fused pair
+    /// (ryriiiigh, `port/gdkrt-shader-speed.patch`: the fused pair
     /// exchange). The shader cache keys on it. Mac.
     pub halves_fast_first: bool,
     /// The console's flush of 32-bit denormals (`Lower::ftz`, five

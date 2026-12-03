@@ -21,7 +21,7 @@
 //! refused, as do pull-model weights.
 //!
 //! Only programs the first form refuses are made this way: every other
-//! translation is what it was (that fork makes all its programs without
+//! translation is what it was (that port makes all its programs without
 //! the input first, and so declares none for interpolation alone; here
 //! every interpolating pixel program declares one, as before).
 

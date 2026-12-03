@@ -55,7 +55,7 @@
 //!   whole, so that light should not change; the program's other images
 //!   (it writes several) may. Without the stand-in, the title's own
 //!   indirect light changes to whatever the probes hold without new rays.
-//!   Belobug's fork, which leaves this program out when no rays run
+//!   Belobug's work, which leaves this program out when no rays run
 //!   (6986a57, AMD), found that the picture lost light, shadows and
 //!   reflections when it ran. So `activate` and `resolve` can be left out
 //!   on their own.

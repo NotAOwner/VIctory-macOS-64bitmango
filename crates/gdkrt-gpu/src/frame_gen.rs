@@ -4,7 +4,7 @@
 //! (`tools/macos/metal-bridge.sh`, `present`).
 //!
 //! The interpolator needs, beside the two pictures, the scene's depth and
-//! motion vectors. The other forks take them from the title's FidelityFX
+//! motion vectors. The other ports take them from the title's FidelityFX
 //! dispatch (renderer 7); on Metal the title runs its own renderer 6, whose
 //! temporal resolve is the compute program `CS_TAA2_Resolve`. Its views are
 //! where the depth and the motion vectors of a frame are bound together

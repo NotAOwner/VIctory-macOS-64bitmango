@@ -34,7 +34,7 @@
 //!   1.0). Right after it (+0x28f1e87) the largest render size (+0x94, what
 //!   the render targets are made for) is max(2/3, scale); with the switch
 //!   that `vmaxss` becomes a `vmovss`, so it is the scale asked for (by
-//!   shortside, halfwave50 issue #1, cell frame 273 to 254 ms at 0.5 on
+//!   shortside, a tester's report, cell frame 273 to 254 ms at 0.5 on
 //!   4K). The render size method (+0x7e9440, vtable +0x6300c40 slot 0x50)
 //!   clamps the scale to 0.2..1.0 (`vminss` with the 1.0 at +0x5fc6ed8);
 //!   the largest render size method (+0x7e9380, slot 0x58) reads +0x94
@@ -43,7 +43,7 @@
 //!   1.0 (a render size larger than the output, `RENDER_SIZE`)
 //!   turns that `vminss` into a `vmovaps` too, so both sizes are the scale
 //!   asked for. FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S. The fork also changes that one (`FFX_SCALE`),
+//!   2/3 on Series S. The port also changes that one (`FFX_SCALE`),
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `UPSCALER=<kind>` makes the picker return
@@ -287,7 +287,7 @@ pub const OWN_SCALE: Site = Site {
 
 /// Right after [`OWN_SCALE`] in the same method: `vmaxss xmm0, xmm0,
 /// [rsi+90h]`, the largest render size (+0x94, what the render targets are
-/// made for) as max(2/3, the scale). By shortside (halfwave50 issue #1);
+/// made for) as max(2/3, the scale). By shortside (a tester's report);
 /// these bytes are the instruction's encoding as they gave it, not checked
 /// against the title here (the load-time compare does that).
 pub const OWN_SCALE_MAX: Site = Site {

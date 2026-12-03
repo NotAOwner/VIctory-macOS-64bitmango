@@ -1,4 +1,4 @@
-//! mac: views named whole in their records, after fxceless's fork
+//! mac: views named whole in their records, after fxceless's work
 //! (`VIEW_INLINE`, 578d459c there; `crate::mac_switches::view_inline`,
 //! off by default).
 //!
@@ -6,7 +6,7 @@
 //! switch both name an entry of the view table (`super::VIEWS`). The title
 //! writes some 14,000 constant buffer views a frame, each at the address its
 //! constants have that frame, and nothing releases a view without a
-//! resource object, so the table and its index grow for the run (the fork:
+//! resource object, so the table and its index grow for the run (the port:
 //! 2.45 million entries, 1 GB after four minutes; 64bitMango: ~0.28 GB a
 //! minute, and ~40 ms a frame of waits for the table's lock, which every
 //! new view takes alone). With the switch the top two bits of `generation`
@@ -297,7 +297,7 @@ mod tests {
 
     /// Constant buffer views are named whole in their records: any address
     /// a program can have, any size below 16 KiB, multiples of 256 bytes up
-    /// to 4 MiB; what does not fit says so (the fork's test).
+    /// to 4 MiB; what does not fit says so (the port's test).
     #[test]
     fn constant_views_fit_their_records() {
         let top = (1u64 << CONSTANT_ADDRESS_BITS) - 1;

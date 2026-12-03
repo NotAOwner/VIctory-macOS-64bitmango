@@ -2569,7 +2569,7 @@ fn adds64_apply_once(words: &[u32], groups: u64, rounds: bool) -> bool {
     true
 }
 
-/// mac (halfwave50 issue #7): every lock word left taken, as a shader the
+/// mac (a tester's report): every lock word left taken, as a shader the
 /// host GPU ended while it held them leaves them, and lanes `0..n` of one
 /// group each add `0xFFFF_FFFF` into their own texel (l, 0). Each waits out
 /// [`super::ATOMIC_LOCK_SPINS`], gives up and adds without the lock: the
@@ -2581,7 +2581,7 @@ fn adds64_apply_once(words: &[u32], groups: u64, rounds: bool) -> bool {
 /// a wave's lanes wait one after another). Run with `--ignored --nocapture`
 /// on a Mac.
 #[test]
-#[ignore = "a timing, for D3DMetal (halfwave50 #7)"]
+#[ignore = "a timing, for D3DMetal (a tester's report)"]
 fn a_lock_left_taken_is_waited_out_and_counted() {
     let v0 = vgpr(0);
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

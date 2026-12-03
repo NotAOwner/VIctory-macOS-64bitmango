@@ -339,7 +339,7 @@ mod tests {
         presses.iter().any(|&p| p > from && p <= to)
     }
 
-    /// `2026-11-27_21-31-22_main-mac.log` (input up 12.5 s after the start):
+    /// `2026-11-27_21-31-22_main.log` (input up 12.5 s after the start):
     /// a normal boot. Timed presses at 20, 30, 40 s; loading began after the
     /// third, the world at the 82.1 line.
     const NORMAL: &[Line] = &[
@@ -349,7 +349,7 @@ mod tests {
         (87.8, 0.7, 2436, 142),
     ];
 
-    /// `2026-11-27_21-37-13_main-mac.log` (input up 27.4 s after the start):
+    /// `2026-11-27_21-37-13_main.log` (input up 27.4 s after the start):
     /// boot frames until 54.6, the first screen came after four of the five
     /// timed presses (20 to 60 s); the screen at 161.5 got none.
     const SLOW_2137: &[Line] = &[
@@ -364,7 +364,7 @@ mod tests {
         (176.9, 30.0, 11, 0), (181.9, 30.0, 10, 0), (187.0, 30.0, 11, 0), (192.1, 29.8, 11, 0),
     ];
 
-    /// `2026-11-27_21-50-37_main-mac.log` (input up 12.5 s after the start):
+    /// `2026-11-27_21-50-37_main.log` (input up 12.5 s after the start):
     /// boot frames (one of 6 draws at 0.2 fps, 302 pipelines) until 44.7; the
     /// last start screen from about 75 waited for a press until the 12-minute
     /// stop.
@@ -377,8 +377,8 @@ mod tests {
         (116.0, 30.0, 11, 177), (121.1, 30.0, 11, 176), (126.2, 30.0, 10, 176),
     ];
 
-    /// `2026-11-27_22-09-41_main-mac.log` (input up 19.9 s after the start;
-    /// main-mac b0ef5e7a): boot until 30.3, two screens, then 3 draws a frame
+    /// `2026-11-27_22-09-41_main.log` (input up 19.9 s after the start;
+    /// main b0ef5e7a): boot until 30.3, two screens, then 3 draws a frame
     /// to the stop.
     const SLOW_2209: &[Line] = &[
         (8.3, 26.8, 3, 0), (13.3, 30.0, 3, 0), (18.4, 30.0, 3, 0), (24.0, 19.2, 3, 0),
@@ -392,7 +392,7 @@ mod tests {
         (172.7, 30.0, 3, 0), (177.7, 30.2, 3, 0), (182.8, 30.0, 3, 0), (187.9, 30.0, 3, 0),
     ];
 
-    /// `2026-11-27_20-25-43_main-mac.log` (input up 24.8 s after the start):
+    /// `2026-11-27_20-25-43_main.log` (input up 24.8 s after the start):
     /// a cold pipeline cache, about 1,600 being made from the boot on.
     const COLD_2025: &[Line] = &[
         (13.3, 9.1, 3, 1616), (18.4, 30.1, 12, 1577), (23.5, 27.6, 9, 1536), (28.6, 30.0, 6, 1297),
@@ -476,8 +476,8 @@ mod tests {
         assert!((at - (first + 180.0)).abs() < 0.01, "{at}");
     }
 
-    /// `2026-11-27_22-24-36_main-mac.log` (input up 25.8 s after the start;
-    /// main-mac b7528797): first screen at 41, boot-like 3 draws from 71.6
+    /// `2026-11-27_22-24-36_main.log` (input up 25.8 s after the start;
+    /// main b7528797): first screen at 41, boot-like 3 draws from 71.6
     /// to 148, the last screen from about 153 with no press left.
     const SLOW_2224: &[Line] = &[
         (8.6, 26.4, 3, 0), (13.7, 30.0, 3, 0), (18.8, 30.0, 3, 0), (23.9, 30.0, 3, 0),
@@ -491,8 +491,8 @@ mod tests {
         (173.4, 30.0, 10, 243), (178.5, 30.0, 11, 178), (183.6, 30.0, 11, 177), (188.7, 30.0, 11, 177),
     ];
 
-    /// `2026-11-27_22-41-32_main-mac.log` (input up 12.4 s after the start;
-    /// main-mac b7528797): boot frames for 160 s (4 pipelines at 136.7, a
+    /// `2026-11-27_22-41-32_main.log` (input up 12.4 s after the start;
+    /// main b7528797): boot frames for 160 s (4 pipelines at 136.7, a
     /// 2-draw line at 0.9 fps), then the first screen to the 12-minute stop.
     const SLOW_2241: &[Line] = &[
         (9.4, 25.8, 3, 0), (14.5, 30.0, 3, 0), (19.6, 30.0, 3, 0), (24.7, 30.0, 3, 0),
@@ -507,8 +507,8 @@ mod tests {
         (195.3, 30.2, 13, 0), (200.4, 30.2, 13, 0), (205.5, 30.2, 13, 0), (210.6, 30.2, 13, 0),
     ];
 
-    /// `2026-11-27_22-53-35_main-mac.log` (input up 5.6 s after the start;
-    /// main-mac b7528797): boot frames until 62.3, the first screen 2 s after
+    /// `2026-11-27_22-53-35_main.log` (input up 5.6 s after the start;
+    /// main b7528797): boot frames until 62.3, the first screen 2 s after
     /// the last timed press, sat on to the stop.
     const SLOW_2253: &[Line] = &[
         (8.1, 24.8, 3, 0), (13.2, 30.2, 3, 0), (18.3, 30.2, 3, 0), (23.4, 30.0, 3, 0),

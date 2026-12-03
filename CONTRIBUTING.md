@@ -35,7 +35,7 @@ These are the open areas, roughly from most to least useful.
 
 ## Making a change
 
-1. Fork the repository and make a branch for your change.
+1. Make your own copy of the repository on GitHub and a branch for your change.
 2. Keep each commit small, with a short subject line that says what it changes, such as `fix(gpu): keep the clamp's budget per list`.
 3. Add or update a test when you change behaviour. GPU behaviour is best tested under Wine with D3DMetal, as in the second command above.
 4. Run `cargo fmt`, `cargo clippy` and both test runs.

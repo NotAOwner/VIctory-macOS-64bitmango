@@ -248,7 +248,7 @@ static STEP_OVER: std::sync::OnceLock<Vec<(usize, std::sync::atomic::AtomicU64)>
 /// stepped over, without a list of places: that is the shape of the pool
 /// allocators' "no free element" trap, whose next instruction makes the
 /// NULL the function returns (the handler alexodee describes in
-/// fxceless/gdkrt-fork#378). A caller that does not expect NULL may
+/// fxceless/gdkrt-port#378). A caller that does not expect NULL may
 /// still fault later; without this the title has stopped already.
 static STEP_OVER_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How often [`STEP_OVER_POOLS`] stepped over a trap.

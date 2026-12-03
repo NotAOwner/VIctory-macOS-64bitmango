@@ -2,7 +2,7 @@
 //! `ASYNC_SUBMIT=1`): the title's next submission is prepared while
 //! the one left to the host GPU still runs.
 //!
-//! After hyphennn's flights (fork commit 578d459, `LATE_WAIT`): a
+//! After hyphennn's flights (port commit 578d459, `LATE_WAIT`): a
 //! submission is sent and not waited for, and the next is prepared while
 //! the GPU runs it; what it owes is settled only where something could see
 //! it. There several flights are in the air and settled together; here one

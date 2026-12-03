@@ -1,6 +1,6 @@
 //! Whole-wave sums of 64-bit floats ([`Shape::ActiveF64`], the model taken
 //! from avatarmanz b17b69fd) without DXIL doubles: the Mac line's host,
-//! D3DMetal, has none, so the fork's own lowering (`makeDouble`,
+//! D3DMetal, has none, so the port's own lowering (`makeDouble`,
 //! `waveActiveOp.f64`, `splitDouble`) cannot be used here.
 //!
 //! Only the sum the title has is lowered: of the constant 1.0 in the lanes

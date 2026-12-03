@@ -337,7 +337,7 @@ fn with_a_retry() -> Vec<u32> {
 }
 
 /// The exchanges' program-only analyses are kept across a lowering's
-/// retries (`exchange::Kept`, halfwave50 PR #13): a program that hands a
+/// retries (`exchange::Kept`, a contributor's change): a program that hands a
 /// count over and starts over translates to the same DXIL as with fresh
 /// ones for each retry, with the walk and with whole waves.
 #[test]

@@ -546,7 +546,7 @@ pub(crate) fn hoisting_dispatches_at(b: bool) -> bool {
 /// the order of the draws (a barrier for shader writes before each): the
 /// records past the budget are the same ones from frame to frame. Clamps
 /// that did not wait for each other made whole mesh objects flicker in
-/// Belobug's fork (leaves, chairs, clothes; fixed there in 76387c2).
+/// Belobug's work (leaves, chairs, clothes; fixed there in 76387c2).
 ///
 /// `gpu` and `count` are host addresses with the start of the buffer each
 /// is in (`(start, address)`): batches read the records from there.

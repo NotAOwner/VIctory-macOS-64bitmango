@@ -142,39 +142,9 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 | Esc | Menu |
 | Tab | View |
 
-### classic PC keys (`KEYBOARD=classic`)
+### Second key map (`KEYBOARD=classic`)
 
-`tools/macos/play-main-mac.sh` sets it; `KEYBOARD=0` gives the table above back. The stand-in pad is laid out as a classic PC title's default PC keys (`gameinput_mac.rs`, `classic`), on the assumption that the title's pad layout is that game's; not checked against the title's own bindings. The title takes a pad, so each key presses the pad input that does the same thing. Where the PC keys mean different things on foot and in a vehicle there are two layouts, and the grave accent key (`` ` ``) swaps them: the stand-in cannot tell which the player is in. It starts on foot, and logs `keyboard layout swapped` at each swap. Scripted keys (`KEYS`) keep the table above.
-
-| Key | On foot | In a vehicle |
-|---|---|---|
-| W / S | Left stick up / down (walk) | Right / left trigger (accelerate, brake) |
-| A / D | Left stick left / right | Left stick left / right (steer) |
-| Left mouse button | Right trigger (fire) | Left shoulder (drive-by) |
-| Right mouse button | Left trigger (aim) | Left shoulder |
-| Left Shift | A (sprint) | Left stick up (lean forward) |
-| Left Ctrl | Left stick click (stealth) | Left stick down (lean back) |
-| Space | X (jump) | Right shoulder (handbrake) |
-| Q | Right shoulder (cover) | D-pad left (radio) |
-| E | D-pad right (context action) | Left stick click (horn) |
-| H | | D-pad right (headlights) |
-| X | | A (duck) |
-| Number pad 8 / 5, 4 / 6 | | Left stick up / down, left / right (pitch, roll) |
-| F | Y (enter or leave a vehicle) | the same |
-| R | B (reload, melee; cinematic camera) | the same |
-| Tab | Left shoulder (weapon wheel) | the same |
-| C | Right stick click (look behind) | the same |
-| V, M | View (camera; held: interaction menu) | the same |
-| Caps Lock | Both stick clicks (special ability) | the same |
-| Up, T | D-pad up (phone) | the same |
-| Down, Left Alt, Z | D-pad down (character switch, radar) | the same |
-| Left, G | D-pad left | the same |
-| Right | D-pad right | the same |
-| Enter / Backspace | A / B (accept, back) | the same |
-| Esc, P | Menu (pause) | the same |
-| I / K, J / L | Right stick (camera), kept from the table above | the same |
-
-Not in reach of a pad: the number keys and the mouse wheel for weapons, F5 to F8 for characters, and an aircraft's rudder on A and D (they roll it here).
+`tools/macos/play-main-mac.sh` sets it; `KEYBOARD=0` gives the table above back. The stand-in pad takes a second key map with two layers, swapped by the grave accent key (`` ` ``); it starts on the first and logs `keyboard layout swapped` at each swap. The mouse buttons press buttons too. Scripted keys (`KEYS`) keep the table above. The map is in `crates/gdkrt-hle/src/modules/gameinput_mac.rs` (`CLASSIC_BOTH`, `CLASSIC_FIRST`, `CLASSIC_SECOND`).
 
 `MOUSE_LOOK=<sensitivity>` (off unless set; `1` is the default speed) adds the pointer's movement to the right stick and keeps the pointer at the middle of the title's window while it has the focus. Not yet tried in a run here.
 
@@ -193,7 +163,7 @@ WINEPREFIX=<the game's prefix> target/wine-cx/bin/wine reg add \
   "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /t REG_DWORD /d 1 /f
 ```
 
-`tools/macos/gdkrt.sh` uses `target/wineprefix-play` unless `WINEPREFIX` is set. `DisableHidraw` turns the raw HID bus off for every device. The narrower choice, not tested here, is the DWORD value `Hidraw` = 0 in the key `HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/09CC` (one pad model; `Devices\054C` covers every Sony device). Undo with `wine reg delete "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /f`. With `DisableHidraw` = 1 and SDL2 2.32.10 in Wine's HID bus, a DualShock 4 (054C:09CC) on an M4 Pro on 26 November 2026 showed `creating non-hidraw device 054c:09cc` in a `WINEDEBUG=+hid` trace and was connected in XInput slot 0, on the USB cable; in the game it moved the character and the camera, over Bluetooth. A DualSense (054c:0ce6) works with `DisableHidraw` = 1 on an M4 Max (user report, fork issue #21); a DualShock 4 works here. Rumble on PlayStation pads was not tested.
+`tools/macos/gdkrt.sh` uses `target/wineprefix-play` unless `WINEPREFIX` is set. `DisableHidraw` turns the raw HID bus off for every device. The narrower choice, not tested here, is the DWORD value `Hidraw` = 0 in the key `HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/09CC` (one pad model; `Devices\054C` covers every Sony device). Undo with `wine reg delete "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /f`. With `DisableHidraw` = 1 and SDL2 2.32.10 in Wine's HID bus, a DualShock 4 (054C:09CC) on an M4 Pro on 26 November 2026 showed `creating non-hidraw device 054c:09cc` in a `WINEDEBUG=+hid` trace and was connected in XInput slot 0, on the USB cable; in the game it moved the character and the camera, over Bluetooth. A DualSense (054c:0ce6) works with `DisableHidraw` = 1 on an M4 Max (user report, port issue #21); a DualShock 4 works here. Rumble on PlayStation pads was not tested.
 
 The build stamp includes SDL2 so setup upgrades existing installs once. Wine configure must find SDL2 or the build stops. The shared library is installed with `install` rather than overwritten in place, so Rosetta does not retain an old cached code signature.
 
@@ -201,7 +171,7 @@ Build-script regression checks (no controller or Wine compilation needed): `zsh 
 
 ## CrossOver's Wine is patched
 
-`tools/macos/build-crossover-wine.sh` applies the patches in `tools/macos/patches` to CrossOver's source. One of them, `wineserver-view-tree.patch`, is UwUCammie's from fxceless/gdkrt-fork#184 (see #155 and WineHQ bug 60868). Wine's server keeps a process's memory views in a list and walks the list on every map and unmap request. The patch also keeps them in a red-black tree by base address, so those requests take O(log n). The protocol is unchanged.
+`tools/macos/build-crossover-wine.sh` applies the patches in `tools/macos/patches` to CrossOver's source. One of them, `wineserver-view-tree.patch`, is UwUCammie's from fxceless/gdkrt-port#184 (see #155 and WineHQ bug 60868). Wine's server keeps a process's memory views in a list and walks the list on every map and unmap request. The patch also keeps them in a red-black tree by base address, so those requests take O(log n). The protocol is unchanged.
 
 On an M5 Pro with 20,000 live views, the `wine_views` benchmark from #159 took 105 to 124 µs per remap pair on CrossOver's server and 30 to 32 µs on the patched one (six rounds each). The whole Wine suite passed with the patched server: 843 passed, 0 failed, 9 ignored. #155 has the numbers from the game itself.
 
@@ -343,7 +313,7 @@ The title has eight loops that write cache lines back with `clwb`, which faults 
 
 ## An ambient light in place of ray-traced indirect light
 
-`AMBIENT=1` turns on a stand-in from Belobug's fork (`gdkrt-gpu/src/ambient.rs`). It is off by default, and off it changes nothing. The game lights what the sun does not reach with probes it fills by tracing rays. Right after the game's program that resolves those probes (`CS_ScreenProbes_TemporalResolve_*`), a compute pass of gdkrt's own replaces that program's output with an ambient light: the same everywhere in a frame, darker in creases and under objects (worked out from the depth image). By default its level and colour follow the sky dome the game draws for its reflections. After the game's last reflection pass (`CS_UpdateHistory`), a second pass of the same shader holds reflections to half of that light.
+`AMBIENT=1` turns on a stand-in from Belobug's work (`gdkrt-gpu/src/ambient.rs`). It is off by default, and off it changes nothing. The game lights what the sun does not reach with probes it fills by tracing rays. Right after the game's program that resolves those probes (`CS_ScreenProbes_TemporalResolve_*`), a compute pass of gdkrt's own replaces that program's output with an ambient light: the same everywhere in a frame, darker in creases and under objects (worked out from the depth image). By default its level and colour follow the sky dome the game draws for its reflections. After the game's last reflection pass (`CS_UpdateHistory`), a second pass of the same shader holds reflections to half of that light.
 
 gdkrt logs one line at start when the switch is on, one line for each program it found by name, and one line the first time each part runs (`ambient light: the first image it writes`, `ambient light follows the sky dome`, `reflections held to the ambient light`). `no ambient light: ...` says why a pass did not run.
 
@@ -357,13 +327,13 @@ gdkrt logs one line at start when the switch is on, one line for each program it
 | `AMBIENT_REFLECT=<part>` | The most a reflection may hold, as a part of the light (0.5). 0 leaves reflections alone. |
 | `AMBIENT_FILE=<file>` | Diagnostics builds: the file is read twice a second, to tune a running game. `gain least [power] [s r n t]` follows the sky; `level r g b [s r n t [part [least]]]` sets a constant light. |
 
-In the fork `AMBIENT` is the level and the stand-in is on unless it says `off`. Here it is a switch, and the level has its own variable.
+In the port `AMBIENT` is the level and the stand-in is on unless it says `off`. Here it is a switch, and the level has its own variable.
 
-The pass is compiled at run time, so under Wine its shader keeps to what Wine's compiler takes ("Run-time HLSL and textures under Wine and D3DMetal" above): its root signature is built in code, and the image sizes are constants, because Wine's compiler has no `GetDimensions` on unordered views (`RWTexture2D`): the fork's shader stops there with `E5005: Method 'GetDimensions' is not defined on type 'RWTexture2D<uint>'`. It finds the game's programs by the names in their shader containers and the images by fixed places in their tables, so it only fits this game's shader build. It changes no shader translation and no cached pipeline: turning it on or off leaves both caches warm.
+The pass is compiled at run time, so under Wine its shader keeps to what Wine's compiler takes ("Run-time HLSL and textures under Wine and D3DMetal" above): its root signature is built in code, and the image sizes are constants, because Wine's compiler has no `GetDimensions` on unordered views (`RWTexture2D`): the port's shader stops there with `E5005: Method 'GetDimensions' is not defined on type 'RWTexture2D<uint>'`. It finds the game's programs by the names in their shader containers and the images by fixed places in their tables, so it only fits this game's shader build. It changes no shader translation and no cached pipeline: turning it on or off leaves both caches warm.
 
 ### The estimate: `AMBIENT=estimate`
 
-`AMBIENT=estimate` (or `estimate:<share>`) turns on another stand-in in the same place, from avatarmanz's fork (`gdkrt-gpu/src/ambient_estimate.rs`). Every other value of the variable means what it meant before, and the constant stand-in above is unchanged. The constant one gives the whole picture one light. The estimate works the light out from the frame, so it follows the hour, the room and its lamps by itself:
+`AMBIENT=estimate` (or `estimate:<share>`) turns on another stand-in in the same place, from avatarmanz's work (`gdkrt-gpu/src/ambient_estimate.rs`). Every other value of the variable means what it meant before, and the constant stand-in above is unchanged. The constant one gives the whole picture one light. The estimate works the light out from the frame, so it follows the hour, the room and its lamps by itself:
 
 - The game keeps the light its visible surfaces send out, for its own screen traces (`CS_CacheScreenSpaceRadiance`, an R11G11B10 image of half the picture's size). Right after that program, in the same host list, gdkrt averages the image in 64x36 cells of a buffer of its own, and moves a slow mean of all cells toward this frame's.
 - Right after the program that resolves the screen probes, in the next frame, gdkrt places the cells in space by the depth image the resolve reads. At 160x90 points of the picture it sums the cells' light, each cell weighted by the share of the point's surroundings it covers, as a mean and a direction per colour. Every texel of the resolve's light image then gets what lies between the four points around it (those at its own depth first), turned by its normal, a fifth of it the slow mean, darker in creases.
@@ -375,12 +345,12 @@ It assumes that what is not on screen sends out what is. It has no occlusion but
 | --- | --- |
 | `AMBIENT=estimate` or `estimate:<share>` | Turns the estimate on, with that share of it (1). A share that is not a number above 0 counts as 1. |
 | `AMBIENT_SETTLE=<ms>[,<jump>[,<fresh s>]]` | How the slow mean settles: by a time constant in milliseconds, a change by more than `jump` times at once (unset: `250,3`). `0`: 0.04 of the way a frame, which is about 8 s at 3 frames a second. |
-| `AMBIENT_FLOOR=<share>` | The least any texel gets, as a share of the constant stand-in's light (0.3). With the sky followed that is `share * gain * mean^power + least`: the sky's part cut to the share, the least level (the night's) whole; `AMBIENT_SKY`, `_LEVEL` and `_TINT` say what that light is. 0: no floor, as in the fork. 1: never darker than the constant stand-in. |
-| `AMBIENT_LEFT=<multiple>` | How much of what the game's resolve left counts: up to that many times the estimate's luminance, and the larger of the two is written. Unset or 0: the estimate replaces it. The fork has 4. With it, `fresh` seconds after a jump the leftover counts for no more than the estimate. |
+| `AMBIENT_FLOOR=<share>` | The least any texel gets, as a share of the constant stand-in's light (0.3). With the sky followed that is `share * gain * mean^power + least`: the sky's part cut to the share, the least level (the night's) whole; `AMBIENT_SKY`, `_LEVEL` and `_TINT` say what that light is. 0: no floor, as in the port. 1: never darker than the constant stand-in. |
+| `AMBIENT_LEFT=<multiple>` | How much of what the game's resolve left counts: up to that many times the estimate's luminance, and the larger of the two is written. Unset or 0: the estimate replaces it. The port has 4. With it, `fresh` seconds after a jump the leftover counts for no more than the estimate. |
 | `AMBIENT_AIR=<multiple>` | Bounds what the air scatters by that multiple of the light around, right after `CS_AccumulateLocalLightInscatteringVolume`. Unset or 0: the game's own. Without rays the air of a room is lit by the sky's light. |
 | `AMBIENT_SHADE=s,r,n,t` | The shading in creases, as above. |
-| `AMBIENT_MIX=<mean part>,<turn>,<least>,<most>` | How a texel's light is put together: the part of it that is the slow mean of the whole picture (0.2), how strongly its normal turns it toward where the light comes from (1.2), and the least and most it may be as multiples of the mean around it (0.2 and 2.5). These are the fork's fixed numbers. The sky's cells lie far away along the view, so a surface that faces the camera has the sky behind it: a larger mean part or a smaller turn gives it more of the sky. |
-| `AMBIENT_REFLECT=<part>` | The most a reflection may hold, as a part of the light around the point seen there (0.5). 0 leaves reflections alone, as the fork does. |
+| `AMBIENT_MIX=<mean part>,<turn>,<least>,<most>` | How a texel's light is put together: the part of it that is the slow mean of the whole picture (0.2), how strongly its normal turns it toward where the light comes from (1.2), and the least and most it may be as multiples of the mean around it (0.2 and 2.5). These are the port's fixed numbers. The sky's cells lie far away along the view, so a surface that faces the camera has the sky behind it: a larger mean part or a smaller turn gives it more of the sky. |
+| `AMBIENT_REFLECT=<part>` | The most a reflection may hold, as a part of the light around the point seen there (0.5). 0 leaves reflections alone, as the port does. |
 
 `AMBIENT_SKY`, `_LEVEL`, `_TINT` and `_FILE` belong to the constant stand-in; with the estimate they only say what the floor is a share of. `AMBIENT_LEFT` is no floor: it bounds what the game's resolve left by a multiple of the estimate, so where the estimate is next to nothing it keeps next to nothing.
 

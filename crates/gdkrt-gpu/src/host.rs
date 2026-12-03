@@ -77,7 +77,7 @@ pub(crate) mod present_ahead;
 pub(crate) mod joined;
 // mac: `WIDENED_IN_PLACE` (gdkrt-macOS #520).
 mod widened_in_place;
-// mac: `FREE_LOCKS=1` (halfwave50 issue #7).
+// mac: `FREE_LOCKS=1` (a tester's report).
 mod free_locks;
 
 /// What the end of a submission ([`Host::finish`]) needs from its start:

@@ -1237,7 +1237,7 @@ pub(crate) fn log_views(frames: f64) {
                 _ => {}
             }
         }
-        // An estimate (the fork's): an entry of the table, and one of the
+        // An estimate (the port's): an entry of the table, and one of the
         // index with its share of a tree node.
         let each = size_of::<(View, u32)>();
         let bytes = views.list.capacity() * each + views.index.len() * each * 3 / 2;
@@ -2201,7 +2201,7 @@ pub(crate) mod tests {
         crate::object::release_boxed::<crate::object::Object>(this)
     }
 
-    /// mac: `VIEW_INLINE` (the leak of the fork's run 65): constant
+    /// mac: `VIEW_INLINE` (the leak of the port's run 65): constant
     /// buffer views at ever new addresses, and with `all` views of placed
     /// memory, add no table entries, read back as written and are current;
     /// equal views have equal records (the host knows a slot's view by

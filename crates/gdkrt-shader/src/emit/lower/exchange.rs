@@ -115,7 +115,7 @@
 //!
 //! The exchange through group-shared memory between two barriers is
 //! belobug's (Belobug/gdkrt-Belobug-AMD 5eac4fa, `Lower::exchange`, two
-//! dwords for the halves' ballots) and hyphennn's (fxceless/gdkrt-fork
+//! dwords for the halves' ballots) and hyphennn's (fxceless/gdkrt-port
 //! 578d459, `exchange_halves`); both run every lane through every branch
 //! to place it anywhere, which hung an NVIDIA card with barriers in loops
 //! (e9765a7 there). This form keeps the per-lane control flow, stays out of

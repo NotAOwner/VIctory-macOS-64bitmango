@@ -24,6 +24,8 @@ const ALLOWED_NAMES: &[&str] = &[
     ".editorconfig",
     ".gdkrt-root",
     "pre-commit",
+    // GitHub's review owners (.github/CODEOWNERS).
+    "CODEOWNERS",
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",

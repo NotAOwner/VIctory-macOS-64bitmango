@@ -562,7 +562,7 @@ fn a_descriptor_loaded_only_for_its_size_takes_the_kind_of_its_reload() {
 
 /// 64bitMango d8626b9e's program: a bindless material's size, eight dwords
 /// loaded from the heap at the index in s1, only the width bits (dword 2,
-/// bits 0-13) read, the image never sampled. That fork takes such an image
+/// bits 0-13) read, the image never sampled. That port takes such an image
 /// as a 2D texture and asks its size; here its size fields come from the
 /// host's view addresses ([`super::Lower::view_addresses`], from
 /// 64bitMango 61b2e657), whatever the view's kind: the program translates
@@ -592,7 +592,7 @@ fn an_image_only_measured_reads_its_size_from_the_view_addresses() {
 
 /// 64bitMango 52fec065's program: the record count (dword 2) of the
 /// structured buffer at table entry 0 is the program's only use of it.
-/// That fork asks the count of a view the container's `PSV0` declares
+/// That port asks the count of a view the container's `PSV0` declares
 /// structured; here the host fills it into its view addresses with
 /// [`super::Mac::descriptor_as_data`] (`DESCRIPTOR_AS_DATA=1`,
 /// from ScarlettMac 4921b7e6), for raw and typed views too.

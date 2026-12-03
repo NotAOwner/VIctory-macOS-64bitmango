@@ -576,7 +576,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         let (lo, hi) = ((to as u64).max(start), (to as u64).saturating_add(n as u64).min(start + len));
         if lo < hi {
             COUNTS[COPIES].fetch_add(1, Relaxed);
-            // Every slot the copy wrote a byte of (the fork marks only
+            // Every slot the copy wrote a byte of (the port marks only
             // those whose first word it wrote: a copy that starts inside a
             // record's first word and writes the rest of it would go
             // untold; one slot more at each end costs a look).
