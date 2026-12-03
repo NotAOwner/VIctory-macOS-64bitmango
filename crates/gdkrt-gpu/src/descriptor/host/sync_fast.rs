@@ -1540,6 +1540,13 @@ mod tests {
         }
     }
 
+    /// Whether a fast pass stages the views it makes (`QUICK_SYNC`'s views,
+    /// on by default under Wine only): the tests counting staged views,
+    /// hits and misses have nothing to count without it.
+    fn staging() -> bool {
+        super::super::quick::on()
+    }
+
     /// Two heaps of `slots` as a world's are (split locks, census batches
     /// and passes, view addresses made), or none without a host GPU.
     fn two_heaps(slots: u32) -> Option<(HostHeap, HostHeap)> {
@@ -1689,6 +1696,9 @@ mod tests {
         let Some(host_dev) = host() else {
             return;
         };
+        if !staging() {
+            return; // nothing staged here (outside Wine without QUICK_SYNC)
+        }
         crate::descriptor::slots::spin_in_tests();
         let pool = Pool::new(4);
         const SLOTS: u32 = 4096;
@@ -1895,6 +1905,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let Some(host_dev) = host() else {
             return;
         };
+        if !staging() {
+            return; // nothing staged here (outside Wine without QUICK_SYNC)
+        }
         crate::descriptor::slots::spin_in_tests();
         let pool = Pool::new(4);
         const SLOTS: u32 = 256;
@@ -2068,6 +2081,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let Some(host_dev) = host() else {
             return;
         };
+        if !staging() {
+            return; // nothing staged here (outside Wine without QUICK_SYNC)
+        }
         crate::descriptor::slots::spin_in_tests();
         let pool = Pool::new(4);
         const SLOTS: u32 = 8192;
