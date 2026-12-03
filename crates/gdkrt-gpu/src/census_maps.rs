@@ -196,7 +196,7 @@ mod tests {
         fn range(&mut self, copies: u64, starts: u64) -> Range {
             let copy = 0x7000_0000_0000 + (self.next() % copies) as usize * 0x140;
             let start = 0x1_0000_0000 + (self.next() % starts) * 16;
-            (copy, start, start + 16 + self.next() % 4096, self.next() % 8 == 0)
+            (copy, start, start + 16 + self.next() % 4096, self.next().is_multiple_of(8))
         }
     }
 

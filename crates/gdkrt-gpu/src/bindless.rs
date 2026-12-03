@@ -1003,6 +1003,9 @@ fn reuse_heap_textures(
     }
 }
 
+/// Textures with the staging their uploads read from.
+type StagedTextures = [(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)];
+
 /// At submission, before anything else of it: the textures the heaps of its
 /// heap-indexing lists view, and `textures` (staging and host texture of
 /// those its lists read through tables, `crate::texture::upload`), are
@@ -1020,8 +1023,8 @@ fn reuse_heap_textures(
 /// [`Uploads::land_late`]).
 pub(crate) fn uploads_after(
     heaps: &[Arc<Viewed>],
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
-    before: &mut dyn FnMut(&[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)]) -> Reads,
+    textures: &StagedTextures,
+    before: &mut dyn FnMut(&StagedTextures) -> Reads,
 ) -> Option<Uploads> {
     // mac: two, used in turn with flights' `alias`, else the first only: a
     // submission prepared while the one before still runs takes the list
@@ -1758,13 +1761,16 @@ pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, u
     );
 }
 
+/// Copies and the byte ranges of them that unordered views write.
+type UnorderedWrites = Arc<[(Arc<Shadow>, usize, usize)]>;
+
 /// mac: with `CENSUS_FAST=1`, [`widened_writes`] without walking
 /// every range under the census lock (`crate::census_fast`): the answer
 /// kept since the heap's unordered ranges last changed, with no census lock
 /// at all, or one made from those ranges alone. The same ranges (in another
 /// order where the census is in hash maps, whose order is none anyway).
 /// None without the switch.
-pub(crate) fn unordered_writes(viewed: &Viewed) -> Option<Arc<[(Arc<Shadow>, usize, usize)]>> {
+pub(crate) fn unordered_writes(viewed: &Viewed) -> Option<UnorderedWrites> {
     let fast = viewed.fast.as_ref()?;
     if !crate::under_wine() {
         return Some(Arc::new([]));

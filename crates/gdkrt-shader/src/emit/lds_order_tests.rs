@@ -507,7 +507,7 @@ fn step(g: &mut Group, n: usize, quads: &[Quad; 64]) {
         }
         2..=9 => {
             let round = (w.pc as u32 - 2) / 2;
-            let sets = w.pc % 2 == 0;
+            let sets = w.pc.is_multiple_of(2);
             for l in lanes {
                 let i = l - w.first;
                 let has = quads[l].class_at == Some(round);

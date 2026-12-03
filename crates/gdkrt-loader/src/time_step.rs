@@ -150,8 +150,8 @@ pub fn patch(base: u64, seconds: f32) -> Result<f32, &'static str> {
     // protection call may have seen the first's page already writable, so
     // the protections are put back in reverse order.
     unsafe {
-        for i in 0..2 {
-            std::ptr::copy_nonoverlapping(bytes[i].as_ptr(), site(i), LEN);
+        for (i, b) in bytes.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), site(i), LEN);
         }
         for i in [1, 0] {
             VirtualProtect(site(i) as *const _, LEN, old[i], &mut old[i]);

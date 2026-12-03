@@ -103,7 +103,7 @@ fn converted(forms: &[Form]) -> Vec<Option<u32>> {
     for (i, &form) in forms.iter().enumerate() {
         code.extend(words(form));
         // buffer_store_dword v0, off, s[8:11], 0 offset:4 * i
-        code.extend([0xE070_0000 | 4 * i as u32, 0x8002_0000]);
+        code.extend([0xE070_0000 | (4 * i as u32), 0x8002_0000]);
     }
     code.push(S_ENDPGM);
     let native = NativeProgram {

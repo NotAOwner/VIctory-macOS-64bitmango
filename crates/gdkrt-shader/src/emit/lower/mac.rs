@@ -82,6 +82,7 @@
 //!      texel's high dword ends at least there, so the texel ends above
 //!      the lane's value: the value is not the maximum and is not missed.
 //!   4. Every other lane runs the lock loop as before.
+//!
 //!   The low dword is not compared: by 2 it may belong to an older value
 //!   than the high dword read with it. Equal high dwords take the lock.
 //!   (In the title the high dword looks like the fragment's depth and the

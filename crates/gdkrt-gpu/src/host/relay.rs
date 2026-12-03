@@ -103,7 +103,7 @@ pub(crate) struct Plan {
     /// (`crate::memory::reach`). Kept until the landing, which copies their
     /// marked pages back (the look does not read their bitmaps). `None`: a
     /// table not found, then every copy until the look, as before.
-    pub(crate) programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
+    pub(crate) programs: Option<Vec<crate::memory::Reach>>,
     /// It may set marks in the shared written-pages bitmaps (taken whole
     /// by a look, `crate::shadow::take_marks`).
     pub(crate) marks: bool,
@@ -1316,7 +1316,7 @@ struct Planned {
     /// It may write every copy until its look.
     everywhere: bool,
     /// Its title-memory programs' reach ([`Plan::programs`]).
-    programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
+    programs: Option<Vec<crate::memory::Reach>>,
     /// It may set marks.
     marks: bool,
     /// [`Plan::censuses`].

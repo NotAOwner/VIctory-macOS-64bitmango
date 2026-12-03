@@ -1175,16 +1175,8 @@ mod tests {
         }
         // Per kind: the least and the median of the five, in ms.
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-        let stats = |c: Counts,
-                     f: &dyn Fn(
-            &(
-                Counts,
-                std::time::Duration,
-                std::time::Duration,
-                std::time::Duration,
-                usize,
-            ),
-        ) -> f64| {
+        type Run = (Counts, std::time::Duration, std::time::Duration, std::time::Duration, usize);
+        let stats = |c: Counts, f: &dyn Fn(&Run) -> f64| {
             let mut v: Vec<f64> = results.iter().filter(|r| r.0 == c).map(f).collect();
             v.sort_by(f64::total_cmp);
             (v[0], v[v.len() / 2])

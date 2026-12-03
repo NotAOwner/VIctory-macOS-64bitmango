@@ -1699,8 +1699,8 @@ mod tests {
         assert_ne!(unsafe { CreatePipe(&mut read, &mut write, null(), 0) }, 0);
         let name: Vec<u16> = "Software\\gdkrt-profile-test".encode_utf16().chain([0]).collect();
         let mut key: HKEY = null_mut();
-        // SAFETY: a volatile key of our own under the test prefix's user hive.
         assert_eq!(
+            // SAFETY: a volatile key of our own under the test prefix's user hive.
             unsafe {
                 RegCreateKeyExW(
                     HKEY_CURRENT_USER,

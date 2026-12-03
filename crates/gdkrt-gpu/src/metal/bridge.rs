@@ -416,7 +416,8 @@ impl Bridge {
                      gdkrt_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            Ok(Bridge { handle, unix_call: std::mem::transmute(call) })
+            let unix_call: UnixCall = std::mem::transmute(call);
+            Ok(Bridge { handle, unix_call })
         }
     }
 

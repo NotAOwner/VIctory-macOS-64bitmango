@@ -198,7 +198,7 @@ fn round(p: &Program, succs: &[Vec<usize>]) -> Option<Vec<Vec<bool>>> {
         }
     }
     // A block that cannot reach an end keeps the full set.
-    if pdom.iter().any(|v| *v == full) {
+    if pdom.contains(&full) {
         return None;
     }
     Some(

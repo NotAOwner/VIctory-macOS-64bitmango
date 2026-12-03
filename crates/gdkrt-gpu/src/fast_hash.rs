@@ -56,13 +56,10 @@ impl Hasher for FastHasher {
     /// for slices and strings writes their length or an end mark itself.)
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut eights = bytes.chunks_exact(8);
-        for eight in &mut eights {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(eight);
-            self.word(u64::from_le_bytes(word));
+        let (eights, rest) = bytes.as_chunks::<8>();
+        for eight in eights {
+            self.word(u64::from_le_bytes(*eight));
         }
-        let rest = eights.remainder();
         if !rest.is_empty() {
             let mut word = [0u8; 8];
             word[..rest.len()].copy_from_slice(rest);

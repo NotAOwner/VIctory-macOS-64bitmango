@@ -361,12 +361,15 @@ pub(super) fn landed(seq: u64) {
     }
 }
 
+/// Copies, each with the byte runs of it written.
+type CopyRuns = [(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)];
+
 /// `verify2`, from `relay::verify_landed`: submission `value` has landed in
 /// the plain order with its exact write set (`copies`, `extra`) and the
 /// pages its title-memory programs wrote (`by_table`, `memory::bind`).
 pub(crate) fn verify_landed(
     value: u64,
-    copies: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    copies: &CopyRuns,
     extra: &[(usize, usize)],
     by_table: &[usize],
 ) {

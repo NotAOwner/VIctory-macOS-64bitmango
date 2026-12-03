@@ -293,17 +293,17 @@ fn lower_pass(
 ) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     // What every retry would work out again from the program alone.
-    let kept = exchange::Kept::default();
+    let kept = &exchange::Kept::default();
     loop {
         // Tests: a fresh one for each retry, as before it was kept.
         #[cfg(test)]
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
         #[cfg(test)]
-        let kept = fresh.as_ref().unwrap_or(&kept);
+        let kept = fresh.as_ref().unwrap_or(kept);
         // Tests: the marks census counts the last attempt's marks.
         #[cfg(test)]
         MARK_SITES.set([0; 7]);
-        let mut l = Lower::new(parts, &bad, keep, &kept, lockstep);
+        let mut l = Lower::new(parts, &bad, keep, kept, lockstep);
         l.barycentrics_on_use = barycentrics_on_use;
         match l.run() {
             Ok(l) => return Ok(l),

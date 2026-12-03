@@ -271,7 +271,7 @@ mod tests {
     }
 
     fn placed(made_already: bool) -> Option<Placed> {
-        Some(Placed { address: 0x7059_0e00_00, width: 512, height: 256, mips: 10, format: 71, made_already })
+        Some(Placed { address: 0x70_590e_0000, width: 512, height: 256, mips: 10, format: 71, made_already })
     }
 
     #[test]

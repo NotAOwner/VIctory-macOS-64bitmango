@@ -688,8 +688,9 @@ impl Stream {
             // root constant's offset).
             unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
         };
-        let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
+        type RootBinding = (Handle, u64, u64, u64, Option<u32>);
+        let mut last_root: Option<(u64, RootBinding)> = None;
+        let now: Vec<RootBinding> = self
             .fixups
             .iter()
             .map(|f| {
@@ -872,8 +873,9 @@ mod tests {
         ]);
         assert!(s.resolved(|_, _, root| { assert!(root); (1, 0x10040, 0x40, 0, Some(5)) }).is_none());
         let (_, bytes) = s.resolved(|_, _, root| { assert!(root); (2, 0x20080, 0x80, 0, Some(9)) }).expect("patched");
-        // SAFETY: the first unit's two dwords at bytes 0 and 4.
+        // SAFETY: the first unit's dword at byte 0, inside its 16 bytes.
         let pair = unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() };
+        // SAFETY: the first unit's dword at byte 4, inside its 16 bytes.
         let offset = unsafe { bytes.as_ptr().cast::<u32>().add(1).read_unaligned() };
         assert_eq!((pair, offset), (119, 0x80));
     }

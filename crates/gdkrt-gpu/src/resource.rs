@@ -2719,6 +2719,10 @@ pub(crate) extern "system" fn create_at_address(
     )
 }
 
+/// One shard of [`PLACED_TEXTURES`].
+#[cfg(windows)]
+type PlacedShard = std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>>;
+
 /// Textures the title placed in its own memory and views without a
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
@@ -2731,7 +2735,7 @@ pub(crate) extern "system" fn create_at_address(
 /// 64 KiB page number picks ([`placed_shard`]); in the first one alone without
 /// `METAL_TEXTURE_SHARDS`.
 #[cfg(windows)]
-static PLACED_TEXTURES: [std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>>; PLACED_SHARDS] =
+static PLACED_TEXTURES: [PlacedShard; PLACED_SHARDS] =
     [const { std::sync::RwLock::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
 #[cfg(windows)]
 const PLACED_SHARDS: usize = 64;

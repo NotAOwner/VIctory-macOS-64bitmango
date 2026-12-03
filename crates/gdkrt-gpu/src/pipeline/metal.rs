@@ -71,11 +71,14 @@ pub(crate) struct MetalPipeline {
     pub(crate) static_samplers: Vec<u64>,
 }
 
+/// [`vertex_inputs`]'s answer: the inputs, their slots, and the rectangle descriptors.
+type VertexLayout = (Vec<VertexInput>, u32, Vec<(u32, u32, u32)>);
+
 /// An input layout as the bridge takes it, its slots, and per-vertex
 /// `(slot, byte_offset, dxgi_format)` descriptors for rectangle expansion;
 /// `None` for one Metal's vertex fetch cannot read (a format, more than 16
 /// elements or slots past 15).
-fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<(Vec<VertexInput>, u32, Vec<(u32, u32, u32)>)> {
+fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<VertexLayout> {
     if inputs.len() > 16 {
         return None;
     }

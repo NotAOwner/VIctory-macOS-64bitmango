@@ -189,12 +189,12 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
-    for b in 0..n {
+    for (b, block) in blocks.iter_mut().enumerate() {
         if let Some((next, inside, join)) = skip(p, b)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
-            blocks[b].exit = Exit::Jump(next);
+            block.exit = Exit::Jump(next);
             left.push((b, inside, join));
         }
     }

@@ -115,5 +115,5 @@ pub(crate) fn log_constants() -> bool {
 pub(crate) fn log_this() -> bool {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let n = SEEN.fetch_add(1, Ordering::Relaxed);
-    n < 4 || n % 600 == 0
+    n < 4 || n.is_multiple_of(600)
 }

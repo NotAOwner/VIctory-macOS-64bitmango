@@ -208,12 +208,10 @@ fn the_test_programs_are_what_their_comments_say() {
         assert!(all.contains(want), "{want:?} not in:\n{all}");
     }
     let all = text(&coordinate(6));
-    for want in ["v_lshl_add_u32 v3, s0, 6, v0\nv_lshrrev_b32 v4, 6, v3\n\
+    let want = "v_lshl_add_u32 v3, s0, 6, v0\nv_lshrrev_b32 v4, 6, v3\n\
          s_and_b64 s[24:25], s[88:89], exec\ns_ff1_i32_b64 s26, s[24:25]\n\
-         v_readlane_b32 s21, v4, s26\ns_sub_u32 s23, s21, s21\ns_add_u32 s21, s23, 3"]
-    {
-        assert!(all.contains(want), "{want:?} not in:\n{all}");
-    }
+         v_readlane_b32 s21, v4, s26\ns_sub_u32 s23, s21, s21\ns_add_u32 s21, s23, 3";
+    assert!(all.contains(want), "{want:?} not in:\n{all}");
     assert!(text(&coordinate(5)).contains("v_lshrrev_b32 v4, 5, v3"));
     assert!(
         text(&each_wave_counts())

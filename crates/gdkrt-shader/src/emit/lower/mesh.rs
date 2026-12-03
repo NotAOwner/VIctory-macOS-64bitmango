@@ -1281,14 +1281,15 @@ mod tests {
                 }
                 for i in 0..k {
                     go(k - 1, a, out);
-                    a.swap(if k % 2 == 0 { i } else { 0 }, k - 1);
+                    a.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
                 }
             }
             let mut out = Vec::new();
             go(n, &mut (0..n).collect(), &mut out);
             out
         }
-        let cases: [(u32, Vec<Option<Vec<u8>>>, Vec<Vec<u8>>); 5] = [
+        type Case = (u32, Vec<Option<Vec<u8>>>, Vec<Vec<u8>>);
+        let cases: [Case; 5] = [
             (16, vec![None; 4], vec![vec![4], vec![3], vec![3], vec![2]]),
             (32, vec![None; 7], vec![vec![4], vec![4], vec![3], vec![3], vec![3], vec![2, 1], vec![2]]),
             (32, vec![None, None, Some(vec![1, 1]), None, None, None], vec![vec![4], vec![3], vec![3], vec![1], vec![2]]),
