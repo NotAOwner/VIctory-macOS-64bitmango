@@ -3282,6 +3282,11 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
+        // Timed on D3DMetal under Wine: on WARP (the Windows CI runner) the
+        // landings fall otherwise against the held GPU and the counts differ.
+        if !crate::under_wine() {
+            return;
+        }
         use crate::host::lander::{Why, waits};
         use crate::host::relay;
         let (a, b) = (vec![0u8; 4096], vec![0u8; 4096]);
@@ -4032,6 +4037,11 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
+        // Timed on D3DMetal under Wine: on WARP (the Windows CI runner) the
+        // landings fall otherwise against the held GPU and the counts differ.
+        if !crate::under_wine() {
+            return;
+        }
         let _exclusive = Exclusive::enter(true, false, false);
         crate::host::lander::FORCED.store(4, Relaxed);
         let page = crate::watch::PAGE;
