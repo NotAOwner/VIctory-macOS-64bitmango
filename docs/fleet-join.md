@@ -59,7 +59,7 @@ says yes but excludes point 5, skip step 5 below.
 ## Step 2: get the code and record the acceptance
 
 ```bash
-git clone https://github.com/pragyaangaur/gdkrt-macOS.git ~/gdkrt-macOS
+git clone https://github.com/pragyaangaur ~/gdkrt-macOS
 cd ~/gdkrt-macOS
 tools/fleet/fleet.sh accept --confirmed
 ```
