@@ -4348,8 +4348,11 @@ mod tests {
                 }],
                 clip_cntl: 0x0040_000F,
                 threads: 32,
-                max_vertices: 128,
-                max_primitives: 128,
+                // One vertex and one primitive a lane: the host's counts are
+                // these maxima, and primitives past the lanes would be left
+                // with no indices (WARP reads them and faults).
+                max_vertices: 32,
+                max_primitives: 32,
                 topology: 2,
                 lds_bytes: 0,
             }),
