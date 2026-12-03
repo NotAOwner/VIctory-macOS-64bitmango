@@ -1,5 +1,5 @@
 //! Draws on the host GPU (decision 0007, step 3). A list keeps the state
-//! The title sets for its draws (pipeline, descriptor heaps, root
+//! the title sets for its draws (pipeline, descriptor heaps, root
 //! arguments, vertex and index buffers, targets); each draw then brings the
 //! host list up to date: the host pipeline and our root signature, the
 //! user data the translated shaders read, the host copies of the buffers
@@ -859,7 +859,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them. Title memory's views need a view heap: ours where
-        // The title binds none (the BVH builder's dispatches may not).
+        // the title binds none (the BVH builder's dispatches may not).
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);

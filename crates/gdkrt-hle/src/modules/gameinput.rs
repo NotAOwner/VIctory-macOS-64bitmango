@@ -133,12 +133,35 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// macOS port (`KEYBOARD=classic`, gameinput_mac.rs): the mouse as the
+/// keyboard's stand-in pad takes it. Buttons held (bit 0 left, 1 right,
+/// 2 middle) and, with `MOUSE_LOOK`, the pointer's movement since
+/// the last poll in pixels (right and down positive).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mouse {
+    buttons: u8,
+    dx: f32,
+    dy: f32,
+}
+
+/// macOS port: whether the mouse turns the camera (`KEYBOARD=classic`
+/// with `MOUSE_LOOK`), for the window that hides its pointer then.
+#[cfg(windows)]
+pub(super) fn mouse_look() -> bool {
+    mac::keyboard_layout() && mac::mouse_look().is_some()
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// macOS port: the mouse for `KEYBOARD=classic`; at rest while the
+    /// switch is off or the title's window lacks focus.
+    fn mouse(&mut self) -> Mouse {
+        Mouse::default()
+    }
     /// Scripted diagnostic keys (`KEYS`), independent of focus.
     #[cfg(any(test, feature = "diagnostics"))]
     fn scripted_keys(&mut self) -> Vec<KeyState> {
@@ -254,7 +277,7 @@ fn kind(index: usize) -> u32 {
 impl Device {
     fn new(index: usize, one_pad: bool) -> Device {
         let mut id = [0; 32];
-        id[..7].copy_from_slice(b"gdkrt");
+        id[..5].copy_from_slice(b"gdkrt");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -472,18 +495,18 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            (pads, source.keys(), scripted, source.mouse())
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+            .poll(&self.devices, self.one_pad, pads, keys, &scripted, mouse);
         self.deliver(events);
     }
 
@@ -530,6 +553,7 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
+        mouse: Mouse,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -547,7 +571,7 @@ impl State {
         });
         self.mac.dead_zones(&mut pads);
         if one_pad {
-            return self.poll_one_pad(devices, pads, keys, scripted, now, events);
+            return self.poll_one_pad(devices, pads, keys, scripted, mouse, now, events);
         }
         #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
@@ -558,8 +582,11 @@ impl State {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        // macOS port: `KEYBOARD=classic` lays the stand-in out as classic
+        // PC keys; scripted keys keep the layout above.
+        let laid_out = self.mac.keyboard(&keys, mouse);
         let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
+            let base = laid_out.unwrap_or_else(|| fallback(&keys));
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -587,6 +614,7 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
+        mouse: Mouse,
         now: u64,
         mut events: Vec<Event>,
     ) -> Vec<Event> {
@@ -594,7 +622,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
+        let base = self.mac.keyboard(&keys, mouse).unwrap_or_else(|| fallback(&keys));
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -1270,8 +1298,10 @@ mod host {
         XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
         XInputSetState,
     };
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
     };
 
     use super::*;
@@ -1322,6 +1352,9 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `PAD_REARM`.
         rearm: super::mac::PadRearm,
+        /// macOS port: `MOUSE_LOOK` holds the pointer at the window's
+        /// centre; false until the first poll with the focus has put it there.
+        pointer_held: bool,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1387,6 +1420,44 @@ mod host {
             down.extend(held);
             self.watch.keys(&down, now());
             down.into_iter().map(key_state).collect()
+        }
+
+        fn mouse(&mut self) -> Mouse {
+            if !super::mac::keyboard_layout() || !focused() {
+                self.pointer_held = false;
+                return Mouse::default();
+            }
+            // SAFETY: plain queries.
+            let held = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+            let buttons = u8::from(held(0x01)) | u8::from(held(0x02)) << 1 | u8::from(held(0x04)) << 2;
+            let mut mouse = Mouse { buttons, ..Mouse::default() };
+            if super::mac::mouse_look().is_none() {
+                return mouse;
+            }
+            // The pointer goes back to the middle of the title's window each
+            // poll, and how far it had left it is the movement. The first
+            // poll with the focus only puts it there.
+            let (mut at, mut client) = (POINT::default(), RECT::default());
+            let mut centre;
+            // SAFETY: plain queries and a pointer move, with room for each answer.
+            unsafe {
+                let window = GetForegroundWindow();
+                if GetClientRect(window, &mut client) == 0 || GetCursorPos(&mut at) == 0 {
+                    self.pointer_held = false;
+                    return mouse;
+                }
+                centre = POINT { x: client.right / 2, y: client.bottom / 2 };
+                ClientToScreen(window, &mut centre);
+                if at.x != centre.x || at.y != centre.y {
+                    SetCursorPos(centre.x, centre.y);
+                }
+            }
+            if self.pointer_held {
+                mouse.dx = (at.x - centre.x) as f32;
+                mouse.dy = (at.y - centre.y) as f32;
+            }
+            self.pointer_held = true;
+            mouse
         }
 
         #[cfg(any(test, feature = "diagnostics"))]

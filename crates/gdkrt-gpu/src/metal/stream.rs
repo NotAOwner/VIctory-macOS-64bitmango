@@ -221,6 +221,7 @@ impl Stream {
         heaps: (Handle, Handle),
         arguments: &[u8],
         groups: [u32; 3],
+        chained: bool,
     ) {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 4, at));
@@ -232,7 +233,9 @@ impl Stream {
                 heaps.1,
                 0,
                 arguments.len() as u64,
-                u64::from(groups[0]),
+                // Bit 63: the dispatch runs after the one before it even where the bridge
+                // lets dispatches of one program overlap (`crate::compute_follow`).
+                u64::from(groups[0]) | u64::from(chained) << 63,
                 u64::from(groups[1]),
                 u64::from(groups[2]),
                 threads[0],
@@ -255,7 +258,10 @@ impl Stream {
     /// ExecuteIndirect of one argument: `records` records `stride` bytes
     /// apart at `at` (buffer, offset), or as many of them as the count word
     /// at `count` says; the library clamps them on the GPU before they run
-    /// (`widest`: the most groups in x a dispatch runs).
+    /// (`widest`: the most groups in x a dispatch runs; with
+    /// `INDIRECT_UNFILLED=1` the clamp's flag for records the title
+    /// has not filled rides in that operand's upper half,
+    /// `crate::indirect_unfilled`).
     pub(crate) fn indirect(
         &mut self,
         what: Indirect<'_>,
@@ -289,7 +295,7 @@ impl Stream {
             u64::from(records),
             count,
             count_at,
-            u64::from(widest),
+            crate::indirect_unfilled::operand(widest, crate::indirect_unfilled::on()),
             rest[0],
             rest[1],
             rest[2],
@@ -746,6 +752,28 @@ impl Stream {
         &self.words
     }
 
+    /// mac: how much the stream holds: its words, argument units, patches and fixups.
+    pub(crate) fn sizes(&self) -> [usize; 4] {
+        [self.words.len(), self.bytes.len(), self.patches.len(), self.fixups.len()]
+    }
+
+    /// mac: makes room for a stream of `sizes` ([`Stream::sizes`]), each list up to a bound.
+    /// What the stream holds and takes is the same; its lists only do not grow on the way
+    /// there. (A list of a title records 1 to 2 MB of words and arguments a frame, from
+    /// nothing; each list doubled some seventeen times, copying what it held: the profile of
+    /// 1 December had 6.1 ms a frame in `memcpy`, about 70% of it under `RtlReAllocateHeap`
+    /// for lists of these element sizes.)
+    pub(crate) fn reserve(&mut self, sizes: [usize; 4]) {
+        /// The most room made ahead, in elements: 8 MiB of words, 4 MiB of arguments,
+        /// 2 MiB of patches, 5 MiB of fixups.
+        const MOST: [usize; 4] = [1 << 20, 1 << 18, 1 << 17, 1 << 17];
+        let room = |size: usize, most: usize, len: usize| size.min(most).saturating_sub(len);
+        self.words.reserve(room(sizes[0], MOST[0], self.words.len()));
+        self.bytes.reserve(room(sizes[1], MOST[1], self.bytes.len()));
+        self.patches.reserve(room(sizes[2], MOST[2], self.patches.len()));
+        self.fixups.reserve(room(sizes[3], MOST[3], self.fixups.len()));
+    }
+
     /// The words, with the argument addresses written in: valid while
     /// `self` lives unchanged (its buffers do not move when it does).
     pub(crate) fn sealed(&mut self) -> &[u64] {
@@ -761,6 +789,42 @@ impl Stream {
 mod tests {
     use super::*;
 
+    /// mac: room made ahead changes nothing a stream holds: the same commands give the same
+    /// words, patches and fixups with and without it, and its lists then do not grow.
+    #[test]
+    fn room_made_ahead_changes_no_word() {
+        let record = |s: &mut Stream| {
+            for n in 0..200u64 {
+                s.copy((7, n), (8, n + 0x20), 32);
+                s.fix_place(0, 1, 0x1000 + n, 32);
+                let args = [n as u8; 40];
+                s.dispatch(9, [64, 1, 1], (3, 4), &args, [1, 1, 1], false);
+                s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x3000 + n, len: 4 }]);
+            }
+        };
+        let mut plain = Stream::default();
+        record(&mut plain);
+        let sizes = plain.sizes();
+        assert_eq!(sizes, [plain.words.len(), plain.bytes.len(), plain.patches.len(), plain.fixups.len()]);
+        let mut ahead = Stream::default();
+        ahead.reserve(sizes);
+        let room = [ahead.words.capacity(), ahead.bytes.capacity(), ahead.patches.capacity(), ahead.fixups.capacity()];
+        assert!(room.iter().zip(sizes).all(|(&room, size)| room >= size));
+        record(&mut ahead);
+        assert_eq!(room, [ahead.words.capacity(), ahead.bytes.capacity(), ahead.patches.capacity(), ahead.fixups.capacity()]);
+        assert_eq!(ahead.words, plain.words);
+        assert_eq!(ahead.bytes, plain.bytes);
+        assert_eq!(ahead.patches, plain.patches);
+        assert_eq!(ahead.sizes(), sizes);
+        assert!(ahead.fixups.iter().zip(&plain.fixups).all(|(a, b)| (a.va, a.len, a.fix) == (b.va, b.len, b.fix)));
+        // More than the bound is asked for: the bound; less than it holds: nothing.
+        let mut bounded = Stream::default();
+        bounded.reserve([usize::MAX; 4]);
+        assert!(bounded.words.capacity() >= 1 << 20 && bounded.words.capacity() < 1 << 21);
+        ahead.reserve([1; 4]);
+        assert_eq!(ahead.sizes(), sizes);
+    }
+
     #[test]
     fn title_addresses_resolve_again_at_submission() {
         let mut s = Stream::default();
@@ -769,7 +833,7 @@ mod tests {
         s.fix_place(2, 3, 0x2000, 32);
         let mut args = [0u8; 24];
         args[8..16].copy_from_slice(&0xaaaa_0000u64.to_le_bytes());
-        s.dispatch(9, [64, 1, 1], (3, 4), &args, [1, 1, 1]);
+        s.dispatch(9, [64, 1, 1], (3, 4), &args, [1, 1, 1], false);
         s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x3000, len: 4 }]);
         // Where they were recorded: nothing to patch.
         let same = |va: u64, _len: u64, _root: bool| match va {
@@ -801,7 +865,7 @@ mod tests {
         // Pair index for id=5 (first=100, uav=true -> 100 + 2*5 + 1 = 111) and offset 0x40.
         args[0..4].copy_from_slice(&111u32.to_le_bytes());
         args[4..8].copy_from_slice(&0x40u32.to_le_bytes());
-        s.dispatch(9, [64, 1, 1], (3, 4), &args, [1, 1, 1]);
+        s.dispatch(9, [64, 1, 1], (3, 4), &args, [1, 1, 1], false);
         s.fix_bytes(&[
             ArgFix::PairIndex { byte: 0, va: 0x4000, first: 100, uav: true },
             ArgFix::WrapOffset { byte: 4, va: 0x4000 },
@@ -818,7 +882,7 @@ mod tests {
     fn commands_are_framed_and_argument_addresses_sealed_in() {
         let mut s = Stream::default();
         s.fill(7, 64, 128, 0xab);
-        s.dispatch(9, [64, 1, 1], (3, 4), &[1u8; 20], [2, 1, 1]);
+        s.dispatch(9, [64, 1, 1], (3, 4), &[1u8; 20], [2, 1, 1], false);
         s.barrier();
         s.copy((7, 0), (8, 16), 32);
         assert_eq!(s.commands(), 4);

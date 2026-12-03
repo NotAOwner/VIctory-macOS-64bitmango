@@ -19,7 +19,7 @@
 //!   being made null, until a view record comes there again (made then as
 //!   ever), a draw reads it through a table (made null there, as before) or
 //!   its texture is given up. No shader reads such a slot as a descriptor:
-//!   The title wrote none there. Slots whose view marks shader writes are
+//!   the title wrote none there. Slots whose view marks shader writes are
 //!   made null as before, so no write set changes. `verify`: the same, and
 //!   every such slot a shader reads through the heap afterwards is counted
 //!   (texture views: the read marks; 0 if the rule holds).

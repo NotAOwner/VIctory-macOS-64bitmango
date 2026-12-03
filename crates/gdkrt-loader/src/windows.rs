@@ -125,7 +125,7 @@ pub fn load_title_dlls(
 }
 
 /// Maps the DLL `name` from `title_dir` like [`load_title_dlls`] does, with
-/// The title DLLs it imports (dependencies first, `name` last); empty if
+/// the title DLLs it imports (dependencies first, `name` last); empty if
 /// `wanted` refuses it or the folder has no such file. For DLLs a title
 /// loads itself; `wanted` must refuse those already mapped.
 pub fn load_title_dll(

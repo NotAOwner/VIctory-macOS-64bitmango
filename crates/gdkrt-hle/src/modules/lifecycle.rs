@@ -456,12 +456,31 @@ fn make_stand_in(
 /// Destroys a stand-in (posted when the title's window goes).
 const DESTROY_STAND_IN: u32 = wm::WM_APP + 0x7649;
 
+/// macOS port (`MOUSE_LOOK`, gameinput_mac.rs): the mouse turns the
+/// camera and its pointer is held at the middle of the picture, so it is not
+/// drawn over it. True when `message` asked for the pointer over the client
+/// area and it was hidden; the title bar and the borders keep theirs.
+fn pointer_hidden(message: u32, lparam: LPARAM) -> bool {
+    if message != wm::WM_SETCURSOR
+        || (lparam & 0xFFFF) as u32 != wm::HTCLIENT
+        || !super::gameinput::mouse_look()
+    {
+        return false;
+    }
+    // SAFETY: on the window's thread, as the message is.
+    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+    true
+}
+
 extern "system" fn stand_in_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if pointer_hidden(message, lparam) {
+        return 1;
+    }
     match message {
         // A user close (close button, Alt+F4, window or taskbar menu).
         wm::WM_CLOSE => {
@@ -532,6 +551,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if pointer_hidden(message, lparam) {
+        return 1;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

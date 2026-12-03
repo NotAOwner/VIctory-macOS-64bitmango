@@ -23,7 +23,7 @@
 //! is lost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// Microseconds draws waited for it, over all frames
+    /// ([`super::wait_each`]).
+    waited_us: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -91,6 +94,7 @@ impl Pending {
             metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         }
     }
 
@@ -221,6 +225,41 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Waiting allowed per title frame, over all threads.
 const BUDGET: Duration = Duration::from_millis(500);
 
+/// Tighter per-frame wait budget for non-screen graphics pipelines (mesh,
+/// material, particle, decal) during live gameplay (`frame >= 300`), so bursts
+/// of new combat shaders compile in the background instead of stalling the
+/// frame at 5 fps. Override with `GRAPHICS_BUDGET_MS`.
+fn graphics_budget() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("GRAPHICS_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(25)
+    }))
+}
+
+/// mac: `COMPUTE_BUDGET_MS=<ms>` (off unless set; from macbox 7a267fdc, where it is
+/// 20 by default): the wait budget of a frame for compute pipelines during live gameplay
+/// (`frame >= 300`), in place of [`BUDGET`], so that a compute shader first met in a new
+/// zone, which takes hundreds of ms to make, is made on the workers while the frame goes
+/// on, and cached or quick ones are still waited for. A dispatch whose pipeline is not
+/// made within the budget does not run in that frame (its outputs keep what they held),
+/// which the half second avoided for all but the slowest: so off by default.
+fn compute_budget() -> Option<Duration> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    let ms: Option<u64> = *MS.get_or_init(|| {
+        let ms = std::env::var("COMPUTE_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(ms) = ms {
+            tracing::info!(ms, "COMPUTE_BUDGET_MS: a live frame waits this long in all for compute pipelines not made yet");
+        }
+        ms
+    });
+    ms.map(Duration::from_millis)
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -310,7 +349,18 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let left = BUDGET.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let budget = if frame >= 300 {
+        if p.graphics.is_some() { graphics_budget() } else { compute_budget().unwrap_or(BUDGET) }
+    } else {
+        BUDGET
+    };
+    let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    // `PIPELINE_WAIT_EACH_MS`: no more than its own budget
+    // (`Duration::MAX` without the switch: the frame's alone, as before).
+    let left = left.min(super::wait_each::left(&p.waited_us));
+    if left.is_zero() {
+        return;
+    }
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -324,7 +374,9 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited = started.elapsed().as_micros() as u64;
+    WAITED_US.fetch_add(waited, Ordering::Relaxed);
+    p.waited_us.fetch_add(waited, Ordering::Relaxed);
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -355,6 +407,105 @@ fn wait_long(p: &Pending) -> bool {
     let ms = started.elapsed().as_millis() as u64;
     if ms >= 100 {
         tracing::info!(shaders = ?p.shaders, ms, made, "waited for a screen-pass pipeline");
+    }
+    true
+}
+
+/// mac: `PIPELINE_WORKERS_LIVE=<n>` (off unless set; from
+/// fabriziodee/3r1-Graphics-macOS, `PIPELINE_WORLD_WORKERS`, 2 by
+/// default there on a Mac): while the world renders ([`world_live`]) at most
+/// `n` of the workers make pipelines at once, so that the translations and
+/// the host compiles of a burst of new pipelines do not take the cores the
+/// title's recording threads run on. Screen passes have their own workers
+/// and are not held. `0`, unset or no number: every worker, as before.
+///
+/// What it costs: with the workers held, a pipeline first drawn with in play
+/// is made later (those draws wait for go first, but behind the `n` being
+/// made), and its draws or dispatches are dropped until then, as they are
+/// today past the frame's wait budget.
+fn workers_live() -> Option<usize> {
+    static MOST: OnceLock<Option<usize>> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = workers_live_rule(std::env::var("PIPELINE_WORKERS_LIVE").ok().as_deref());
+        if let Some(most) = most {
+            tracing::info!(
+                most,
+                "PIPELINE_WORKERS_LIVE: while the world renders, at most so many pipelines are made at once (screen passes apart)"
+            );
+        }
+        most
+    })
+}
+
+/// [`workers_live`]'s rule: a number from 1 on (at most 64).
+fn workers_live_rule(value: Option<&str>) -> Option<usize> {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(64))
+}
+
+/// Draws in a presented frame from which the world counts as rendering (the
+/// other fork's number: menus and loading screens draw less).
+const LIVE_DRAWS: u64 = 100;
+/// The world still counts as rendering this long after the last such frame
+/// was seen, in milliseconds: a cut or a fade to black of a few frames does
+/// not let every worker loose.
+const LIVE_HOLD_MS: u64 = 2_000;
+
+/// Whether the world renders: the last frame presented ran [`LIVE_DRAWS`]
+/// draws or more, or one seen in the last [`LIVE_HOLD_MS`] did. Asked by the
+/// workers when they look for work (and every [`LIVE_NAP`] while they are
+/// held), so "seen" is by them.
+fn world_live() -> bool {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static SEEN_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    live_at(crate::queue::last_presented().1, now_ms, &SEEN_MS)
+}
+
+/// [`world_live`]'s rule, for a last frame of `draws` draws at `now_ms`;
+/// `seen_ms`: when a frame of [`LIVE_DRAWS`] or more was last seen
+/// (`u64::MAX`: never).
+fn live_at(draws: u64, now_ms: u64, seen_ms: &AtomicU64) -> bool {
+    if draws >= LIVE_DRAWS {
+        seen_ms.store(now_ms, Ordering::Relaxed);
+        return true;
+    }
+    let seen = seen_ms.load(Ordering::Relaxed);
+    seen != u64::MAX && now_ms.saturating_sub(seen) < LIVE_HOLD_MS
+}
+
+/// Pipelines the workers of kind 0 (not the screen passes') are making now.
+static MAKING: AtomicUsize = AtomicUsize::new(0);
+
+/// One of [`MAKING`], until dropped (counted in by the worker that took it,
+/// under the queues' lock).
+struct Making;
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        MAKING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How long a worker held by [`workers_live`] sleeps before it asks again
+/// whether the world still renders, while pipelines are queued.
+const LIVE_NAP: Duration = Duration::from_millis(50);
+
+/// Whether a worker of kind 0 looking for work is held: [`workers_live`]
+/// pipelines are being made and the world renders. Said once in the log.
+fn held_live() -> bool {
+    let Some(most) = workers_live() else {
+        return false;
+    };
+    if MAKING.load(Ordering::Relaxed) < most || !world_live() {
+        return false;
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            most,
+            waiting = WAITING.load(Ordering::Relaxed),
+            "pipeline workers held while the world renders (PIPELINE_WORKERS_LIVE); said once"
+        );
     }
     true
 }
@@ -432,24 +583,41 @@ fn work(kind: usize) {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
+                // mac (`PIPELINE_WORKERS_LIVE`): held while enough of
+                // the others are making pipelines and the world renders.
+                let held_back = kind == 0 && held_live();
+                if !held_back && let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
+                    if kind == 0 {
+                        // Under the lock, so that no two workers pass the
+                        // test above on one count.
+                        MAKING.fetch_add(1, Ordering::Relaxed);
+                    }
                     break p;
                 }
+                // Held with work queued: asks again soon (the world may have
+                // stopped rendering; a worker that finishes takes the next
+                // pipeline itself).
+                let nap = held_back && queues.iter().any(|q| !q.is_empty());
                 let (held, waited) = work
-                    .wait_timeout(queues, Duration::from_secs(20))
+                    .wait_timeout(queues, if nap { LIVE_NAP } else { Duration::from_secs(20) })
                     .unwrap_or_else(|e| e.into_inner());
                 queues = held;
-                if waited.timed_out() {
+                if waited.timed_out() && !nap {
                     drop(queues);
                     super::library::save(false);
                     queues = lock.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
         };
+        // mac: counted in above (kind 0 only); counted out once it is made,
+        // or however this turn ends. (Not `then_some`: that would make one,
+        // and drop it, for the screen passes' workers too.)
+        let making = if kind == 0 { Some(Making) } else { None };
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
         p.make();
+        drop(making);
         if p.screen {
             screen::made();
         }
@@ -483,6 +651,32 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PIPELINE_WORKERS_LIVE` is a number of workers from 1 on.
+    #[test]
+    fn the_live_workers_switch_is_a_number_from_one_on() {
+        assert_eq!(workers_live_rule(None), None);
+        assert_eq!(workers_live_rule(Some("")), None);
+        assert_eq!(workers_live_rule(Some("0")), None);
+        assert_eq!(workers_live_rule(Some("two")), None);
+        assert_eq!(workers_live_rule(Some(" 2 ")), Some(2));
+        assert_eq!(workers_live_rule(Some("500")), Some(64));
+    }
+
+    /// The world renders while frames of 100 draws or more are seen, and
+    /// for two seconds after the last one.
+    #[test]
+    fn the_world_renders_until_two_seconds_after_its_last_busy_frame() {
+        let seen = AtomicU64::new(u64::MAX);
+        assert!(!live_at(0, 0, &seen), "never seen");
+        assert!(!live_at(99, 10_000, &seen));
+        assert!(live_at(100, 10_000, &seen));
+        assert!(live_at(0, 10_001, &seen), "a black frame");
+        assert!(live_at(3, 11_999, &seen));
+        assert!(!live_at(3, 12_000, &seen), "a menu");
+        assert!(live_at(4_000, 12_500, &seen));
+        assert!(live_at(0, 14_499, &seen));
+    }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.

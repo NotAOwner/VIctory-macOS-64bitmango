@@ -159,7 +159,7 @@ the BLAKE3 of their DXIL.
 | `--no-waits` | all submissions sent at once, one wait at the end; copies on the GPU stand for what the CPU wrote between them |
 | `--one-submit` | one `ExecuteCommandLists` for the whole frame |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil` by the hash the runtime names the title's shader by, or `<hash>@<the pipeline's other hashes>.dxil` for a translation made for one pipeline alone; with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated again by this build with the `GDKRT_*` switches of this run, as the runtime would give them to each pipeline |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated again by this build with the environment switches of this run, as the runtime would give them to each pipeline |
 | `--timing detailed` | times commands (above); `--top <n>` pipelines and pieces are listed |
 | `--wait-lists` | each list sent alone and waited for (as `GPU_TIMING` does in a run): the heaviest lists, with what they do |
 | `--leave-out <n>` | after the detailed report, for its `n` costliest pipelines: the frame with and without what runs each, turn by turn. What leaving one out saves is what it costs in the frame. (A pass that makes arguments for later calls cannot be left out this way: the calls then read stale ones.) |

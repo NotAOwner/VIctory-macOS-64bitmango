@@ -11,7 +11,7 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 
 - **Nothing from the game goes into git:** no executables, shaders, textures, keys, dumps or screenshots. `cargo xtask policy` checks this. Run it before every commit, or once run `cargo xtask install-hooks`.
 - **One fix per commit.** A commit taken from another fork names its source at the start of the message, for example `from belobug da580e4e: ...`. Our own Mac changes start with `mac:`. This keeps a bad change easy to find and drop.
-- **New behaviour goes behind a `GDKRT_*` switch,** off by default until it has been measured. Mac-only changes stay in their own files or functions, so fixes from the Windows forks still apply cleanly.
+- **New behaviour goes behind a environment switch,** off by default until it has been measured. Mac-only changes stay in their own files or functions, so fixes from the Windows forks still apply cleanly.
 - **Build from source only.** Never run prebuilt binaries from any fork.
 
 ## Build and test

@@ -1048,7 +1048,7 @@ impl Host {
     ///   write copies at addresses they compute;
     /// - it holds shader writes kept out of title memory until the frame's
     ///   end (`crate::memory::kept`): a refresh drops them from the pages
-    ///   The title wrote, and the running lists may read them;
+    ///   the title wrote, and the running lists may read them;
     /// - its memory is not tracked: it is copied whole at each use, and
     ///   would only be copied twice.
     ///
@@ -3127,7 +3127,7 @@ mod tests {
         };
         let before = waits(Why::Refresh);
         // Asked for (the copy is not clean: the title wrote page 3), then
-        // The title writes page 1, then the flush.
+        // the title writes page 1, then the flush.
         // SAFETY: our pool, guarded since the copy took it.
         unsafe { ((p + 3 * PAGE + 4) as *mut u8).write_volatile(3) };
         let mut batch = Batch::default();

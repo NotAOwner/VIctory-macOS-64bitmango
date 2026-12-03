@@ -49,6 +49,11 @@ pub(crate) struct Report {
     pub cut: bool,
     /// The bitcode's length and hash, to find the report of a container.
     pub bitcode: (usize, u64),
+    /// Per input of [`SEEDS`]: how many effects the module without the
+    /// passes had, a hash of them in order, and whether the run was cut.
+    /// Two translations of one program that do the same on these inputs
+    /// have the same (`loop_limit_tests`).
+    pub effects_before: Vec<(usize, u64, bool)>,
 }
 
 thread_local! {
@@ -105,6 +110,11 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         ssa_before: before.ssa,
         ssa_after: ssa(m).err(),
         bitcode: (bitcode.len(), fnv(bitcode)),
+        effects_before: before
+            .runs
+            .iter()
+            .map(|(events, cut)| (events.len(), fnv(format!("{events:?}").as_bytes()), *cut))
+            .collect(),
         ..Report::default()
     };
     for (n, (&seed, (want, cut))) in SEEDS.iter().zip(&before.runs).enumerate() {

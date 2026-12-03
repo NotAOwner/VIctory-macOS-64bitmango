@@ -1162,7 +1162,7 @@ mod tests {
     }
 
     /// A title list cut for runs of indirect draws charges one budget in
-    /// The title's order, as the one host list it would be without the cuts
+    /// the title's order, as the one host list it would be without the cuts
     /// does: a dispatch clamped in the first list, a draw of two garbage
     /// records and one of small records hoisted into it, a dispatch clamped
     /// in the second list and a small draw hoisted into that. The dispatch

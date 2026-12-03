@@ -987,11 +987,12 @@ impl Layout {
             }
             return Ok(());
         }
-        // mac (`set_microtiles`): a whole subresource of whole micro tiles.
+        // mac (`set_microtiles`): whole 256-byte micro tiles, for a whole subresource
+        // or (from macbox 68188b2a) a band of rows that starts and ends between two
+        // rows of micro tiles: the bands of a parallel detile, and partial uploads.
         if microtiles()
-            && row_range == (0..m.height)
             && let Buffers::Detile { tiled, linear } = &mut copy
-            && self.detile_microtiles(tiled, linear, m, first, row_pitch)
+            && self.detile_microtiles_rows(tiled, linear, m, first, row_pitch, row_range.clone(), y_base)
         {
             MICROTILE_COUNT.fetch_add(1, Relaxed);
             return Ok(());
@@ -1022,28 +1023,48 @@ impl Layout {
     /// tiles: thick or deep layouts, mips in the tail, mips whose size is not
     /// a multiple of the micro tile's. Bounds are the caller's
     /// ([`Layout::walk`]'s checks).
+    #[cfg(test)]
     fn detile_microtiles(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, pitch: usize) -> bool {
+        self.detile_microtiles_rows(src, dst, m, slice, pitch, 0..m.height, 0)
+    }
+
+    /// From macbox 68188b2a: [`Layout::detile_microtiles`] for the rows `row_range` of
+    /// the mip alone, row `y` written at `(y - y_base) * pitch` in `dst` (`y_base`: the
+    /// band's first row where `dst` holds only the band, else 0). False, nothing
+    /// written, also where the band does not start and end on a row of micro tiles.
+    #[allow(clippy::too_many_arguments)]
+    fn detile_microtiles_rows(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+        row_range: std::ops::Range<u32>,
+        y_base: u32,
+    ) -> bool {
         if self.thick || m.depth != 1 || m.tail.is_some() {
             return false;
         }
         match (self.desc.swizzle.display(), self.desc.element_bytes) {
-            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch),
-            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch),
-            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch),
-            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch),
-            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch),
-            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch),
-            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch),
-            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch),
-            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch),
-            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch),
+            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch, row_range, y_base),
+            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch, row_range, y_base),
+            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch, row_range, y_base),
             _ => false,
         }
     }
 
-    /// [`Layout::detile_microtiles`] for micro tiles of `ROWS` rows whose
+    /// [`Layout::detile_microtiles_rows`] for micro tiles of `ROWS` rows whose
     /// rows are made of `CHUNK`-byte runs (`KIND` and `ELEMENT_LOG2` as in
     /// [`MICRO`]).
+    #[allow(clippy::too_many_arguments)]
     fn micro_rows<const KIND: usize, const ELEMENT_LOG2: usize, const ROWS: usize, const CHUNK: usize>(
         &self,
         src: &[u8],
@@ -1051,10 +1072,15 @@ impl Layout {
         m: &Mip,
         slice: u32,
         pitch: usize,
+        row_range: std::ops::Range<u32>,
+        y_base: u32,
     ) -> bool {
         let row_bytes = 256 / ROWS;
         let width = row_bytes >> ELEMENT_LOG2;
-        if !(m.width as usize).is_multiple_of(width) || !(m.height as usize).is_multiple_of(ROWS) {
+        if !(m.width as usize).is_multiple_of(width)
+            || !(row_range.start as usize).is_multiple_of(ROWS)
+            || !(row_range.end as usize).is_multiple_of(ROWS)
+        {
             return false;
         }
         let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
@@ -1063,12 +1089,14 @@ impl Layout {
         let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
         let block_width = self.block[0] as usize;
         let shift = self.alignment.trailing_zeros();
-        for y in (0..m.height as usize).step_by(ROWS) {
+        let y_base = y_base as usize;
+        for y in (row_range.start as usize..row_range.end as usize).step_by(ROWS) {
             let row = base + self.row(m, y as u32, 0) as usize;
+            let dst_row = (y - y_base) * pitch;
             for x in (0..m.width as usize).step_by(width) {
                 let at = row + ((x >> block_width.trailing_zeros()) << shift) + self.pattern[0][x & (block_width - 1)] as usize;
                 let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
-                let left = (x << ELEMENT_LOG2) + y * pitch;
+                let left = (x << ELEMENT_LOG2) + dst_row;
                 for dy in 0..ROWS {
                     let first = left + dy * pitch;
                     let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
@@ -2569,6 +2597,37 @@ mod tests {
                     if width % 16 == 0 && height % 16 == 0 && l.mips[0].tail.is_none() {
                         assert!(whole >= 2, "{width}x{height} {swizzle:?} {n} B: mip 0 of each slice by whole tiles");
                     }
+                }
+            }
+        }
+    }
+
+    /// From macbox 68188b2a (`set_microtiles`): a band of rows made of whole micro
+    /// tiles detiles as the row walk does, byte for byte, and takes the micro tiles.
+    #[test]
+    fn microtile_aligned_row_bands_match_row_walk() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            for n in [1u32, 4, 8, 16] {
+                let l = Layout::new(&Desc { depth: 1, ..desc(128, 128, 1, n, swizzle) }).unwrap();
+                let tiled: Vec<u8> =
+                    (0..l.size as usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+                let m = &l.mips[0];
+                let pitch = m.width as usize * n as usize;
+                for rows in [0..16, 16..48, 48..128] {
+                    let len = rows.len() * pitch;
+                    let run = |micro: bool| {
+                        TEST_MICROTILES.set(Some(micro));
+                        let mut out = vec![0x5au8; len];
+                        l.detile_rows_band(&tiled, 0, 0, &mut out, pitch, rows.clone()).unwrap();
+                        TEST_MICROTILES.set(None);
+                        out
+                    };
+                    assert_eq!(run(false), run(true), "{swizzle:?} {n}B rows={rows:?}");
+                    let mut scratch = vec![0u8; len];
+                    assert!(
+                        l.detile_microtiles_rows(&tiled, &mut scratch, m, 0, pitch, rows.clone(), rows.start),
+                        "{swizzle:?} {n}B rows={rows:?} should use microtile band fast path"
+                    );
                 }
             }
         }

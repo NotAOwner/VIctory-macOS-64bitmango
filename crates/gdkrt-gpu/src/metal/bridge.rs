@@ -19,7 +19,38 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 14;
+pub(crate) const ABI: u64 = 16;
+
+/// `METAL_CALL_STATS=1` (off by default; a log): the bridge's calls are counted and
+/// timed by entry, on whatever thread makes them; read once.
+fn call_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("METAL_CALL_STATS"))
+}
+
+/// Calls and their ns by entry since the last [`log_calls`].
+static CALLS: [[std::sync::atomic::AtomicU64; 2]; 17] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 17];
+
+/// One line with the frame summary for `frames` frames, with the switch on.
+pub(crate) fn log_calls(frames: f64) {
+    if !call_stats() {
+        return;
+    }
+    const NAMES: [&str; 17] = [
+        "init", "nop", "layer", "present", "wrap", "release", "pipeline", "submit", "wait", "texture", "sampler", "region",
+        "graphics", "depth", "view", "buffer view", "new buffer",
+    ];
+    let f = frames.max(1.0);
+    let parts: Vec<String> = CALLS
+        .iter()
+        .zip(NAMES)
+        .filter_map(|(c, name)| {
+            let (n, ns) = (c[0].swap(0, std::sync::atomic::Ordering::Relaxed), c[1].swap(0, std::sync::atomic::Ordering::Relaxed));
+            (n > 0).then(|| format!("{name} {:.1} calls {:.2} ms", n as f64 / f, ns as f64 / 1e6 / f))
+        })
+        .collect();
+    tracing::info!("bridge calls a frame (METAL_CALL_STATS): {}", parts.join("; "));
+}
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +160,9 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// mac (`FRAME_GEN`): the frame's depth and motion vector textures, or 0.
+    pub(crate) depth: u64,
+    pub(crate) motion: u64,
 }
 
 #[repr(C)]
@@ -393,8 +427,30 @@ impl Bridge {
     /// `T` is the struct entry `call` reads and writes, and every address
     /// in it is valid for what the entry does with it.
     pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
+        if !call_stats() && !crate::timeline::on() {
+            // SAFETY: the caller passes the entry's struct.
+            return unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) };
+        }
+        let kind = call as usize;
+        let started = std::time::Instant::now();
         // SAFETY: the caller passes the entry's struct.
-        unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) }
+        let r = unsafe { (self.unix_call)(self.handle, kind as u32, (args as *mut T).cast()) };
+        if let Some(c) = CALLS.get(kind) {
+            c[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            c[1].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        // `METAL_TIMELINE`: a call into the library that took 0.5 ms or more, but for
+        // the waits for the GPU (`crate::timeline`).
+        let us = started.elapsed().as_micros() as u64;
+        if us >= 500 && kind != Call::Wait as usize {
+            const MARKS: [&str; 17] = [
+                "lib_init_us", "lib_nop_us", "lib_layer_us", "lib_present_us", "lib_wrap_us", "lib_release_us", "lib_pipeline_us",
+                "lib_submit_us", "lib_wait_us", "lib_texture_us", "lib_sampler_us", "lib_region_us", "lib_graphics_us", "lib_depth_us",
+                "lib_view_us", "lib_buffer_view_us", "lib_new_buffer_us",
+            ];
+            crate::timeline::note(MARKS.get(kind).copied().unwrap_or("lib_us"), us);
+        }
+        r
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.

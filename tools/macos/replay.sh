@@ -8,7 +8,7 @@
 # WINE defaults to the Wine that tools/macos/build-crossover-wine.sh builds,
 # WINEPREFIX to target/wineprefix-replay. DIAGNOSTICS=1 runs the
 # build with the diagnostics feature (the one a recording run uses). The
-# GDKRT_* switches of the translator are passed on (for --retranslate).
+# environment switches of the translator are passed on (for --retranslate).
 # The GPU is shared: do not run this while a title runs.
 #
 # In a checkout that has ../shared/wine-cx beside it (several checkouts with

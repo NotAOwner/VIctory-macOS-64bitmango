@@ -8,7 +8,7 @@
 //! 32-lane waves), not translated, or still being made. The stages that do
 //! run then work on what the missing ones never wrote, and write the result
 //! into title memory: on fxceless/gdkrt-fork, garbage bounds that crashed
-//! The title. So the builder's dispatches run only in frames where every
+//! the title. So the builder's dispatches run only in frames where every
 //! pipeline it has created has its host pipeline; otherwise none of them
 //! run (the structures keep what they held).
 //!

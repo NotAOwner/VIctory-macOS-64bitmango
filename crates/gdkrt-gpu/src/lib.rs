@@ -79,8 +79,15 @@ mod mask_count;
 // mac: `RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+// mac: `EXCEPTION_CENSUS=1`, log only; its tests of what it tells
+// apart run everywhere.
+mod exception_census;
 // mac: `EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// mac: the hasher of the maps the recording threads look into (the Metal
+// path's pins, heap twins and view shapes); plain std, so its tests run
+// everywhere.
+mod fast_hash;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -101,6 +108,9 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+// mac (`GPU=metal`): `INDIRECT_UNFILLED=1`, from 64bitMango
+// 2ddf33f3; plain std, so its tests run everywhere.
+mod indirect_unfilled;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
@@ -127,6 +137,16 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// mac: `PROGRAM_STATS`. Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod program_stats;
+#[cfg(windows)]
+mod live_skip;
+#[cfg(any(windows, test))]
+mod compute_follow;
+mod timeline;
+#[cfg(windows)]
+mod frame_gen;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.
@@ -288,6 +308,35 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     }
 }
 
+/// mac: whether a texture refresh takes unwrapped pages inside a direct Metal physical
+/// reservation as detached, zeroed pages (`METAL_SKIP_DETACHED=1`,
+/// `metal::texture::skip_detached`). `xmem::map` then enters a view's wrap before it tells
+/// the write watch of the mapping.
+#[cfg(windows)]
+pub fn metal_skip_detached() -> bool {
+    metal::on() && metal::texture::skip_detached()
+}
+
+/// mac: whether one unmapping's Metal-backed views lose their wraps together
+/// (`METAL_UNMAP_BATCH=1`): `xmem::unmap` then calls
+/// [`metal_memory_unmapping_physical_batch`] once in place of
+/// [`metal_memory_unmapping_physical`] for each view.
+#[cfg(windows)]
+pub fn metal_unmap_batch() -> bool {
+    metal::on() && metal::memory::unmap_batch()
+}
+
+/// Batched version of [`metal_memory_unmapping_physical`] for multi-view unmaps
+/// (`ranges`: each view's address and length), from macbox 7a267fdc.
+#[cfg(windows)]
+pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+    if metal::on() && !ranges.is_empty() {
+        metal::memory::unwrap_deferred_batch(ranges)
+    } else {
+        None
+    }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {
@@ -317,8 +366,9 @@ pub use physical_runs::gpu_mode as physical_gpu_mode;
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
-    title_memory_remapped, writing as kernel_will_write,
+    Writing as KernelWrite, batch as watch_batch, fault_tracking, rosetta, stores_need_patching,
+    title_memory_aliased, title_memory_aliased_many, title_memory_remapped, title_memory_written_pages,
+    writing as kernel_will_write,
 };
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up

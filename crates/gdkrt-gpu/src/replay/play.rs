@@ -4455,7 +4455,7 @@ pub struct Retranslated {
 }
 
 /// Translates the shaders of the capture's pipelines again, with this build
-/// and the switches of this run (`GDKRT_*`), into `into`: files a replay
+/// and the switches of this run (environment switches), into `into`: files a replay
 /// takes with `--shaders` ([`shader_files`]). The title's containers are
 /// those the recorder kept beside the capture (`containers`).
 pub fn retranslate(folder: &Path, into: &Path) -> Result<Retranslated> {

@@ -587,6 +587,25 @@ impl Pass {
 /// to begin with.
 static KEPT: AtomicBool = AtomicBool::new(false);
 
+/// mac: `AMBIENT_RESOLVE_SKIP=1` (off by default; the native Metal backend): the
+/// title's own dispatch of the screen probes' resolve is left out in frames where the
+/// estimate writes that program's light image whole without reading it (the estimate has
+/// kept a frame's light, its raising pass is on, and nothing of the title's light is left
+/// in: `AMBIENT_LEFT` unset or 0). The program's other images keep what they held.
+/// Measured on 2 December, two runs each outdoors: 0 to 0.5 ms of GPU time a frame less,
+/// and no step in brightness, colour or speckle when switched by turns in one run.
+pub(crate) fn skips_resolve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = crate::switch::on("AMBIENT_RESOLVE_SKIP");
+        if on {
+            tracing::info!("AMBIENT_RESOLVE_SKIP=1: the screen probes' resolve is not dispatched in frames where the ambient estimate replaces its light");
+        }
+        on
+    });
+    on && self::on() && share().is_some() && left() <= 0.0 && KEPT.load(Ordering::Relaxed) && left_out() & set::NO_RAISE == 0
+}
+
 /// Raisings with a depth image so far: the points hold a light.
 static RAISED: AtomicU64 = AtomicU64::new(0);
 

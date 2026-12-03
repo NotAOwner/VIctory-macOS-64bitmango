@@ -46,6 +46,8 @@ const ORDER: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    limit_exits: false,
+    relax: crate::emit::Relax::EXACT,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

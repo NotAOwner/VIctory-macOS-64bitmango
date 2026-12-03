@@ -280,7 +280,7 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     /// With it the view's own copy of title memory, if it has one. Paged:
-    /// The title views through a fraction of the slots, and a dense table
+    /// the title views through a fraction of the slots, and a dense table
     /// of them all was 37.7 MB, written when the heap was made. Behind one
     /// lock, or (mac: `HEAP_LOCKS=1`) in pieces with a lock each.
     kept: Pieces<Held>,
@@ -508,7 +508,7 @@ impl HostHeap {
             crate::bindless::register(&h.viewed);
         }
         // A slot never written is undefined: shaders reading one (a slot
-        // The title wrote in a way we do not know, or a table entry no
+        // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
         let started = std::time::Instant::now();
@@ -608,7 +608,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// A sampler heap of our own, for the lists that set a root signature whose
 /// sampler heap is indexed directly (`SAMPLER_HEAP_DIRECTLY_INDEXED`) while
-/// The title binds no sampler heap: D3D12 requires one to be bound first
+/// the title binds no sampler heap: D3D12 requires one to be bound first
 /// (the debug layer's id 1419), and breaking that rule removes the device on
 /// NVIDIA. Slot 0 holds a point sampler, so an indexed read of it returns
 /// something defined rather than whatever the memory held.
@@ -1368,7 +1368,7 @@ impl HostHeap {
     /// mac: the sync before a submission, of the slots rounds ahead of it
     /// left ([`HostHeap::mirror`]): each made from the record it holds now,
     /// as a sync that had found it rewritten would. A slot whose heap page
-    /// The title has unmapped since holds no record (the sync asks the same
+    /// the title has unmapped since holds no record (the sync asks the same
     /// of every page it looks at), and one left by several rounds is made
     /// once.
     pub(crate) fn sync_left(&self, start: u64, step: u64) {

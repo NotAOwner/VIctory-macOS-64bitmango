@@ -293,6 +293,8 @@ mod f16_host_tests;
 #[cfg(test)]
 mod quad_swap_tests;
 #[cfg(test)]
+mod relax_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -318,6 +320,10 @@ mod mac_tests;
 mod mark_tests;
 #[cfg(test)]
 mod mask_flag_tests;
+#[cfg(test)]
+mod loop_limit_tests;
+#[cfg(test)]
+mod mango_halves_tests;
 #[cfg(test)]
 mod mask_join_tests;
 mod deltas;
@@ -1025,6 +1031,70 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// A loop the console jumps back to without a test (`s_branch` to its
+    /// header) keeps its iteration limit ([`loop_limit`]) at an exit branch
+    /// it already has, which every iteration passes, instead of a return
+    /// from inside the loop: the host compiler no longer keeps what the code
+    /// after the loop reads live round the whole loop
+    /// (`lower::forced_exits`). A lane that reaches the limit then leaves
+    /// the loop and runs the code after it, where without this it leaves the
+    /// program; a loop that ends below the limit computes the same. From
+    /// 64bitMango e969acb2 (`LIMIT_EXITS`), after SlaktarnVI /
+    /// avatarmanz e823263. The shader cache keys on it. Mac.
+    pub limit_exits: bool,
+    /// Console float rules left to the host's (all off: the console's, bit
+    /// for bit). From 64bitMango d0fa75e5 (`RELAX_FLOAT`). The
+    /// shader cache keys on it. Mac.
+    pub relax: Relax,
+}
+
+/// The console's float rules a translation may leave to the host's instead
+/// ([`Options::relax`]), one kind each: the instructions that reproduce
+/// them cost GPU time (64bitMango measured a 25-tap min/max filter of the
+/// title in a third of the time without them, d0fa75e5), and what differs
+/// is noted per kind. Not exact, unlike [`Options::fast_math`] and
+/// [`Options::fast_flush`], which leave out only what cannot change a
+/// result; 16-bit results through the host's conversion are
+/// [`Options::f16_host`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Relax {
+    /// Denormal operands of minimum, maximum and median, of the floor
+    /// conversions, of the output modifiers (x2, x4, /2) and of the cube-map
+    /// face instructions are no longer read as zeros of their sign (the
+    /// console's float mode; four integer instructions an operand,
+    /// `Lower::ftz`): the host's own treatment applies, so a result may be a
+    /// denormal (below 1.2e-38 in size) where the console gives a zero.
+    pub denormals: bool,
+    /// Minimum and maximum of two zeros of different signs are the host's
+    /// (either zero) instead of the console's (-0 below +0; five integer
+    /// instructions an operation). Only the sign of a zero differs.
+    pub signed_zeros: bool,
+    /// `v_mul_legacy_f32` and its multiply-adds are plain multiplies: the
+    /// console's give 0 for 0 x infinity and 0 x NaN, the host's NaN.
+    pub legacy_mul: bool,
+    /// The same multiplies as plain multiplies whose NaN and zero results
+    /// are +0 (two compares and a select): 0 x infinity and 0 x NaN stay 0 as
+    /// on the console, so no NaN is made that the console does not make; a
+    /// NaN operand times a non-zero number gives 0 where the console gives
+    /// NaN, a product of non-zero operands that underflows to -0 gives +0,
+    /// and a denormal operand counts as the number it is, not as zero.
+    /// [`Relax::legacy_mul`] takes precedence.
+    pub legacy_mul_nan: bool,
+    /// The median of three with a NaN among them is the host's (the console
+    /// gives the minimum of the three), and the floor conversions give the
+    /// host's 0 for a NaN (the console saturates by the NaN's sign).
+    pub nan: bool,
+}
+
+impl Relax {
+    /// No rule relaxed (the default): the console's results, bit for bit.
+    pub const EXACT: Relax = Relax {
+        denormals: false,
+        signed_zeros: false,
+        legacy_mul: false,
+        legacy_mul_nan: false,
+        nan: false,
+    };
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1408,6 +1478,14 @@ pub fn halves_order_sites() -> Option<[u32; 2]> {
     lower::take_halves_order()
 }
 
+/// Loops whose iteration limit the translations this thread made since the
+/// last call kept at an exit branch ([`Options::limit_exits`]; 0 without
+/// it). A program lowered more than once counts each time: only none or
+/// some is meant.
+pub fn limit_exits_kept() -> u32 {
+    lower::take_limit_exits()
+}
+
 /// [`emit`] made as `options` say.
 pub fn emit_with(
     c: &Container,
@@ -1580,6 +1658,8 @@ fn emit_form_with(
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
+            limit_exits: options.limit_exits,
+            relax: options.relax,
             fast_flush: options.fast_flush,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
@@ -1587,15 +1667,45 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
         },
     };
-    let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
-        // Discarded lanes kept on as helpers can read what no surviving
-        // lane does (a register only killed lanes skipped writing); such a
-        // program kills them as the console does (`structure::killing`).
-        Err(_) if !st.discards.is_empty() => {
+    // Whether a form of the program stopped on a barycentric register read
+    // as a value.
+    let stopped = |l: &Result<lower::Lowered, ShaderError>| {
+        matches!(l, Err(ShaderError::Unsupported { what, .. }) if *what == lower::BARYCENTRICS_READ)
+    };
+    let first = lower::lower_with(&parts(st, res), keep, lockstep);
+    let mut on_barycentrics = stopped(&first);
+    // Discarded lanes kept on as helpers can read what no surviving lane
+    // does (a register only killed lanes skipped writing); such a program
+    // kills them as the console does (`structure::killing`).
+    let killing = match &first {
+        Err(_) if !st.discards.is_empty() => Some((|| -> Result<_, ShaderError> {
             let st = structure::killing(p)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-            lower::lower_with(&parts(&st, &res), keep, lockstep)?
-        }
+            Ok((st, res))
+        })()),
+        _ => None,
+    };
+    let (killing, l) = match killing {
+        None => (None, Some(first)),
+        Some(Err(e)) => (None, Some(Err(e))),
+        Some(Ok(made)) => (Some(made), None),
+    };
+    let l = match (&killing, l) {
+        (Some((st, res)), _) => lower::lower_with(&parts(st, res), keep, lockstep),
+        (None, l) => l.expect("the first form's result, or why no other was made"),
+    };
+    on_barycentrics |= stopped(&l);
+    let l = match l {
+        // From 64bitMango 034baa34: a pixel program that stopped on a
+        // barycentric register read as a value is made again with those
+        // registers loaded where a value is first made of them, so that
+        // one the program only interpolates with does not take the input
+        // another is read through (`lower::barycentrics`). Only a program
+        // refused so far comes here: every other is made as before.
+        Err(_) if on_barycentrics => match (lower::lower_on_use(&parts(st, res), keep, lockstep), &killing) {
+            (Err(_), Some((st, res))) => lower::lower_on_use(&parts(st, res), keep, lockstep)?,
+            (l, _) => l?,
+        },
         l => l?,
     };
     Ok(HostShader {
@@ -2030,6 +2140,153 @@ mod tests {
         let conflict =
             emit_pixel(&two_locations, vec![], (1 << 0) | (1 << 1), &isg1, &osg1).unwrap_err();
         assert!(conflict.to_string().contains("barycentrics read directly"));
+    }
+
+    /// A pixel program of `words` with one float4 attribute (attr 0, row 0)
+    /// and the input VGPRs `input_addr` enables: its `SV_Barycentrics`
+    /// inputs as (semantic index, channels read, interpolation mode).
+    fn barycentric_inputs(words: &[u32], input_addr: u32) -> Result<Vec<(u32, u8, u8)>, ShaderError> {
+        let attribute = crate::native::PsInput {
+            usage: crate::native::Usage::Generic,
+            row: 0,
+            mask: 0b1111,
+            attr: 0,
+            flat: false,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        };
+        let isg1 = rows(&[("TEXCOORD", 0, false)], true);
+        let osg1 = rows(&[("SV_Target", 16, false)], false);
+        let out = emit_pixel(words, vec![attribute], input_addr, &isg1, &osg1)?;
+        let host = Container::parse(&out.dxil).unwrap();
+        let signature = host.part(FourCC::ISG1).unwrap().data;
+        let read_u32 = |at| u32::from_le_bytes(signature[at..at + 4].try_into().unwrap());
+        let psv = host.part(FourCC::PSV0).unwrap().data;
+        // A PSV0 element ends in its kind (28), component type (3: f32) and
+        // interpolation mode; `nth` is the element's place among them.
+        let mode = |nth: usize| {
+            let found: Vec<u8> = (psv.windows(3))
+                .filter(|w| w[0] == 28 && w[1] == 3 && (1..=7).contains(&w[2]))
+                .map(|w| w[2])
+                .collect();
+            found[nth]
+        };
+        Ok((0..read_u32(0) as usize)
+            .map(|k| 8 + 32 * k)
+            .filter(|&at| read_u32(at + 12) == 23)
+            .enumerate()
+            .map(|(nth, at)| (read_u32(at + 8), signature[at + 25], mode(nth)))
+            .collect())
+    }
+
+    /// From 64bitMango 034baa34 (`lower::barycentrics`): a program that
+    /// interpolates at one location and computes with the weights of
+    /// another of the same class needs one `SV_Barycentrics` input, that of
+    /// the weights it reads. It was refused: the location it only
+    /// interpolated at, the first in register order, took the input.
+    #[test]
+    fn barycentrics_read_beside_interpolation_at_another_location_translate() {
+        const INTERPOLATE: [u32; 2] = [
+            0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+            0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+        ];
+        const EXPORT: [u32; 3] = [0xF800_1801, 5, 0xBF81_0000]; // exp mrt0.x v5 done vm; s_endpgm
+        // v_add_f32 v5, v4, v<r>
+        let add = |r: u32| 0x060A_0104 | r << 9;
+        for (what, input_addr, read, want) in [
+            // v0-v1 at the samples, v2-v3 at the center: I of the center.
+            ("sample, center", 0b11, 2, (0, 1 << 1, 2)),
+            // v0-v1 at the center, v2-v3 at the centroid: J of the centroid.
+            ("center, centroid", 0b110, 3, (0, 1 << 2, 3)),
+            // The affine ones: v0-v1 at the samples, v2-v3 at the center.
+            ("affine sample, center", 0b11 << 4, 2, (1, 1 << 1, 4)),
+        ] {
+            let words: Vec<u32> = INTERPOLATE.into_iter().chain([add(read)]).chain(EXPORT).collect();
+            let inputs = barycentric_inputs(&words, input_addr).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(inputs, [want], "{what}");
+        }
+        // A program the first form translates is made as before, every
+        // barycentric register it reads loaded on entry: it interpolates
+        // with I and J of the center and computes with J alone, and both
+        // channels are read.
+        let words: Vec<u32> = INTERPOLATE.into_iter().chain([add(1)]).chain(EXPORT).collect();
+        assert_eq!(barycentric_inputs(&words, 0b10).unwrap(), [(0, 0b110, 2)]);
+        // Two locations of one class read as values have no DXIL form.
+        let words = [add(0), 0x060A_0505 | 2 << 9, EXPORT[0], EXPORT[1], EXPORT[2]]; // v_add_f32 v5, v5, v2
+        let refused = barycentric_inputs(&words, 0b11).unwrap_err().to_string();
+        assert!(refused.contains("barycentrics read directly"), "{refused}");
+    }
+
+    /// From 64bitMango 6c12de92 (DexNom/gdkrt 5f4c3df's test): an unread
+    /// float input packed beside an input read at a vertex
+    /// (`v_interp_mov_f32`, constant) takes that constant mode: D3D wants
+    /// one mode per row, including the components the shader never reads
+    /// (`container::same_mode_per_row`).
+    #[test]
+    fn an_unused_packed_input_matches_its_provoking_vertex_sibling() {
+        let element = |name: &str, col, cols| SigElement {
+            name: name.into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        let attribute = crate::native::PsInput {
+            usage: crate::native::Usage::Generic,
+            row: 0,
+            mask: 0b1111,
+            attr: 0,
+            flat: false,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        };
+        let words = [
+            0xC80E_0202, // v_interp_mov_f32 v3, p0, attr0.z
+            0xF800_180F,
+            0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+            0xBF81_0000,
+        ];
+        let isg1 = container::signature(&[element("TEXCOORD", 0, 2), element("NORMAL", 2, 2)], true);
+        let osg1 = rows(&[("SV_Target", 16, false)], false);
+        let shader = emit_pixel(&words, vec![attribute], 1 << 1, &isg1, &osg1).unwrap();
+        let c = Container::parse(&shader.dxil).unwrap();
+        let psv = c.part(FourCC::PSV0).unwrap().data;
+        // PSV0 records: one row from row 0, (columns, start), kind 0, f32,
+        // constant.
+        for columns in [0x42, 0x62] {
+            let record = [1, 0, columns, 0, 3, 1];
+            assert!(psv.windows(record.len()).any(|w| w == record), "{columns:#x}");
+        }
+        let inputs = c.part(FourCC::ISG1).unwrap().data;
+        assert_eq!((inputs[8 + 25], inputs[8 + 32 + 25]), (0, 4));
+    }
+
+    /// As `barycentrics_read_beside_interpolation_at_another_location_translate`,
+    /// where the weight read reaches its use through a join: it is loaded
+    /// for the edge a lane can bring it along.
+    #[test]
+    fn a_barycentric_read_through_a_join_beside_interpolation_translates() {
+        let words = [
+            0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+            0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+            0xBE94_0380, // s_mov_b32 s20, 0
+            0xBF06_8014, // s_cmp_eq_u32 s20, 0
+            0xBF85_0001, // s_cbranch_scc1: over the next
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x060A_0504, // v_add_f32 v5, v4, v2
+            0xF800_1801,
+            5, // exp mrt0.x v5 done vm
+            0xBF81_0000,
+        ];
+        // v0-v1 at the samples, v2-v3 at the center: I of the center.
+        assert_eq!(barycentric_inputs(&words, 0b11).unwrap(), [(0, 1 << 1, 2)]);
     }
 
     /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).

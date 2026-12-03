@@ -184,10 +184,14 @@ pub(crate) struct Segment {
     uploads: Vec<Arc<super::Upload>>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
-    /// `memory::move_epoch()` captured before the first command in this segment
-    /// was recorded (0: no commands yet). When unchanged at submission and
-    /// `!pins.had_miss`, no title address in `stream` could have moved.
-    pub(crate) move_epoch: u64,
+    /// `memory::epochs()` captured before the first command in this segment
+    /// was recorded (`unmap_epoch` 0: no commands yet), asked about at submission
+    /// (`memory::segment_valid`): while they stand and `!pins.had_miss`, no title
+    /// address in `stream` could have moved. From macbox 60c3ac4c (one count,
+    /// `move_epoch`, before): without `METAL_WRAP_EPOCHS` the first is that
+    /// count and the second 0.
+    pub(crate) unmap_epoch: u64,
+    pub(crate) grow_epoch: u64,
 }
 
 impl Segment {
@@ -339,7 +343,9 @@ pub(crate) struct Recording {
     /// The title's vertex buffers by slot (pipelines with input layouts).
     vertex: [Option<VertexView>; 16],
     /// Depth/stencil textures used in the current segment (keyed by `Arc::as_ptr`).
-    twin_uses: std::collections::HashMap<usize, TwinUse>,
+    /// mac: hashed by `crate::fast_hash` (looked into for every depth texture a draw's
+    /// tables hold; its order, which a segment's `twin_uses` take, was any order before).
+    twin_uses: crate::fast_hash::FastMap<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
     /// `TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
@@ -356,13 +362,21 @@ pub(crate) struct Recording {
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
-    /// on segment close or `move_epoch` change so every hit is already pinned
-    /// in `self.current.pins`).
-    cache_epoch: u64,
+    /// on segment close or when the first of `memory::epochs()` changes so every
+    /// hit is already pinned in `self.current.pins`; the second clears only
+    /// `root_cache`: from macbox 60c3ac4c, and never changes without
+    /// `METAL_WRAP_EPOCHS`).
+    cache_unmap_epoch: u64,
+    cache_grow_epoch: u64,
     wrap_cache: [Option<(u64, u64, crate::metal::memory::Place)>; 8],
     wrap_cache_next: usize,
     root_cache: [Option<(u64, crate::metal::memory::Place)>; 16],
     root_cache_next: usize,
+    /// mac: how much the largest segment closed since the list's reset held
+    /// (`Stream::sizes`), and the same of the recording before this one, which a segment's
+    /// stream is given room for at its first command (`Stream::reserve`).
+    stream_closed: [usize; 4],
+    stream_room: [usize; 4],
 }
 
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
@@ -402,14 +416,23 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(new_recording);
-    let epoch = crate::metal::memory::move_epoch();
-    if r.current.move_epoch == 0 {
-        r.current.move_epoch = epoch;
-        r.cache_epoch = epoch;
-    } else if r.cache_epoch != epoch {
+    let (unmap_epoch, grow_epoch) = crate::metal::memory::epochs();
+    if r.current.unmap_epoch == 0 {
+        r.current.unmap_epoch = unmap_epoch;
+        r.current.grow_epoch = grow_epoch;
+        r.cache_unmap_epoch = unmap_epoch;
+        r.cache_grow_epoch = grow_epoch;
+        // mac: the segment's first command: room for what the list held last time.
+        r.current.stream.reserve(r.stream_room);
+    } else if r.cache_unmap_epoch != unmap_epoch {
         r.wrap_cache = [None; 8];
         r.root_cache = [None; 16];
-        r.cache_epoch = epoch;
+        r.cache_unmap_epoch = unmap_epoch;
+        r.cache_grow_epoch = grow_epoch;
+    } else if r.cache_grow_epoch != grow_epoch {
+        // A wrap landed next to a touched one: a root view may span more now.
+        r.root_cache = [None; 16];
+        r.cache_grow_epoch = grow_epoch;
     }
     // Pin directly into `r.current.pins` so wraps already pinned by this
     // segment never touch `PIN_STATE` again.
@@ -651,7 +674,11 @@ impl Recording {
         }
         self.wrap_cache = [None; 8];
         self.root_cache = [None; 16];
-        self.cache_epoch = 0;
+        self.cache_unmap_epoch = 0;
+        self.cache_grow_epoch = 0;
+        for (most, size) in self.stream_closed.iter_mut().zip(self.current.stream.sizes()) {
+            *most = (*most).max(size);
+        }
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -704,10 +731,15 @@ impl Recording {
     /// Applies depth/stencil descriptor uses collected by `arguments()`.
     fn apply_pending_twin_uses(&mut self) {
         use crate::metal::texture::{DEPTH, TWIN};
-        let pending = std::mem::take(&mut self.pending_twin_uses);
-        for (t, uav) in pending {
+        let mut pending = std::mem::take(&mut self.pending_twin_uses);
+        for (t, uav) in pending.drain(..) {
             let side = if uav { TWIN } else { DEPTH };
             self.use_depth_twin(&t, side, uav);
+        }
+        // mac: the list's memory goes back for the next draw (taken, it was made anew for
+        // every draw with a depth texture in its tables). `use_depth_twin` adds nothing to it.
+        if self.pending_twin_uses.capacity() == 0 {
+            self.pending_twin_uses = pending;
         }
     }
 
@@ -749,6 +781,124 @@ impl Recording {
             let heap = crate::descriptor::heap(h as This);
             heap.index(handle).map(|_| (heap.start, i))
         })
+    }
+
+    /// mac (`FRAME_GEN`): names the depth and the motion vectors among the views of
+    /// a dispatch of the temporal resolve `p` (`crate::frame_gen::resolved`): the depth is
+    /// the first depth texture viewed as its depth (not its stencil), the motion vectors the
+    /// first two-channel 16-bit float texture of the depth's size.
+    fn note_resolve_views(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        use gdkrt_shader::{ResourceType, RootType};
+        // MTLPixelFormat: Depth32Float, Depth32Float_Stencil8, RG16Float; DXGI: X32_TYPELESS_G8X24_UINT.
+        const DEPTHS: [u32; 2] = [252, 260];
+        const RG16_FLOAT: u32 = 65;
+        const STENCIL_VIEW: u32 = 22;
+        let Some(translated) = p.stages[0].0.translated() else { return };
+        let (mut depth, mut two_channel) = (None, Vec::new());
+        for u in &translated.used {
+            if u.kind != ResourceType::Srv || u.root != RootType::Table {
+                continue;
+            }
+            let Some(Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else { continue };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(view) = crate::descriptor::view(handle) else { continue };
+            let View::Shader(resource, desc) = &*view else { continue };
+            let Some(t) = crate::metal::texture::texture(*resource as This) else { continue };
+            if DEPTHS.contains(&(t.format as u32)) && desc.is_none_or(|d| d[0] != STENCIL_VIEW) {
+                depth.get_or_insert(t);
+            } else if t.format as u32 == RG16_FLOAT {
+                two_channel.push(t);
+            }
+        }
+        let Some(depth) = depth else { return };
+        if let Some(motion) = two_channel.into_iter().find(|m| m.width == depth.width && m.height == depth.height) {
+            crate::frame_gen::resolved(depth, motion);
+        }
+    }
+
+    /// mac (`FRAME_GEN_LOG`): logs what the views of a dispatch of the temporal
+    /// resolve `p` hold (`crate::frame_gen`).
+    fn log_resolve_views(&self, p: &crate::pipeline::metal::MetalPipeline, groups: [u32; 3]) {
+        use crate::descriptor::View;
+        use gdkrt_shader::{ResourceType, RootType};
+        let Some(translated) = p.stages[0].0.translated() else { return };
+        let mut lines: Vec<String> = Vec::new();
+        for u in &translated.used {
+            let kind = match u.kind {
+                ResourceType::Srv => "srv",
+                ResourceType::Uav => "uav",
+                ResourceType::Cbv => "cbv",
+                ResourceType::Sampler => continue,
+                ResourceType::Other(_) => "other",
+            };
+            let place = format!("{kind} register {} slot {} offset {}", u.lower_bound, u.slot, u.table_offset_dwords);
+            match u.root {
+                RootType::Table => {
+                    let Some(Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else {
+                        lines.push(format!("{place}: no table"));
+                        continue;
+                    };
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let texture = |resource: usize, desc: &Option<[u32; 10]>| match crate::metal::texture::texture(resource as This) {
+                        Some(t) => format!(
+                            "texture {}x{}x{} mips {} format {} target {} usage {:#x} handle {:#x} view {:?}",
+                            t.width, t.height, t.depth_or_layers, t.mips, t.format, t.target, t.usage, t.handle, desc.map(|d| (d[0], d[1])),
+                        ),
+                        None => format!("resource {resource:#x} with no texture (a buffer)"),
+                    };
+                    lines.push(match crate::descriptor::view(handle).as_deref() {
+                        Some(View::Constant(address, size)) => format!("{place}: constants at {address:#x}, {size} bytes"),
+                        Some(View::Shader(resource, desc)) => format!("{place}: {}", texture(*resource, desc)),
+                        Some(View::Unordered(resource, _, desc)) => format!("{place}: {}", texture(*resource, desc)),
+                        Some(View::Placed(unordered, resource, desc)) => format!(
+                            "{place}: placed memory at {:#x}, dimension {} {}x{} format {} unordered {unordered}",
+                            u64::from(desc[10]) | u64::from(desc[11]) << 32, resource[0], u64::from(resource[4]) | u64::from(resource[5]) << 32, resource[6], resource[8],
+                        ),
+                        Some(_) => format!("{place}: a sampler"),
+                        None => format!("{place}: nothing"),
+                    });
+                }
+                RootType::Descriptor => {
+                    let address = match self.roots[1].get(usize::from(u.slot)) {
+                        Some(Root::View(address)) => *address,
+                        _ => 0,
+                    };
+                    lines.push(format!("{place}: root view at {address:#x}"));
+                }
+                _ => lines.push(format!("{place}: root {:?}", u.root)),
+            }
+        }
+        tracing::info!("frame generation: temporal resolve {} dispatched in {groups:?} groups with: {}", p.stages[0].0.hash, lines.join(" | "));
+    }
+
+    /// mac (`FRAME_GEN_LOG=2`): logs the constant buffers of a dispatch of the
+    /// temporal resolve `p` as 32-bit words (`crate::frame_gen::log_constants`).
+    fn log_resolve_constants(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        use gdkrt_shader::{ResourceType, RootType};
+        let Some(translated) = p.stages[0].0.translated() else { return };
+        for u in &translated.used {
+            if u.kind != ResourceType::Cbv {
+                continue;
+            }
+            let (address, size) = match (u.root, self.roots[1].get(usize::from(u.slot))) {
+                (RootType::Table, Some(Root::Table(table))) => {
+                    match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4).as_deref() {
+                        Some(View::Constant(address, size)) => (*address, *size as usize),
+                        _ => continue,
+                    }
+                }
+                (RootType::Descriptor, Some(Root::View(address))) => (*address, 512),
+                _ => continue,
+            };
+            let mut bytes = vec![0u8; size.min(512)];
+            if address == 0 || !crate::host::read_into(address as *const u8, &mut bytes) {
+                continue;
+            }
+            let words: Vec<String> = bytes.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect();
+            tracing::info!("frame generation: resolve constants register {} at {address:#x} ({size} bytes): {}", u.lower_bound, words.join(" "));
+        }
     }
 
     /// Stage `stage`'s root arguments into `out` and `arg_fixes` (cleared and
@@ -1675,11 +1825,21 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
-    with_state(this, |r| r.close_with(uploads));
+    // mac: `METAL_TIMELINE`: the thread recording this list is done with it
+    // (`list_close`, with the words of its segments), as `list_reset` marks its start.
+    let mut words = 0u64;
+    with_state(this, |r| {
+        r.close_with(uploads);
+        if crate::timeline::on() {
+            words = r.done.iter().map(|s| s.stream.words().len() as u64).sum();
+        }
+    });
+    crate::timeline::note("list_close", words);
     crate::object::S_OK
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
+    crate::timeline::note("list_reset", 0);
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
@@ -1688,10 +1848,14 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
+        // mac: what the recording that ends here closed is what the next is given room
+        // for (a recording that closed nothing leaves the room as it was).
+        let stream_room = if r.stream_closed == [0; 4] { r.stream_room } else { r.stream_closed };
         *r = Recording {
             pipeline: pipeline as usize,
             arg_buf,
             stage_args,
+            stream_room,
             blend: [1.0; 4],
             ..Default::default()
         };
@@ -2006,6 +2170,15 @@ fn held_back(pipeline: This) -> bool {
     crate::pipeline::held_back(pipeline) || crate::pipeline::ray_pass_left_out(pipeline, false)
 }
 
+/// Whether the title's own dispatch with `pipeline` (program `hash`) is not recorded while
+/// gdkrt's passes that follow it are: the screen probes' resolve where the ambient estimate
+/// replaces its light (`AMBIENT_RESOLVE_SKIP`), or a program `LIVE_SKIP`
+/// names with `~` (diagnostics).
+fn quiet(pipeline: This, hash: &str) -> bool {
+    (crate::pipeline::ambient_role(pipeline) & crate::ambient::RESOLVES != 0 && crate::ambient_estimate::skips_resolve())
+        || crate::live_skip::quiet(hash)
+}
+
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with(this, |r| {
         if held_back(r.pipeline as This) {
@@ -2033,6 +2206,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         else {
             return;
         };
+        if crate::live_skip::on() && crate::live_skip::left_out(&p.stages[0].0.hash) {
+            return;
+        }
+        if r.pass.is_some() {
+            crate::program_stats::ended_pass(&p.stages[0].0.hash);
+        }
         r.flush_pending_clears();
         r.end_pass();
         r.thread_counts = threads;
@@ -2069,8 +2248,24 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
-        r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
-        r.current.stream.fix_bytes(&arg_fixes);
+        crate::program_stats::dispatched(&p.stages[0].0.hash, groups);
+        crate::program_stats::pipeline(&p.stages[0].0.hash, p.handle as u64);
+        if (crate::frame_gen::on() || crate::frame_gen::logging()) && crate::frame_gen::is_resolve(&p.stages[0].0.hash) {
+            if crate::frame_gen::on() {
+                r.note_resolve_views(p);
+            }
+            if crate::frame_gen::logging() && crate::frame_gen::log_this() {
+                r.log_resolve_views(p, groups);
+            }
+            if crate::frame_gen::logging() && crate::frame_gen::log_constants() {
+                r.log_resolve_constants(p);
+            }
+        }
+        let chained = crate::compute_follow::chained(&p.stages[0].0.hash);
+        if !quiet(r.pipeline as This, &p.stages[0].0.hash) {
+            r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups, chained);
+            r.current.stream.fix_bytes(&arg_fixes);
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
@@ -2096,10 +2291,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
-        // Pure texture read-only states (excluding COMMON=0, buffer-only states
-        // VERTEX/INDEX/STREAM_OUT/INDIRECT_ARGUMENT, write states, and raytracing AS).
-        const TEXTURE_READ_ONLY: u32 = 0x20 | 0x40 | 0x80 | 0x800 | 0x2000;
-        let pure_tex_read = |s: u32| s != 0 && (s & !TEXTURE_READ_ONLY) == 0;
+        // Pure read-only resource states (excluding COMMON=0, write states
+        // RENDER_TARGET=0x4, UAV=0x8, DEPTH_WRITE=0x10, STREAM_OUT=0x100,
+        // COPY_DEST=0x400, RESOLVE_DEST=0x1000, and raytracing AS).
+        const READ_ONLY: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+        let pure_read = |s: u32| s != 0 && (s & !READ_ONLY) == 0;
         // SAFETY: the title passes `count` barriers.
         let list = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         for b in list {
@@ -2118,7 +2314,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             let before = ((b.second >> 32) as u32) & 0x01ff_ffff;
             let after = (b.last as u32) & 0x01ff_ffff;
-            if pure_tex_read(before) && pure_tex_read(after) {
+            if pure_read(before) && pure_read(after) {
                 continue;
             }
             need_barrier = true;
@@ -2464,6 +2660,14 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
+            if crate::live_skip::on() && crate::live_skip::left_out(&p.stages[0].0.hash) {
+                return true;
+            }
+            crate::program_stats::dispatched_indirect(&p.stages[0].0.hash);
+            crate::program_stats::pipeline(&p.stages[0].0.hash, p.handle as u64);
+            if self.pass.is_some() {
+                crate::program_stats::ended_pass(&p.stages[0].0.hash);
+            }
             self.flush_pending_clears();
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
@@ -2479,9 +2683,11 @@ impl Recording {
             }
             self.apply_pending_twin_uses();
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
-            self.current.stream.indirect(what, at, stride, max, counted, widest);
-            fix_indirect(&mut self.current.stream);
-            self.current.stream.fix_bytes(&arg_fixes);
+            if !quiet(self.pipeline as This, &p.stages[0].0.hash) {
+                self.current.stream.indirect(what, at, stride, max, counted, widest);
+                fix_indirect(&mut self.current.stream);
+                self.current.stream.fix_bytes(&arg_fixes);
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);

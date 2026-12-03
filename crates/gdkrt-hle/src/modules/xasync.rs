@@ -530,7 +530,7 @@ fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
 }
 
 /// Whether `call` is still the call in flight on `block`: once it is over,
-/// The title may begin another call on the same block.
+/// the title may begin another call on the same block.
 fn is_current(call: &Arc<Call>, block: *mut AsyncBlock) -> bool {
     lock(&CALLS)
         .get(&(block as usize))

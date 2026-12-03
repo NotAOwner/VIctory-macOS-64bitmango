@@ -1,4 +1,4 @@
-//! The `GDKRT_*` on/off switches (`D3D12_DEBUG=1` and its siblings).
+//! The environment on/off switches (`D3D12_DEBUG=1` and its siblings).
 
 use std::ffi::OsStr;
 

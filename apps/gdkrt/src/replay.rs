@@ -100,7 +100,7 @@ pub(crate) struct Replay {
     #[arg(long)]
     shaders_b: Option<PathBuf>,
     /// Only translate the capture's shaders again, into this folder (for
-    /// --shaders), with this build and the GDKRT_* switches of this run.
+    /// --shaders), with this build and the environment switches of this run.
     /// The title's containers are those the recorder kept beside the capture.
     #[arg(long)]
     retranslate: Option<PathBuf>,

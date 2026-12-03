@@ -120,7 +120,7 @@ pub(crate) const FLOOR: f32 = 0.3;
 /// times the last frame's, and a night street stays black where the
 /// constant shows the asphalt (the opening, run 21:38:20 of 26 November:
 /// 0.0002 to 0.03 written where the constant's least is 0.05). The fork has
-/// The title's own resolve under the estimate there; on this line that
+/// the title's own resolve under the estimate there; on this line that
 /// leaves nothing. The floor is the light from what is not on screen.
 pub(crate) fn floor(value: Option<&str>) -> f32 {
     value

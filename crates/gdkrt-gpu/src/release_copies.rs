@@ -230,7 +230,7 @@ mod imp {
     }
 
     /// The memory as macOS counts it, read with `sysctl(2)` straight from
-    /// The title's x86-64 code under Rosetta (as `crate::alias` makes its
+    /// the title's x86-64 code under Rosetta (as `crate::alias` makes its
     /// Mach calls).
     pub(crate) mod host {
         /// macOS's count, in bytes.

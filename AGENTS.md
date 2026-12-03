@@ -16,5 +16,5 @@
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.
 - **Conventions:**
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).
-  - New behaviour behind a `GDKRT_*` switch, off until measured.
+  - New behaviour behind a environment switch, off until measured.
   - Mac-only code kept apart, so fixes from the Windows forks still apply.

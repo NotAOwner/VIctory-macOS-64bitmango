@@ -122,6 +122,8 @@ enum SubmitJob {
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
         overlay: Option<Arc<super::texture::MetalTexture>>,
+        /// mac (`FRAME_GEN`): the frame's depth and motion vectors.
+        scene: Option<(Arc<super::texture::MetalTexture>, Arc<super::texture::MetalTexture>)>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -237,13 +239,18 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    crate::timeline::note("present", frame);
+    // mac: the title's `GetCompletedValue` calls since its present before.
+    if crate::timeline::on() {
+        crate::timeline::note("fence_polls", crate::fence::take_polls());
+    }
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         flush_submits();
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h, true);
+        m.present(frame, size, tex_h, ov_h, true, (0, 0));
         return;
     }
     {
@@ -253,7 +260,8 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, scene: crate::frame_gen::latest() });
+    crate::timeline::note("present.", frame);
 }
 
 /// Diagnostic (`METAL_SYNC=1`, off by default): each submission
@@ -355,11 +363,14 @@ fn pump(s: &mut State) {
         let mut o = Owed::default();
         let mut any_commands = false;
         let mut pending_barrier = false;
-        // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
+        // Hold `BUILDING.read()` across `segment_valid` / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        // From macbox 7a267fdc: the segments' lookups of one wrap share its place (declared
+        // after `_building`, so dropped before it, as the guard asks).
+        let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
@@ -385,12 +396,17 @@ fn pump(s: &mut State) {
                 // The title addresses it names, where they are mapped now;
                 // skip re-resolution when no active mapping changed since recording
                 // (segment.pins already holds every wrap resolved at recording time).
-                let resolved = if segment.move_epoch != 0
-                    && !segment.pins.had_miss
-                    && segment.move_epoch == super::memory::move_epoch()
+                // mac: counted, and the deciding and the resolving timed with
+                // `METAL_TIMELINE` ([`take_resolves`]).
+                SEGMENTS_RUN.fetch_add(1, Ordering::Relaxed);
+                let resolving = crate::timeline::on().then(std::time::Instant::now);
+                // With `METAL_WRAP_EPOCHS` (from macbox 60c3ac4c): skipped when none
+                // of the segment's own wraps went and none of its short root views can grow.
+                let resolved = if super::memory::segment_valid(&segment.pins, segment.unmap_epoch, segment.grow_epoch)
                 {
                     None
                 } else {
+                    SEGMENTS_RESOLVED.fetch_add(1, Ordering::Relaxed);
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
@@ -399,6 +415,9 @@ fn pump(s: &mut State) {
                     o.pins.extend_from(resolved_pins);
                     res
                 };
+                if let Some(since) = resolving {
+                    RESOLVE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 segment.expand_rects();
                 if let Some((w, b)) = resolved {
                     batch_words.extend_from_slice(&w);
@@ -504,17 +523,30 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    crate::timeline::note("exec", lists.len() as u64);
+    // mac: each step's time, for `METAL_TIMELINE`.
+    let step = |what: &'static str, since: &mut std::time::Instant| {
+        if crate::timeline::on() {
+            crate::timeline::note(what, since.elapsed().as_micros() as u64);
+            *since = std::time::Instant::now();
+        }
+    };
+    let mut since = std::time::Instant::now();
     workers();
     // Pay completed GPU work first so `finish_downloads()` / `texback` writes
     // are visible to `sync_heaps()` and `upload_viewed()` on this same frame.
     complete();
+    step("x_complete_us", &mut since);
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
+    step("x_drain_us", &mut since);
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
     crate::descriptor::sync_heaps();
+    step("x_heaps_us", &mut since);
     upload_viewed();
+    step("x_upload_us", &mut since);
     let mut s = state();
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
@@ -522,7 +554,27 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
     }
+    step("x_segments_us", &mut since);
     pump(&mut s);
+    step("x_pump_us", &mut since);
+    crate::timeline::note("exec.", 0);
+}
+
+/// mac: since the last frame line, the segments with commands that [`pump`] handed to a
+/// submission, those of them whose title addresses were resolved again
+/// (`Stream::resolved`: a wrap or span may have moved under them, or one of their lookups
+/// missed), and the time of deciding that and of resolving them (with
+/// `METAL_TIMELINE` only). Log only: macbox 60c3ac4c's `resolve` of its
+/// `MACBOX_METAL_STATS`, here at the end of the `metal heap syncs` line
+/// (`crate::descriptor::metal::log_sync`).
+static SEGMENTS_RUN: AtomicU64 = AtomicU64::new(0);
+static SEGMENTS_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Segments submitted with commands, segments resolved again, and the nanoseconds of
+/// deciding and resolving, since the last call.
+pub(crate) fn take_resolves() -> [u64; 3] {
+    [&SEGMENTS_RUN, &SEGMENTS_RESOLVED, &RESOLVE_NS].map(|n| n.swap(0, Ordering::Relaxed))
 }
 
 /// CPU time in [`upload_viewed`] (ns).
@@ -543,7 +595,11 @@ pub(crate) fn take_upload_ns() -> u64 {
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
+    let waiting = std::time::Instant::now();
     let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::timeline::on() {
+        crate::timeline::note("x_uploadlock_us", waiting.elapsed().as_micros() as u64);
+    }
     let frame = crate::frame::current();
     let full = {
         let mut s = state();
@@ -568,6 +624,9 @@ fn upload_viewed() {
         super::texture::refresh_untried(frame, &mut uploads)
     };
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if full {
+        crate::timeline::note("refreshed_us", started.elapsed().as_micros() as u64);
+    }
     if uploads.is_empty() {
         return;
     }
@@ -577,8 +636,13 @@ fn upload_viewed() {
 /// A queue's `Signal`: behind what the queue holds, else once what was
 /// submitted has run.
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
+    crate::timeline::note("signal", value);
+    let since = std::time::Instant::now();
     workers();
     complete();
+    if crate::timeline::on() {
+        crate::timeline::note("x_signalcomplete_us", since.elapsed().as_micros() as u64);
+    }
     let mut s = state();
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
@@ -587,6 +651,9 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     } else {
         let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
         enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
+    }
+    if crate::timeline::on() {
+        crate::timeline::note("x_signal_us", since.elapsed().as_micros() as u64);
     }
 }
 
@@ -692,7 +759,9 @@ fn workers() {
                             }
                             continue;
                         }
+                        crate::timeline::note("commit", words.len() as u64);
                         let res = m.submit_words(&words);
+                        crate::timeline::note("commit.", res.as_ref().map_or(0, |s| *s));
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -766,11 +835,12 @@ fn workers() {
                             finish_pending(&[pending_id]);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, overlay, scene } => {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h, false);
+                        m.present(frame, size, tex_h, ov_h, false, scene.as_ref().map_or((0, 0), |(d, v)| (d.handle, v.handle)));
+                        drop(scene);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -788,6 +858,8 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("gdkrt metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            // mac: the serial of the last `gpu_done` mark (`METAL_TIMELINE`).
+            let mut noted = u64::MAX;
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -806,6 +878,17 @@ fn workers() {
                     c.owed.front().map_or(0, |(serial, _)| *serial)
                 };
                 m.wait(next, Duration::from_millis(100));
+                // mac: one mark a serial. The wait is for the shared event's value and comes
+                // back at once from the moment the GPU reached `next` until the command
+                // buffer's completed handler has stored it (`completed`): about 80 turns of
+                // this loop each time, 1,000 a frame (2 December, with `METAL_STATS=1`,
+                // whose handler resolves counters first), which were two marks in three and
+                // pushed a long frame's first marks out of the timeline.
+                let done = m.completed();
+                if done != noted {
+                    noted = done;
+                    crate::timeline::note("gpu_done", done);
+                }
                 if complete() {
                     let mut s = state();
                     pump(&mut s);

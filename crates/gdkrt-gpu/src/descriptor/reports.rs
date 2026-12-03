@@ -624,6 +624,10 @@ static IMPORTS: AtomicU64 = AtomicU64::new(0);
 /// told and what the looks at written pages found. Nothing without the
 /// switch.
 pub(crate) fn log(frames: f64) {
+    // mac: the Metal path's heap syncs, with the same frame line (nothing on the D3D12 path,
+    // which counts none; shown with `METAL_TIMELINE`).
+    #[cfg(windows)]
+    super::metal::log_sync(frames);
     let mode = mode();
     if mode == Mode::Off {
         return;

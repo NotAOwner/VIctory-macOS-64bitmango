@@ -109,6 +109,13 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// A frame begins, for tests of what counts frames (`crate::watch`'s
+/// `HOT_OPEN` streaks; from macbox 60c3ac4c).
+#[cfg(all(test, windows))]
+pub(crate) fn advance_for_test() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -163,6 +170,7 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
+    crate::timeline::note(["wait_origin_us", "wait_vblank_us", "wait_flip_us"][(kind as usize).min(2)], wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT

@@ -560,6 +560,110 @@ fn a_descriptor_loaded_only_for_its_size_takes_the_kind_of_its_reload() {
     lower_with(&words, layout, used).unwrap();
 }
 
+/// 64bitMango d8626b9e's program: a bindless material's size, eight dwords
+/// loaded from the heap at the index in s1, only the width bits (dword 2,
+/// bits 0-13) read, the image never sampled. That fork takes such an image
+/// as a 2D texture and asks its size; here its size fields come from the
+/// host's view addresses ([`super::Lower::view_addresses`], from
+/// 64bitMango 61b2e657), whatever the view's kind: the program translates
+/// either way.
+#[test]
+fn an_image_only_measured_reads_its_size_from_the_view_addresses() {
+    let words = [
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0x8F04_8501, // s_lshl_b32 s4, s1, 5
+        0xF40C_0201,
+        0x0800_0000, // s_load_dwordx8 s[8:15], s[2:3], s4
+        0x7E02_020A, // v_mov_b32 v1, s10
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::ResourceHeap, 0, 0), root(RootType::Constants, 1, 1)];
+    let l = lower_with(&words, layout.clone(), vec![]).unwrap();
+    assert!(l.view_addresses, "the size fields are the host's");
+    // Dwords 4 on (depth, base level, samples) have no host value.
+    let mut depth = words;
+    depth[5] = 0x7E02_020C; // v_mov_b32 v1, s12
+    let refused = lower_with(&depth, layout, vec![]).err().expect("refused").to_string();
+    assert!(refused.contains("a descriptor read only as data"), "{refused}");
+}
+
+/// 64bitMango 52fec065's program: the record count (dword 2) of the
+/// structured buffer at table entry 0 is the program's only use of it.
+/// That fork asks the count of a view the container's `PSV0` declares
+/// structured; here the host fills it into its view addresses with
+/// [`super::Mac::descriptor_as_data`] (`DESCRIPTOR_AS_DATA=1`,
+/// from ScarlettMac 4921b7e6), for raw and typed views too.
+#[test]
+fn a_structured_buffer_only_counted_reads_its_record_count_with_the_setting() {
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+        0x7E02_020A, // v_mov_b32 v1, s10
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+    let used = vec![UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 109,
+        stride: 16,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    }];
+    let on = super::Mac {
+        descriptor_as_data: true,
+        ..Default::default()
+    };
+    let l = lower_mac(&words, layout.clone(), used.clone(), false, on).unwrap();
+    assert!(l.view_addresses, "the record count is the host's");
+    let refused = lower_with(&words, layout, used).err().expect("refused without it").to_string();
+    assert!(refused.contains("a descriptor read only as data"), "{refused}");
+}
+
+/// From 64bitMango caf14615 (DexNom 6492f52's test): a root constant
+/// selects wrap or clamp, and the sample takes whichever immediate sampler
+/// the uniform branch left (`sampler_choices`).
+#[test]
+fn a_uniform_branch_can_choose_between_immediate_samplers() {
+    // Keep the sample live with an LDS store.
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0: s[4:5] = texture table
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0xBE8A_0380, // s_mov_b32 s10, 0
+        0xBE8B_0380, // s_mov_b32 s11, 0: sampler words 1-3
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF85_0002, // s_cbranch_scc1: to clamp
+        0xBE88_0380, // s_mov_b32 s8, 0: wrap
+        0xBF82_0002, // s_branch: skip clamp
+        0xBE88_03FF,
+        0x0000_0092, // s_mov_b32 s8, 0x92: clamp all axes
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], ..., s[12:19], s[8:11]
+        0xD834_0000,
+        0x0000_0C00, // ds_write_b32 v0, v12
+        S_ENDPGM,
+    ];
+    let (mut layout, mut used) = texture_tables();
+    layout[1] = root(RootType::Constants, 1, 1);
+    used.truncate(1);
+    let shader = lower_with(&words, layout, used).unwrap();
+    assert_eq!(shader.samplers.len(), 2);
+    assert!(shader.samplers.contains(&[0, 0, 0, 0]));
+    assert!(shader.samplers.contains(&[0x92, 0, 0, 0]));
+}
+
 #[test]
 fn a_waterfall_loop_that_only_sizes_takes_the_kind_of_the_sampled_one() {
     // Each lane names table entry (lane & 1) by its byte offset in v7.

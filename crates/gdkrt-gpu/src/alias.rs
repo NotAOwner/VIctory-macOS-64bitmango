@@ -1426,7 +1426,7 @@ mod tests {
         let base = alloc.ptr as usize;
         // A heap view's writes are marked: its declared range tells nothing
         // at the copy-back (gdkrt-macOS #207 told it whole, every page of
-        // The title's big heaps at every submission).
+        // the title's big heaps at every submission).
         shadow.writing(base, 2 * PAGE, true);
         assert_eq!(shadow.copy_back(base, 2 * PAGE), 0);
         assert!(tex.clean(), "a marked range's copy-back marks nothing");

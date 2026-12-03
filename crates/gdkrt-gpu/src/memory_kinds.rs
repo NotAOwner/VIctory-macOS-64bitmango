@@ -1,5 +1,5 @@
 //! mac: `MEMORY_KINDS=1` (off by default): the kinds of memory
-//! The title asked `XMemVirtualAlloc` for (its protection, with the
+//! the title asked `XMemVirtualAlloc` for (its protection, with the
 //! console's write-combining, uncached and GPU bits that the host call
 //! drops, and its XMem flags), and per kind the work our copies of it
 //! cost: write faults on guarded pages, pages guarded, bytes refreshed
@@ -89,6 +89,13 @@ impl Drop for Marking {
     fn drop(&mut self) {
         WHY.with(|w| w.set(self.0));
     }
+}
+
+/// What the marks this thread makes now are for ([`marking`]), whatever the
+/// switch says (mac: `METAL_REFRESH_WHO` counts the marks of
+/// textures' trackers by it, `crate::watch`).
+pub(crate) fn why_now() -> Why {
+    WHY.with(std::cell::Cell::get)
 }
 
 /// A tracker's page at `at` marked changed for the first time since its

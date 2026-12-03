@@ -235,6 +235,128 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "gdkrt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "gdkrt-core",
+ "gdkrt-gpu",
+ "gdkrt-hle",
+ "gdkrt-loader",
+ "gdkrt-pe",
+ "gdkrt-shader",
+ "gdkrt-title",
+ "memchr",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "gdkrt-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "gdkrt-formats"
+version = "0.1.0"
+
+[[package]]
+name = "gdkrt-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "gdkrt-formats",
+ "gdkrt-gpu",
+ "gdkrt-pipeline",
+ "gdkrt-shader",
+ "miniz_oxide",
+ "rayon",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "gdkrt-hle"
+version = "0.1.0"
+dependencies = [
+ "gdkrt-formats",
+ "gdkrt-gpu",
+ "gdkrt-loader",
+ "gdkrt-pe",
+ "miniz_oxide",
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "gdkrt-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "gdkrt-core",
+ "gdkrt-pe",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "gdkrt-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "gdkrt-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "gdkrt-core",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "gdkrt-shader"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "thiserror",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "gdkrt-title"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -693,128 +815,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "gdkrt"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "tracing",
- "gdkrt-core",
- "gdkrt-title",
- "gdkrt-gpu",
- "gdkrt-hle",
- "gdkrt-loader",
- "gdkrt-pe",
- "gdkrt-shader",
- "walkdir",
-]
-
-[[package]]
-name = "gdkrt-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "gdkrt-formats"
-version = "0.1.0"
-
-[[package]]
-name = "gdkrt-title"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "miniz_oxide",
-]
-
-[[package]]
-name = "gdkrt-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miniz_oxide",
- "rayon",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "gdkrt-formats",
- "gdkrt-gpu",
- "gdkrt-pipeline",
- "gdkrt-shader",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "gdkrt-hle"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "opus-pure",
- "tempfile",
- "tracing",
- "gdkrt-formats",
- "gdkrt-gpu",
- "gdkrt-loader",
- "gdkrt-pe",
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "gdkrt-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "thiserror",
- "tracing",
- "gdkrt-core",
- "gdkrt-pe",
- "windows-sys",
-]
-
-[[package]]
-name = "gdkrt-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "gdkrt-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "gdkrt-core",
-]
-
-[[package]]
-name = "gdkrt-shader"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "thiserror",
- "windows",
- "windows-sys",
-]
 
 [[package]]
 name = "walkdir"

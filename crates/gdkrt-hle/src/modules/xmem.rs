@@ -730,11 +730,14 @@ fn shown_at(pages: &[usize]) -> Vec<usize> {
 /// Reports writes into physical pages through our own views at every title
 /// view showing them (DirectStorage's page destinations).
 fn report_written(shown: &[usize]) {
+    #[cfg(test)]
     for &page in shown {
-        #[cfg(test)]
         REPORTED.with(|r| r.borrow_mut().push(page));
-        drop(gdkrt_gpu::kernel_will_write(page, PAGE));
     }
+    // mac (from macbox 68188b2a): told together. Without `WATCH_BATCH=1`
+    // the write watch takes them page by page, each as a write that ended at
+    // once (`kernel_will_write`), as this did; with it in one hold of its lock.
+    gdkrt_gpu::title_memory_written_pages(shown);
 }
 
 #[cfg(test)]
@@ -1459,37 +1462,63 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             return false;
         }
     }
+    // mac: `PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages;
+    // on the Metal path this enters the view's wrap.
+    let register = || {
+        if let Some(metal) = &slice.section.metal {
+            let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+            gdkrt_gpu::physical_mapped_metal(
+                base,
+                len,
+                handle,
+                offset,
+                gpu,
+                Arc::as_ptr(&slice.section) as usize,
+                slice.index,
+            );
+        } else {
+            gdkrt_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+        }
+    };
+    // mac (`METAL_SKIP_DETACHED=1`, from macbox 7a267fdc): the wrap is entered before
+    // `title_memory_remapped` tells the write watch, so that a texture refresh running
+    // meanwhile never takes the newly mapped pages for detached, unwrapped ones (zeros).
+    // Without the switch it is entered after, as before.
+    let wrap_first = gdkrt_gpu::metal_skip_detached();
+    if wrap_first {
+        register();
+    }
     // New contents, read-write: the GPU side's copies no longer guard it.
     gdkrt_gpu::title_memory_remapped(base, len);
     // mac: stage 2's counts of pages at two or more addresses, if kept.
     let (counting, mut twice) = (gdkrt_gpu::physical_counts(), [0; 2]);
+    // mac (`WATCH_BATCH=1`, from macbox 68188b2a): the pages shown
+    // elsewhere already are told to the write watch together after the loop,
+    // in one hold of its lock; without the switch each as it is found, as before.
+    let batch = gdkrt_gpu::watch_batch();
+    let mut aliased: Vec<(usize, Vec<usize>)> = Vec::new();
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         // Pages shown elsewhere already: guarded here too if they are there.
-        gdkrt_gpu::title_memory_aliased(base + k * PAGE, shown);
+        if !batch {
+            gdkrt_gpu::title_memory_aliased(base + k * PAGE, shown);
+        } else if !shown.is_empty() {
+            aliased.push((base + k * PAGE, shown.clone()));
+        }
         shown.push(base + k * PAGE);
         if counting {
             let [d, e] = gdkrt_gpu::physical_shown_delta(shown.len() - 1, shown.len());
             twice = [twice[0] + d, twice[1] + e];
         }
     }
+    if !aliased.is_empty() {
+        gdkrt_gpu::title_memory_aliased_many(&aliased);
+    }
     if counting {
         gdkrt_gpu::physical_shown_changed(twice);
     }
-    // mac: `PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages.
-    if let Some(metal) = &slice.section.metal {
-        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-        gdkrt_gpu::physical_mapped_metal(
-            base,
-            len,
-            handle,
-            offset,
-            gpu,
-            Arc::as_ptr(&slice.section) as usize,
-            slice.index,
-        );
-    } else {
-        gdkrt_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    if !wrap_first {
+        register();
     }
     // mac: stage 2's GPU side (`=gpu`): the tiles the view's pages are.
     if gdkrt_gpu::physical_gpu_mode() {
@@ -1661,6 +1690,22 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    // mac (`METAL_UNMAP_BATCH=1`, from macbox 7a267fdc): the Metal-backed views lose
+    // their wraps here, in one hold of the Metal side's locks, and share the serial to wait
+    // for (`Some`); without the switch each view loses its own below, as before (`None`).
+    let batched: Option<Option<u64>> = gdkrt_gpu::metal_unmap_batch().then(|| {
+        let ranges: Vec<(usize, usize)> = hit
+            .iter()
+            .filter_map(|at| {
+                let (size, slice) = physical.views.get(at)?;
+                slice.section.metal.is_some().then_some((*at, *size))
+            })
+            .collect();
+        gdkrt_gpu::metal_memory_unmapping_physical_batch(&ranges)
+    });
+    if let Some(Some(serial)) = batched {
+        max_wait_serial = max_wait_serial.max(serial);
+    }
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
@@ -1670,7 +1715,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
         {
             let lo = at.max(base);
             let hi = (at + size).min(end);
-            let wait_serial = gdkrt_gpu::metal_memory_unmapping_physical(at, size);
+            let wait_serial = match batched {
+                Some(serial) => serial,
+                None => gdkrt_gpu::metal_memory_unmapping_physical(at, size),
+            };
             if let Some(serial) = wait_serial {
                 max_wait_serial = max_wait_serial.max(serial);
             }
@@ -1750,7 +1798,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
             continue;
         }
         let wait_serial = if slice.section.metal.is_some() {
-            gdkrt_gpu::metal_memory_unmapping_physical(at, size)
+            match batched {
+                Some(serial) => serial,
+                None => gdkrt_gpu::metal_memory_unmapping_physical(at, size),
+            }
         } else {
             gdkrt_gpu::metal_memory_unmapping(at, size);
             None

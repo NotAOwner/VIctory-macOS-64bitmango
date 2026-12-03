@@ -897,8 +897,7 @@ fn mad_legacy(a: u32, b: u32, c: u32) -> u32 {
 }
 
 /// Minimum or maximum: one NaN operand gives the other, two give the
-/// first; -0 orders below +0 (measured on RDNA2, RX 6800, by a hardware
-/// test project with the AnyPS5 hardware oracle).
+/// first; -0 orders below +0 (measured on RDNA2, RX 6800, by a hardwaretest project with the AnyPS5 hardware oracle).
 fn min_max(max: bool, a: u32, b: u32) -> u32 {
     let (a, b) = (ftz(a), ftz(b));
     match (nan(a), nan(b)) {
@@ -1502,8 +1501,7 @@ fn compares_of_denormals_agree_across_adapters() {
 }
 
 /// `v_cmp_class_f32`: the class of the raw operand, denormals never flushed
-/// (RDNA2 ISA; measured on RDNA2 in both denormal modes by a hardware
-/// test project).
+/// (RDNA2 ISA; measured on RDNA2 in both denormal modes by a hardwaretest project).
 fn class(x: u32) -> u32 {
     let (neg, mag) = (x >> 31 != 0, x & 0x7FFF_FFFF);
     let bit = match mag {
@@ -1709,8 +1707,7 @@ fn fract(x: u32) -> u32 {
 
 /// Sine or cosine of `x` turns, reduced first (`x - round_even(x)`, exact):
 /// infinities and NaN give NaN, half turns of sine and quarter turns of
-/// cosine exact zeros, a zero passes (measured on RDNA2 by a hardware
-/// test project).
+/// cosine exact zeros, a zero passes (measured on RDNA2 by a hardwaretest project).
 fn turns(x: u32, cosine: bool) -> u32 {
     let x = ftz(x);
     if nan(x) || x & 0x7FFF_FFFF == 0x7F80_0000 {

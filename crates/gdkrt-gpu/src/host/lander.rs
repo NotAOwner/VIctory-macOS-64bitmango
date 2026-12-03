@@ -20,7 +20,7 @@
 //! 2. the landing, on the lander's thread (`Host::finish_land`): the
 //!    marked pages' copy-back, the declared ranges', the textures the title
 //!    reads, the lists' work for after, then the bottom-of-pipe writes, then
-//!    The title's fence signals behind N ([`tell`]), then N's lists given
+//!    the title's fence signals behind N ([`tell`]), then N's lists given
 //!    back and its count (`unwaited::finished`).
 //!
 //! The title is never told of N's completion (fence, bottom-of-pipe word)
@@ -810,7 +810,7 @@ struct Found {
 
 /// Verify, at the landing's end on the lander's thread, before the title
 /// is told: the marked pages it wrote back must equal title memory where
-/// The title has not written them (its digests kept for the hand-over).
+/// the title has not written them (its digests kept for the hand-over).
 pub(crate) fn verify_at_end() {
     if mode() != Mode::Verify {
         return;

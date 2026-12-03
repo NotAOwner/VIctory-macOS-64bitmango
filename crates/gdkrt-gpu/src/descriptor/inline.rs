@@ -20,7 +20,10 @@
 // The readers are Windows and test code (`super::view_at`, the heap sync).
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
 use super::View;
+use crate::fast_hash::{FastBuild, FastMap};
 
 /// Where the kind sits in a record's `generation` word.
 pub(super) const KIND_SHIFT: u32 = 30;
@@ -41,18 +44,58 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
 /// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+pub(super) type Shape = (bool, [u32; 14], [u32; 14]);
 
-/// The shapes of placed views named whole, and where each is. A lock of its
-/// own: nearly every placed view has a shape seen before, so it is taken
-/// shared, apart from the table's.
-struct Shapes {
-    list: Vec<Shape>,
-    index: std::collections::BTreeMap<Shape, u32>,
+/// Where each shape of a placed view named whole is in the list: its number.
+/// A lock of its own, apart from the table's; taken alone to add a shape.
+///
+/// mac: a hash map (it was a `BTreeMap`, never walked in order: found in and
+/// added to only), and asked only for a shape the asking thread has not just
+/// asked for ([`NUMBERS`]). The profile of 1 December (five recording threads
+/// writing placed views for their draws) had 6.1 ms a frame in the tree's
+/// search, which compares up to 29 words a key at each step, and the lock's
+/// count going from thread to thread at every record written and read.
+static SHAPE_INDEX: std::sync::RwLock<FastMap<Shape, u32>> =
+    std::sync::RwLock::new(FastMap::with_hasher(FastBuild));
+
+/// The list's shapes by number, in blocks of [`BLOCK`] made as the list
+/// grows and never freed or moved, so that a shape is read with no lock
+/// ([`shape_at`]): every slot a draw binds reads one. A shape is written
+/// once, under [`SHAPE_INDEX`] taken alone, before [`SHAPE_COUNT`] counts
+/// it, and never changes after.
+static SHAPE_BLOCKS: [AtomicPtr<Shape>; BLOCKS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; BLOCKS];
+/// The shapes in the list.
+static SHAPE_COUNT: AtomicU32 = AtomicU32::new(0);
+const BLOCK_SHIFT: u32 = 10;
+/// Shapes in a block (119 KiB of them).
+const BLOCK: usize = 1 << BLOCK_SHIFT;
+/// Blocks the list can have.
+const BLOCKS: usize = SHAPES >> BLOCK_SHIFT;
+
+/// Shapes a thread remembers the numbers of ([`NUMBERS`]), a power of two.
+const REMEMBERED: usize = 1024;
+const _: () = assert!(REMEMBERED.is_power_of_two() && BLOCKS << BLOCK_SHIFT == SHAPES);
+
+thread_local! {
+    /// The numbers of the shapes this thread asked for last, each at the
+    /// place its hash names (number + 1 and the shape; 0: none). Empty
+    /// until the thread writes a placed view, then [`REMEMBERED`] places. A
+    /// shape's number never changes, so what is remembered stays true.
+    static NUMBERS: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: Vec::new(), index: std::collections::BTreeMap::new() });
+/// Shape `number` of the list, if it has that many.
+fn shape_at(number: usize) -> Option<Shape> {
+    if number >= SHAPE_COUNT.load(Ordering::Acquire) as usize {
+        return None;
+    }
+    let block = SHAPE_BLOCKS[number >> BLOCK_SHIFT].load(Ordering::Acquire);
+    // SAFETY: the count holds `number`, and it is stored after the shape's
+    // block is made and stored and the shape written in it
+    // (`shape_number_shared`); a block is never freed, and a counted shape
+    // never written again.
+    Some(unsafe { block.add(number & (BLOCK - 1)).read() })
+}
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
@@ -106,21 +149,58 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
 /// shapes are full (the view is then a table entry).
+///
+/// mac: from what this thread remembers ([`NUMBERS`]) where it does, with no
+/// lock; else from the index ([`shape_number_shared`]), and remembered.
 fn shape_number(shape: Shape) -> Option<u32> {
-    if let Some(&at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.get(&shape) {
+    use std::hash::BuildHasher;
+    let place = FastBuild.hash_one(&shape) as usize & (REMEMBERED - 1);
+    let remembered = NUMBERS.with(|numbers| match numbers.borrow().get(place) {
+        Some((number, of)) if *number != 0 && *of == shape => Some(*number - 1),
+        _ => None,
+    });
+    if remembered.is_some() {
+        return remembered;
+    }
+    let at = shape_number_shared(shape)?;
+    NUMBERS.with(|numbers| {
+        let mut numbers = numbers.borrow_mut();
+        if numbers.is_empty() {
+            numbers.resize(REMEMBERED, (0, (false, [0; 14], [0; 14])));
+        }
+        numbers[place] = (at + 1, shape);
+    });
+    Some(at)
+}
+
+/// [`shape_number`] from the index all threads share.
+fn shape_number_shared(shape: Shape) -> Option<u32> {
+    if let Some(&at) = SHAPE_INDEX.read().unwrap_or_else(|e| e.into_inner()).get(&shape) {
         return Some(at);
     }
-    let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&at) = shapes.index.get(&shape) {
+    let mut index = SHAPE_INDEX.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&at) = index.get(&shape) {
         return Some(at);
     }
-    if shapes.list.len() >= SHAPES {
+    // Changed under the index's lock taken alone, as here.
+    let at = SHAPE_COUNT.load(Ordering::Relaxed) as usize;
+    if at >= SHAPES {
         return None;
     }
-    let at = shapes.list.len() as u32;
-    shapes.list.push(shape);
-    shapes.index.insert(shape, at);
-    Some(at)
+    let block = &SHAPE_BLOCKS[at >> BLOCK_SHIFT];
+    let mut start = block.load(Ordering::Relaxed);
+    if start.is_null() {
+        // Kept for the run, as the list's memory was.
+        start = Box::leak(vec![(false, [0u32; 14], [0u32; 14]); BLOCK].into_boxed_slice()).as_mut_ptr();
+        block.store(start, Ordering::Release);
+    }
+    // SAFETY: inside the block (`BLOCK` shapes); the count does not hold
+    // shape `at` yet, so no thread reads it (`shape_at`), and the lock
+    // keeps other writers out.
+    unsafe { start.add(at & (BLOCK - 1)).write(shape) };
+    SHAPE_COUNT.store(at as u32 + 1, Ordering::Release);
+    index.insert(shape, at as u32);
+    Some(at as u32)
 }
 
 /// The record words that name `view` whole, if `placed` (`=all`) allows its
@@ -149,8 +229,7 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
         PLACED => {
             let payload = payload(i, generation);
             let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-            let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
-            let &(unordered, resource, rest) = shapes.list.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+            let (unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&rest[..10]);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -161,6 +240,37 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// From macbox 68188b2a: the address and size of the constant buffer view the record words
+/// name ([`view_of`]'s `View::Constant`, without the view); `None` for another kind.
+#[inline]
+pub(super) fn constant_parts(i: u32, generation: u32) -> Option<(u64, u32)> {
+    if kind(generation) != CONSTANT {
+        return None;
+    }
+    match constant_of(i, generation) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
+}
+
+/// From macbox 68188b2a: the shape number and the address of the placed view the record
+/// words name; `None` for another kind. The shape may not be there ([`shape_by_id`]).
+#[inline]
+pub(super) fn placed_parts(i: u32, generation: u32) -> Option<(u32, u64)> {
+    if kind(generation) != PLACED {
+        return None;
+    }
+    let payload = payload(i, generation);
+    Some(((payload >> PLACED_ADDRESS_BITS) as u32, payload & ((1 << PLACED_ADDRESS_BITS) - 1)))
+}
+
+/// From macbox 68188b2a: shape `id` of the list, if it has that many (there through a
+/// thread's cache of the locked list; here the list is read with no lock, [`shape_at`]).
+#[inline]
+pub(super) fn shape_by_id(id: u32) -> Option<Shape> {
+    shape_at(id as usize)
+}
+
 /// Whether the record words of an inline kind name a view (what
 /// [`view_of`] would find): constant views always, placed views when their
 /// shape is there.
@@ -169,7 +279,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
         CONSTANT => true,
         PLACED => {
             let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
-            shape < SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+            shape < SHAPE_COUNT.load(Ordering::Acquire) as usize
         }
         _ => false,
     }
@@ -178,7 +288,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
 /// The shapes of placed views kept (for the views line).
 #[cfg(windows)]
 pub(super) fn shapes() -> usize {
-    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+    SHAPE_COUNT.load(Ordering::Acquire) as usize
 }
 
 #[cfg(test)]
@@ -233,6 +343,112 @@ mod tests {
         assert_eq!(view_of(i, generation), Some(view(true, desc)));
         (desc[10], desc[11]) = (0, 0x100);
         assert_eq!(words(&view(false, desc), true), None, "past 1 TiB");
+    }
+
+    /// mac: a shape has one number whichever thread asks and however often
+    /// (from what the thread remembers, from the index, or new), its views
+    /// read back alike on every thread, and both hold past what a thread
+    /// remembers ([`REMEMBERED`]) and past a block of the list ([`BLOCK`]).
+    #[test]
+    fn shapes_keep_their_numbers_across_threads() {
+        const EACH: u32 = 3 * REMEMBERED as u32 + 100;
+        let view = |thread: u32, n: u32| {
+            let resource: [u32; 14] = std::array::from_fn(|k| 0xacc0_0000 + thread * 0x1_0000 + n + k as u32);
+            let mut desc: [u32; 16] = std::array::from_fn(|k| 0x5a5a_0000 + n * 3 + k as u32);
+            let address = 0x1_c525_0000 + u64::from(n) * 0x1_0000;
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(n % 5 == 0, resource, desc)
+        };
+        let number = |words: [u32; 2]| payload(words[0], words[1]) >> PLACED_ADDRESS_BITS;
+        // Thread 0's shapes are asked for by every thread at once; the
+        // others are a thread's own.
+        let asked: Vec<Vec<(u32, [u32; 2])>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (1..=4u32)
+                .map(|thread| {
+                    scope.spawn(move || {
+                        let mut got = Vec::new();
+                        for n in 0..EACH {
+                            for of in [0, thread] {
+                                let words = words(&view(of, n), true).expect("fits");
+                                assert_eq!(view_of(words[0], words[1]), Some(view(of, n)));
+                                assert!(current(words[0], words[1]));
+                                if of == 0 {
+                                    got.push((n, words));
+                                }
+                            }
+                        }
+                        // Again: mostly not remembered any more (there are
+                        // more shapes than places), some remembered.
+                        for n in 0..EACH {
+                            for of in [0, thread] {
+                                let again = words(&view(of, n), true).expect("fits");
+                                assert_eq!(view_of(again[0], again[1]), Some(view(of, n)));
+                            }
+                            assert_eq!(words(&view(0, n), true), Some(got[n as usize].1));
+                        }
+                        got
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().expect("no panic")).collect()
+        });
+        let mut numbers = std::collections::BTreeSet::new();
+        for (n, words) in &asked[0] {
+            for other in &asked[1..] {
+                assert_eq!(other[*n as usize], (*n, *words), "one number on every thread");
+            }
+            // Read on a thread that never asked for it.
+            assert_eq!(view_of(words[0], words[1]), Some(view(0, *n)));
+            assert!(numbers.insert(number(*words)), "a number of its own");
+        }
+        assert!(numbers.len() > BLOCK, "past a block");
+        // The same shape at another address: its number, from memory or not.
+        let View::Placed(unordered, resource, mut desc) = view(0, 7) else { unreachable!() };
+        (desc[10], desc[11]) = (0x2000_0000, 0x3);
+        let moved = words(&View::Placed(unordered, resource, desc), true).expect("fits");
+        assert_eq!(number(moved), number(asked[0][7].1));
+        assert_eq!(view_of(moved[0], moved[1]), Some(View::Placed(unordered, resource, desc)));
+    }
+
+    /// From macbox 68188b2a (`METAL_HEAP_INLINE`): the parts of a record are those
+    /// of the view it names: a constant view's address and size, a placed view's address
+    /// and the shape that with it makes the view; a record of another kind has neither,
+    /// and a shape not in the list is none.
+    #[test]
+    fn the_parts_of_a_record_are_those_of_its_view() {
+        let constants = [(0u64, 0u32), (0x2602_0000, 256), (0x7ffd_a34f_0000, 65536), (0x1000, (1 << 14) - 1)];
+        for (address, size) in constants {
+            let [i, generation] = constant_words(address, size).expect("fits");
+            assert_eq!(constant_parts(i, generation), Some((address, size)));
+            assert_eq!(view_of(i, generation), Some(View::Constant(address, size)));
+            assert_eq!(placed_parts(i, generation), None, "a constant view is no placed one");
+        }
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x9a27_0000 + k as u32);
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x9a57_0000 + k as u32);
+        let placed = [(false, 0xd_4940_0000u64), (true, 0xd_4940_0000), (false, 0x1_0000), (true, 0xff_ffff_0000)];
+        for (unordered, address) in placed {
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            let view = View::Placed(unordered, resource, desc);
+            let [i, generation] = words(&view, true).expect("fits");
+            let (id, at) = placed_parts(i, generation).expect("a placed view");
+            assert_eq!(at, address);
+            assert_eq!(constant_parts(i, generation), None, "a placed view is no constant one");
+            let (shape_unordered, shape_resource, rest) = shape_by_id(id).expect("its shape is there");
+            let mut again = [0u32; 16];
+            again[..10].copy_from_slice(&rest[..10]);
+            (again[10], again[11]) = (at as u32, (at >> 32) as u32);
+            again[12..].copy_from_slice(&rest[10..]);
+            assert_eq!(View::Placed(shape_unordered, shape_resource, again), view);
+            assert_eq!(view_of(i, generation), Some(view));
+        }
+        // A table record, and a placed record of a shape the list does not hold.
+        assert_eq!(constant_parts(5, 1), None);
+        assert_eq!(placed_parts(5, 1), None);
+        let last = SHAPES as u64 - 1;
+        let [i, generation] = kind_words(PLACED, (last << PLACED_ADDRESS_BITS) | 0x1_0000);
+        assert_eq!(placed_parts(i, generation), Some((last as u32, 0x1_0000)));
+        assert_eq!(shape_by_id(last as u32), None, "no such shape");
+        assert_eq!(view_of(i, generation), None);
     }
 
     /// Other views are never named whole, and a table record's words read

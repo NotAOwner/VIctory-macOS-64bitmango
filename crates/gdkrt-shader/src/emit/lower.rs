@@ -22,6 +22,7 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod barriers;
 mod atomics;
+mod barycentrics;
 mod buffer;
 mod bvh;
 mod code_table;
@@ -30,6 +31,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
+mod forced_exits;
 mod halves;
 mod host16;
 mod known;
@@ -54,6 +56,7 @@ pub(crate) use mac::take_uav_size_queries;
 #[cfg(test)]
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
+pub(crate) use forced_exits::take_limit_exits;
 pub(crate) use uav_order::take_halves_order;
 use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
 use mesh::prune_signature;
@@ -268,6 +271,26 @@ pub(crate) fn lower_with(
     keep: Option<&KeptOutputs>,
     lockstep: Option<&super::lockstep::Plan>,
 ) -> Result<Lowered, ShaderError> {
+    lower_pass(parts, keep, lockstep, false)
+}
+
+/// [`lower_with`], the barycentric input VGPRs loaded where a value is
+/// first made of them (`barycentrics`, the module notes): for a program
+/// [`lower_with`] stops in with [`BARYCENTRICS_READ`].
+pub(crate) fn lower_on_use(
+    parts: &Parts,
+    keep: Option<&KeptOutputs>,
+    lockstep: Option<&super::lockstep::Plan>,
+) -> Result<Lowered, ShaderError> {
+    lower_pass(parts, keep, lockstep, true)
+}
+
+fn lower_pass(
+    parts: &Parts,
+    keep: Option<&KeptOutputs>,
+    lockstep: Option<&super::lockstep::Plan>,
+    barycentrics_on_use: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
@@ -280,7 +303,9 @@ pub(crate) fn lower_with(
         // Tests: the marks census counts the last attempt's marks.
         #[cfg(test)]
         MARK_SITES.set([0; 7]);
-        match Lower::new(parts, &bad, keep, &kept, lockstep).run() {
+        let mut l = Lower::new(parts, &bad, keep, &kept, lockstep);
+        l.barycentrics_on_use = barycentrics_on_use;
+        match l.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
@@ -298,6 +323,9 @@ pub(crate) fn lower_with(
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
+/// Why a program stops that reads a barycentric input VGPR as a value the
+/// host's `SV_Barycentrics` cannot give it (`barycentrics`).
+pub(crate) const BARYCENTRICS_READ: Why = "barycentrics read directly";
 /// `dx.types.ResourceProperties`' second dword for a four-component typed
 /// handle: component type in byte 0 (`F32` = 9, `I32` = 4), component count in
 /// byte 1. UINT and SINT views both use the signless `.i32` DXIL overload.
@@ -487,6 +515,9 @@ struct Lower<'a> {
     /// Pixel: an ordered section (POPS), whose UAVs the host makes
     /// rasterizer-ordered views.
     pops: bool,
+    /// Pixel: the barycentric input VGPRs are loaded where a value is
+    /// first made of them, not all on entry ([`lower_on_use`]).
+    barycentrics_on_use: bool,
     /// The program uses title memory (addresses it computes, the BVH
     /// instruction, root parameters through the user-data pointer): its root
     /// SRVs and UAVs are read there too ([`Lower::raw_view`]).
@@ -532,6 +563,13 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loop headers whose limit is kept at an exit branch
+    /// ([`Self::find_forced_exits`], [`Mac::limit_exits`]): their back edge
+    /// only counts.
+    counted_only: HashSet<usize>,
+    /// Per IR block whose closing branch keeps a loop's limit: the loop's
+    /// header, and the successor that leaves the loop.
+    forced_exits: HashMap<usize, (usize, usize)>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
@@ -1127,6 +1165,7 @@ impl<'a> Lower<'a> {
             },
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
+            barycentrics_on_use: false,
             root_memory,
             flat: None,
             no_barrier,
@@ -1160,6 +1199,8 @@ impl<'a> Lower<'a> {
             pages: Default::default(),
             counters: HashMap::new(),
             abort: None,
+            counted_only: HashSet::new(),
+            forced_exits: HashMap::new(),
             round16: round16(p),
             mode16: Some(0),
         }
@@ -1826,6 +1867,8 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        // Mac (`Options::limit_exits`): limits kept at an exit the loop has.
+        self.find_forced_exits(&order);
         self.cur = self.s.entry;
         self.level = self.s.entry;
         if let Some(why) = self.halves_refused {
@@ -2098,6 +2141,13 @@ impl<'a> Lower<'a> {
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
+                // Loaded where a value is first made of it (`barycentrics`).
+                Reg::V(_)
+                    if self.barycentrics_on_use
+                        && matches!(io_inputs.get(&v), Some(Input::Barycentric { .. })) =>
+                {
+                    continue;
+                }
                 Reg::V(_) => match io_inputs.get(&v) {
                     Some(&input) => self.input(input),
                     // Registers no one set read as zero (the validator
@@ -2333,6 +2383,12 @@ impl<'a> Lower<'a> {
             let val = self.user(param, dword);
             self.vals.insert(v, val);
             return Ok(val);
+        }
+        if let Some(val) = self.barycentric_on_use(v) {
+            return match val {
+                Val::Missing(w) => Err(w),
+                val => Ok(val),
+            };
         }
         Err("a value defined after its use")
     }
@@ -2946,6 +3002,10 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        // Mac (`Relax::denormals`): the host's own treatment.
+        if self.x.mac.relax.denormals {
+            return f;
+        }
         if let Some(r) = self.ftz_known(f) {
             return r;
         }
@@ -2985,6 +3045,10 @@ impl<'a> Lower<'a> {
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // Mac (`Relax::signed_zeros`): of two zeros, the host's.
+        if self.x.mac.relax.signed_zeros {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -3233,6 +3297,11 @@ impl<'a> Lower<'a> {
         let hi = self.max_min_flushed(true, a, b);
         let t = self.max_min_flushed(false, hi, third);
         let median = self.max_min_flushed(true, lo, t);
+        // Mac (`Relax::nan`): with a NaN among them, the host's.
+        if self.x.mac.relax.nan {
+            self.note_flushed(median);
+            return median;
+        }
         let least = self.max_min_flushed(false, lo, third);
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
@@ -3325,6 +3394,20 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // Mac (`Relax::legacy_mul`): the plain product; (`legacy_mul_nan`)
+        // the plain product where it is a number other than zero, else +0.
+        if self.x.mac.relax.legacy_mul {
+            return m;
+        }
+        if self.x.mac.relax.legacy_mul_nan {
+            // (Below or above zero: `pred`'s ordered-and-unequal is not
+            // emitted, see there.)
+            let zero = self.s.m.f32(0);
+            let below = self.s.m.cmp(c, pred::OLT, m, zero);
+            let above = self.s.m.cmp(c, pred::OGT, m, zero);
+            let number = self.s.m.bin(c, Bin::Or, below, above);
+            return self.s.m.select(c, number, m, zero);
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
         let is_zero = |l: &mut Self, v: V| {
@@ -3645,13 +3728,18 @@ impl<'a> Lower<'a> {
                 let k = self.s.m.f32(factor.to_bits());
                 let r = self.ftz(f);
                 let r = self.s.m.bin(c, Bin::Mul, r, k);
-                let x = self.as_int(r);
-                let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-                let e = self.s.m.bin(c, Bin::And, x, exp);
-                let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
-                let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
-                self.note_flushed(f);
+                // Mac (`Relax::denormals`): the product as the host has it.
+                if self.x.mac.relax.denormals {
+                    f = r;
+                } else {
+                    let x = self.as_int(r);
+                    let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+                    let e = self.s.m.bin(c, Bin::And, x, exp);
+                    let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
+                    let x = self.s.m.select(c, tiny, zero, x);
+                    f = self.as_float(x);
+                    self.note_flushed(f);
+                }
             }
         }
         if v.clamp {
@@ -7285,7 +7373,8 @@ impl<'a> Lower<'a> {
                     Cast::FpToSi
                 };
                 let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
-                if floor {
+                // (Mac, `Relax::nan`: the host's 0 for a NaN.)
+                if floor && !self.x.mac.relax.nan {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);
                     let zero = self.s.m.i32(0);
@@ -10872,6 +10961,11 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            // The loop's limit is kept at one of its exits (`Mac::limit_exits`).
+            LaneExit::Jump(t) if self.counted_only.contains(&t) && self.rpo[t] <= self.rpo[b] => {
+                self.count_up(t);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -10920,6 +11014,9 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some((header, out)) = self.forced_exits.get(&b).copied() {
+                    // A loop's limit at its exit: past it the lane leaves here.
+                    self.forced_exit_cond(cond, header, out, taken)
                 } else {
                     cond
                 };
@@ -11546,7 +11643,11 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                let found = match self.vals.get(&arg).copied() {
+                    None if read => self.barycentric_joined(arg, b, phi, n, q),
+                    found => found,
+                };
+                let x = match (found, bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.

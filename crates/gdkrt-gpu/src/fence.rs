@@ -86,7 +86,24 @@ extern "system" fn release(this: This) -> u32 {
 extern "system" fn completed(this: This) -> u64 {
     // A title polling for a value: held work that may run now does first.
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
+    // mac: counted for `METAL_TIMELINE` (the `fence_polls` mark).
+    if crate::timeline::on() {
+        POLLS.fetch_add(1, Ordering::Relaxed);
+    }
     fence(this).value.load(Ordering::Acquire)
+}
+
+/// mac: `GetCompletedValue` calls on any fence since the last
+/// [`take_polls`], counted only with `METAL_TIMELINE`: the title
+/// asks for no event on its fences in play (no `fence_ask` mark), so a
+/// wait of its for the GPU shows only as these polls, or not at all where
+/// it reads the value at the fence's address.
+static POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// The polls counted since the last call.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_polls() -> u64 {
+    POLLS.swap(0, Ordering::Relaxed)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
@@ -101,11 +118,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
+        crate::timeline::note("fence_ask_reached", value);
         if !event.is_null() {
             set_event(event as usize);
         }
         return S_OK;
     }
+    crate::timeline::note("fence_ask", value);
     if event.is_null() {
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
@@ -129,6 +148,7 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    crate::timeline::note(if waiters.iter().any(|w| w.0 <= value) { "fence_set_woke" } else { "fence_set" }, value);
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {

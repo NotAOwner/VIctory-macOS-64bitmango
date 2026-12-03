@@ -230,7 +230,7 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
     let mut s = Stream::default();
-    s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
+    s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1], false);
     let serial = m.submit(&mut s).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0);
@@ -620,7 +620,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         }
         arguments.extend(table.to_le_bytes());
         let mut s = Stream::default();
-        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1], false);
         let serial = m.submit(&mut s).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
@@ -778,6 +778,79 @@ fn indirect_draws_run_their_records_up_to_the_count() {
         assert_eq!(wrong, 0, "indexed {indexed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
         m.release(target.handle);
     }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// With `INDIRECT_UNFILLED=1` (`crate::indirect_unfilled`, from
+/// 64bitMango 2ddf33f3) indirect draw records the title has not filled run
+/// empty and cost nothing: of draw-test.hlsl's triangle, all ones, all ones
+/// and the triangle again, blended additively, the two triangles show.
+/// Clamped like any other (without the switch) the two unfilled records
+/// take the command buffer's whole budget and the last triangle runs empty.
+#[cfg(gdkrt_dxc_metal)]
+#[test]
+fn unfilled_indirect_draws_run_empty_and_leave_the_draws_after_them() {
+    use gdkrt_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "unfilled_indirect_draws_run_empty_and_leave_the_draws_after_them";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    // One, one, add: each draw adds the colour.
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let words = memory.words();
+    // Draws 16 bytes apart: the triangle, two slots left as all ones, the
+    // triangle.
+    for (i, record) in [[3u32, 1, 0, 0], [u32::MAX; 4], [u32::MAX; 4], [3, 1, 0, 0]].iter().enumerate() {
+        words[i * 4..i * 4 + 4].copy_from_slice(record);
+    }
+    let colour = [0.125f32, 0.25, 0.0625, 0.25];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    let mut s = Stream::default();
+    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+    s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+    s.render_pipeline(pipeline.handle, 0);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+    s.scissors(&[[0, 0, 64, 64]]);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    const TRIANGLE: u64 = 3;
+    // The switch, for this thread's indirect commands.
+    crate::indirect_unfilled::tests::FORCED.set(Some(true));
+    s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0), 16, 4, None, 1 << 20);
+    crate::indirect_unfilled::tests::FORCED.set(None);
+    s.end_pass();
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let mut pixels = vec![0u8; 64 * 64 * 4];
+    m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+    // Two triangles' worth of the colour.
+    let want = [64u8, 128, 32, 128];
+    let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+    assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+    m.release(target.handle);
     m.release(w.handle);
     m.release(pipeline.handle);
 }

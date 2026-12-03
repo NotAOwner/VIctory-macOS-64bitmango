@@ -18,7 +18,8 @@
 //!   (BLAKE3 under Rosetta: about 0.45 GB/s; a compare runs at memory
 //!   speed). At most [`KEPT_BUDGET`] kept in all, [`KEPT_MOST`] per
 //!   subresource; past that, hashed as before.
-//! - `micro` (from notmytempo gdkrt-texture-microtiles.patch): whole
+//! - `micro` (from notmytempo gdkrt-texture-microtiles.patch; from macbox
+//!   68188b2a also for a band of rows made of whole micro tiles): whole
 //!   256-byte micro tiles are detiled one at a time
 //!   (`gdkrt_formats::texture::set_microtiles`).
 //! - `evict` (from notmytempo's base, VItoriaBr 51448180 `host.rs` `sweep`,
@@ -105,6 +106,12 @@ fn mode() -> u8 {
 /// first texture is detiled.
 pub(crate) fn init() {
     let _ = mode();
+}
+
+/// Whether whole micro tiles are detiled (`micro`); asking reads the switch, so the
+/// detiler knows it too ([`init`]).
+pub(crate) fn micro() -> bool {
+    mode() & MICRO != 0
 }
 
 /// Whether the line's clocks run.

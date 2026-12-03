@@ -6,7 +6,7 @@
 //! streams, and submits one command per block (gains, an input and an
 //! output buffer). Activation hands back a status block whose second word is
 //! the ticket of the last completed command and whose fourth is its result;
-//! The title checks it one block later and treats a late command as an
+//! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
 //! Mono convolutions of 1024-frame blocks, the only kind the title has been

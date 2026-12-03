@@ -39,7 +39,7 @@
 //! Only textures whose host texture the GPU writes are taken: such a host
 //! texture is never brought up to date from title memory
 //! (`crate::texture::title_written`), so our write there is not taken for
-//! The title's and uploads nothing.
+//! the title's and uploads nothing.
 //!
 //! `TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
 //! water's four kinds, as `<width>x<height>f<DXGI format>` separated by

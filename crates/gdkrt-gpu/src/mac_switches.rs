@@ -247,6 +247,107 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
+/// From 64bitMango e969acb2 (after SlaktarnVI / avatarmanz e823263): whether
+/// a loop the console jumps back to without a test keeps its iteration limit
+/// at an exit branch it already has instead of a return from inside the loop
+/// (`gdkrt_shader::emit::Options::limit_exits`): only with
+/// `LIMIT_EXITS=1`. The host compiler then no longer keeps what the
+/// code after the loop reads live round the whole loop (avatarmanz measured
+/// one compute program at 374 registers with the return and 144 without).
+/// The same results for a loop that ends below the limit; a lane that
+/// reaches it leaves the loop and runs the code after it, where without the
+/// switch it leaves the program.
+pub(crate) fn limit_exits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("LIMIT_EXITS").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "LIMIT_EXITS=1: loops jumped back to without a test keep their iteration limit at an exit branch"
+            );
+        }
+        on
+    })
+}
+
+/// From 64bitMango d0fa75e5 (and 76126b17): the console float rules
+/// translations leave to the host's (`gdkrt_shader::emit::Options::relax`):
+/// those `RELAX_FLOAT` names ([`relax_named`]); unset, none, and
+/// every float result is the console's bit for bit as before. Not exact
+/// (unlike `FAST_MATH` and `FAST_FLUSH`): what each kind
+/// changes is in `gdkrt_shader::emit::Relax`. 64bitMango runs with `safe`
+/// by default (1-5 ms of GPU time a frame there, no measurable change of a
+/// recorded frame's picture); here it stays off until it is measured.
+pub(crate) fn relax_float() -> gdkrt_shader::emit::Relax {
+    static RELAX: OnceLock<gdkrt_shader::emit::Relax> = OnceLock::new();
+    *RELAX.get_or_init(|| {
+        let relax = relax_named(std::env::var("RELAX_FLOAT").ok().as_deref());
+        if relax != gdkrt_shader::emit::Relax::default() {
+            tracing::warn!(?relax, "RELAX_FLOAT: console float rules left to the host's");
+        }
+        relax
+    })
+}
+
+/// `RELAX_FLOAT`'s value: a comma-separated list of `denormals`,
+/// `signed_zeros`, `legacy_mul`, `legacy_mul_nan` and `nan`, or `safe`
+/// (`denormals` and `signed_zeros`, which change a result only between a
+/// zero of either sign and a denormal) or `all`. Unset, empty, `0`, `exact`
+/// and names it does not know (64bitMango's `half_rounding` among them: that
+/// is `F16_HOST=1` here) relax nothing. Pure, for testing.
+fn relax_named(value: Option<&str>) -> gdkrt_shader::emit::Relax {
+    let named = value.unwrap_or("");
+    let on = |kind: &str, safe: bool| {
+        named.split(',').map(str::trim).any(|n| n == kind || n == "all" || (safe && n == "safe"))
+    };
+    gdkrt_shader::emit::Relax {
+        denormals: on("denormals", true),
+        signed_zeros: on("signed_zeros", true),
+        legacy_mul: on("legacy_mul", false),
+        legacy_mul_nan: on("legacy_mul_nan", false),
+        nan: on("nan", false),
+    }
+}
+
+/// The kinds of `relax` as bits, for the shader cache's key
+/// (`crate::shader_cache::translation_build`): 0 where none is relaxed.
+pub(crate) fn relax_bits(relax: gdkrt_shader::emit::Relax) -> u8 {
+    u8::from(relax.denormals)
+        | u8::from(relax.signed_zeros) << 1
+        | u8::from(relax.legacy_mul) << 2
+        | u8::from(relax.legacy_mul_nan) << 3
+        | u8::from(relax.nan) << 4
+}
+
+#[cfg(test)]
+mod relax_tests {
+    use super::{relax_bits, relax_named};
+
+    /// `RELAX_FLOAT` relaxes nothing unless it names a kind (from
+    /// 64bitMango d0fa75e5, where unset is `safe`).
+    #[test]
+    fn relaxed_float_rules_are_named_or_none() {
+        use gdkrt_shader::emit::Relax;
+        let none = Relax::default();
+        for off in [None, Some(""), Some("0"), Some("exact"), Some("1"), Some("half_rounding"), Some("fast")] {
+            assert_eq!(relax_named(off), none, "{off:?}");
+            assert_eq!(relax_bits(relax_named(off)), 0);
+        }
+        let safe = Relax { denormals: true, signed_zeros: true, ..none };
+        assert_eq!(relax_named(Some("safe")), safe);
+        assert_eq!(relax_named(Some(" denormals , signed_zeros ")), safe);
+        assert_eq!(relax_named(Some("nan")), Relax { nan: true, ..none });
+        assert_eq!(relax_named(Some("safe,legacy_mul_nan")), Relax { legacy_mul_nan: true, ..safe });
+        let all = Relax { denormals: true, signed_zeros: true, legacy_mul: true, legacy_mul_nan: true, nan: true };
+        assert_eq!(relax_named(Some("all")), all);
+        // Each kind has a bit of its own in the cache key.
+        let kinds = ["denormals", "signed_zeros", "legacy_mul", "legacy_mul_nan", "nan"];
+        let bits: Vec<u8> = kinds.iter().map(|k| relax_bits(relax_named(Some(k)))).collect();
+        assert_eq!(bits, [1, 2, 4, 8, 16]);
+        assert_eq!(relax_bits(all), 31);
+    }
+}
+
 /// From trustno1-coder/gdkrt-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
@@ -566,7 +667,7 @@ pub(crate) fn dispatch_clamps_at(b: bool) -> bool {
 /// ours in the title's own host list (`crate::indirect::dispatch_batch`):
 /// `DISPATCH_BATCH=1`, off by default (from ryriiiigh's
 /// notmytempo). The run ends where `DISPATCH_CLAMPS`'s does, but
-/// The title list is not cut: the first dispatch of a run records the
+/// the title list is not cut: the first dispatch of a run records the
 /// batch, the others add their entry to its table. Where
 /// `DISPATCH_CLAMPS` hoists a dispatch's clamp, that comes first.
 ///
@@ -593,15 +694,55 @@ pub(crate) fn dispatch_batch_at(b: bool) -> bool {
 /// built: at the boat, whole 8x8 tiles of the reflections came back dark
 /// once the denoiser's history reached the lighting (`PLACED_TWIN`;
 /// run 08-32-25 of 27 November without the ray binning pass had none).
+///
+/// The same fold is in fabriziodee/3r1-Graphics-macOS (`bvh_no_hit` in its
+/// `docs/graphics-v5-macos-perf.patch`), on there whenever
+/// `BVH_BUILDER` is not `1`. It is what the title would compute only
+/// while nothing builds the structures, so with the builder allowed to run
+/// (`BVH_BUILDER=1` or `keep`, `crate::pipeline::builder`) the switch
+/// is left off here too ([`bvh_miss_rule`]). Without `BVH_BUILDER`
+/// the builder is held in every frame only while a halves switch is on
+/// (`HALVES_LOCAL=1` or `HALVES_SHARED_LDS=1`, the launcher's
+/// defaults: `builder::opens`); that is not looked at here.
 pub(crate) fn bvh_miss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("BVH_MISS").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("BVH_MISS").ok();
+        let builder = std::env::var("BVH_BUILDER").ok();
+        let on = bvh_miss_rule(asked.as_deref(), builder.as_deref());
+        if !on && bvh_miss_rule(asked.as_deref(), None) {
+            tracing::warn!(
+                "BVH_MISS=1 is left off: BVH_BUILDER lets the structure builder run, and rays that all miss would not see what it builds"
+            );
+        }
         if on {
             tracing::info!("BVH_MISS=1: every BVH node test misses without reading the node (the title's rays find nothing)");
         }
         on
     })
+}
+
+/// [`bvh_miss`]'s rule: `BVH_MISS` is `1`, and `BVH_BUILDER`
+/// (`builder`) does not let the structure builder run (`1` or `keep` do).
+fn bvh_miss_rule(asked: Option<&str>, builder: Option<&str>) -> bool {
+    asked.map(str::trim) == Some("1") && !matches!(builder.map(str::trim), Some("1" | "keep"))
+}
+
+#[cfg(test)]
+mod bvh_miss_tests {
+    use super::bvh_miss_rule;
+
+    #[test]
+    fn the_miss_fold_is_off_while_the_builder_may_run() {
+        assert!(!bvh_miss_rule(None, None));
+        assert!(!bvh_miss_rule(Some("0"), None));
+        assert!(bvh_miss_rule(Some("1"), None));
+        assert!(bvh_miss_rule(Some(" 1 "), Some("0")));
+        assert!(bvh_miss_rule(Some("1"), Some("")));
+        assert!(!bvh_miss_rule(Some("1"), Some("1")));
+        assert!(!bvh_miss_rule(Some("1"), Some(" keep ")));
+        assert!(!bvh_miss_rule(None, Some("1")));
+    }
 }
 
 /// Whether a vector buffer load through a descriptor a program builds

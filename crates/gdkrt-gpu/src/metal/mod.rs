@@ -69,6 +69,13 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
+/// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
+static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+
+/// The device's recommended working set in bytes (0 before the device is made, or unknown).
+pub(crate) fn working_set() -> u64 {
+    WORKING_SET.load(Ordering::Relaxed)
+}
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
@@ -90,6 +97,7 @@ fn make() -> Result<Metal, String> {
     if init.ok == 0 {
         return Err(bridge::text(&init.err));
     }
+    WORKING_SET.store(init.working_set, Ordering::Relaxed);
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
     let calls = 10_000u32;
@@ -399,6 +407,11 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// The last present, and since the last report: the longest time between two presents,
+    /// and the presents that came more than 50 ms and more than 100 ms after the one before.
+    last: Option<Instant>,
+    worst: Duration,
+    late: [u32; 2],
 }
 
 /// How often the frame line is written.
@@ -452,17 +465,24 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in gdkrt's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool, scene: (Handle, Handle)) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, depth: scene.0, motion: scene.1, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
+        crate::timeline::presented(frame);
         let now = Instant::now();
         let since = *p.since.get_or_insert(now);
+        if let Some(last) = p.last.replace(now) {
+            let gap = now - last;
+            p.worst = p.worst.max(gap);
+            p.late[0] += u32::from(gap > Duration::from_millis(50));
+            p.late[1] += u32::from(gap > Duration::from_millis(100));
+        }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
@@ -478,10 +498,23 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            // From macbox 25076a81: guarded pages and write faults (`NMT_PAGES`;
+            // nothing without it), which only the D3D12 path's frame line logged.
+            crate::nmt_pages::log(frames);
+            crate::program_stats::log(frames);
+            texture::log_refresh(frames);
+            memory::log_wraps();
+            bridge::log_calls(frames);
+            // mac: exceptions by kind, thread and instruction (`EXCEPTION_CENSUS`;
+            // nothing without it).
+            crate::exception_census::log(seconds);
+            crate::timeline::summarized();
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
+                worst_ms = format_args!("{:.0}", p.worst.as_secs_f64() * 1e3),
+                late = format_args!("{}+{}", p.late[0] - p.late[1], p.late[1]),
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
@@ -494,6 +527,7 @@ impl Metal {
                 "metal frame summary"
             );
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.worst, p.late) = (Duration::ZERO, [0, 0]);
         }
     }
 

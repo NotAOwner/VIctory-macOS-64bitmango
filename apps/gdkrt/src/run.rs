@@ -161,6 +161,15 @@ pub fn run(
         let count = gdkrt_loader::translate_insertq(image.base() as usize, image.info(), build.insertq_sites);
         println!("insertq        {count} of {} translated to SSE2", build.insertq_sites.len());
     }
+    // From 64bitMango 52dfc9b8 (part): the title's wait hints, each an
+    // exception while emulated, replaced where they first fault
+    // (gdkrt_loader::wait_hints); off unless asked for.
+    #[cfg(windows)]
+    if let Some(line) =
+        gdkrt_loader::wait_hints::at_start(std::env::var(gdkrt_loader::wait_hints::SWITCH).ok().as_deref())
+    {
+        println!("wait hints     {line}");
+    }
     // The title's hang watchdog off, for world loads from slow storage.
     #[cfg(windows)]
     if std::env::var_os("NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {

@@ -454,7 +454,7 @@ fn read_word(at: usize, bytes: usize) -> Option<u64> {
 /// Flight `seq`'s waits met ahead ([`met_ahead`]), read back at its landing:
 /// with `signals` those its Signals' fence words hold (once they are set),
 /// else those of its bottom-of-pipe writes (before the Signals are told, so
-/// The title has not acted on them). Counted where memory holds another
+/// the title has not acted on them). Counted where memory holds another
 /// value (must be none), the first few logged.
 fn check_ahead(seq: u64, signals: bool) {
     let taken: Vec<Ahead> = {
@@ -680,7 +680,7 @@ fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
 pub(crate) fn tell(seq: u64, mut set: impl FnMut(usize, u64, Instant)) {
     check_ahead(seq, false);
     // mac (`RELAY_READ_AHEAD`): what was read ahead of it, before
-    // The title is told.
+    // the title is told.
     ahead::landed(seq);
     // mac (`RELAY_TEXTURES_AHEAD`): texture refreshes gone ahead of
     // it, made stale where it wrote.

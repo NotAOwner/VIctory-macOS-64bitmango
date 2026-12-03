@@ -583,6 +583,28 @@ pub(crate) fn translation_build(options: gdkrt_shader::emit::Options) -> &'stati
     } else {
         key
     };
+    // And loop limits kept at an exit (`LIMIT_EXITS=1`, from
+    // 64bitMango e969acb2); off, nothing.
+    let key = if options.limit_exits {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"loop limits at exits");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And console float rules left to the host's (`RELAX_FLOAT`,
+    // from 64bitMango d0fa75e5), by the kinds relaxed; none, nothing.
+    let key = match crate::mac_switches::relax_bits(options.relax) {
+        0 => key,
+        kinds => {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"relaxed float rules");
+            h.update(&[kinds]);
+            *h.finalize().as_bytes()
+        }
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `READ_MARKS=0|host|verify`, `WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -625,6 +647,9 @@ pub(crate) fn exact_options(thread_counts: bool) -> gdkrt_shader::emit::Options 
         // read marks stay in the shader.
         host_read_marks: false,
         read_marks_verify: false,
+        // Its floats as the console has them, whatever
+        // `RELAX_FLOAT` says.
+        relax: gdkrt_shader::emit::Relax::default(),
         ..runtime_options()
     }
 }
@@ -687,6 +712,10 @@ pub(crate) fn runtime_options() -> gdkrt_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        // From 64bitMango e969acb2 and d0fa75e5: `LIMIT_EXITS`,
+        // `RELAX_FLOAT`.
+        limit_exits: crate::mac_switches::limit_exits(),
+        relax: crate::mac_switches::relax_float(),
     }
 }
 
@@ -1397,6 +1426,43 @@ mod tests {
         let fast = gdkrt_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(gdkrt_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// Loop limits kept at an exit (`Options::limit_exits`, from 64bitMango
+    /// e969acb2) change translations, so the cache keys on it; off, the key
+    /// is the one without it.
+    #[test]
+    fn the_cache_keys_on_limit_exits() {
+        let off = gdkrt_shader::emit::Options::default();
+        let on = gdkrt_shader::emit::Options { limit_exits: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let fast = gdkrt_shader::emit::Options { fast_math: true, ..off };
+        assert_ne!(translation_build(fast), translation_build(gdkrt_shader::emit::Options { limit_exits: true, ..fast }));
+        assert_eq!(translation_build(off), translation_build(gdkrt_shader::emit::Options { limit_exits: false, ..off }));
+    }
+
+    /// Each kind of float rule relaxed (`Options::relax`, from 64bitMango
+    /// d0fa75e5) changes translations, so the cache keys on each
+    /// combination apart; none relaxed, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_relaxed_float_rules() {
+        use gdkrt_shader::emit::{Options, Relax};
+        let off = Options::default();
+        let none = Relax::default();
+        let kinds = [
+            Relax { denormals: true, ..none },
+            Relax { signed_zeros: true, ..none },
+            Relax { legacy_mul: true, ..none },
+            Relax { legacy_mul_nan: true, ..none },
+            Relax { nan: true, ..none },
+            Relax { denormals: true, signed_zeros: true, ..none },
+        ];
+        let mut keys = std::collections::HashSet::new();
+        keys.insert(*translation_build(off));
+        for relax in kinds {
+            assert!(keys.insert(*translation_build(Options { relax, ..off })), "{relax:?}");
+        }
+        assert_eq!(translation_build(off), translation_build(Options { relax: none, ..off }));
     }
 
     /// Each kind of mark left out (mac, prep115: `READ_MARKS=0`,

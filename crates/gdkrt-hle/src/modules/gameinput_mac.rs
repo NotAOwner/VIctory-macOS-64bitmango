@@ -84,7 +84,30 @@
 //! and the title showed "CONTROLLER DISCONNECTED" until the pad was off again
 //! (queue89, 4:21 into the run). The title's rumble goes to every host pad.
 
-use super::{FALLBACK, PADS, PadState};
+//!
+//! `KEYBOARD=classic`: the keyboard's stand-in pad is laid out as a
+//! classic PC title's default PC keys instead of `FALLBACK_BUTTONS`, on the
+//! assumption that the title's pad layout is that game's (not checked against
+//! The title's own bindings). The title takes a pad, so each PC key presses
+//! the pad input that does the same thing, and where the PC keys mean
+//! different things on foot and in a vehicle (W and S walk or accelerate and
+//! brake, Space jumps or pulls the handbrake) there are two layouts, swapped
+//! by the grave accent key (`` ` ``): the stand-in cannot tell which the
+//! player is in. It starts on foot. The left and right mouse buttons fire and
+//! aim. Scripted keys (`KEYS`) keep the old layout. `docs/macos.md`
+//! has the table.
+//!
+//! `MOUSE_LOOK=<sensitivity>` (with the layout; `1` is the default
+//! speed): the pointer's movement pushes the right stick. A stick is a rate
+//! and a mouse a distance, so the movement of the last polls is kept, fading,
+//! and the stick is pushed by that; the pointer is put back at the middle of
+//! The title's window each poll while it has the focus. Not yet tried in a
+//! run here.
+
+use super::{
+    A, B, DOWN, FALLBACK, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Mouse, PADS, PadState,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
+};
 
 /// Devices with a latch: the host pads and the keyboard's stand-in pad.
 const LATCHED: usize = FALLBACK + 1;
@@ -925,6 +948,190 @@ pub(super) struct Mac {
     latches: [Latch; LATCHED],
     /// Share of stick travel read as centred; 0 is off.
     dead_zone: f32,
+    /// `KEYBOARD=classic`.
+    keyboard: Keyboard,
+}
+
+/// Whether `KEYBOARD` names a layout of ours (`classic`); read once.
+pub(super) fn keyboard_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("KEYBOARD").ok();
+        match value.as_deref().map(str::trim) {
+            Some("classic") => true,
+            None | Some("" | "0" | "off") => false,
+            Some(other) => {
+                tracing::warn!(value = other, "KEYBOARD knows the layout classic only");
+                false
+            }
+        }
+    })
+}
+
+/// The sensitivity of `MOUSE_LOOK`, `None` while it is off; read once.
+pub(super) fn mouse_look() -> Option<f32> {
+    static LOOK: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *LOOK.get_or_init(|| {
+        let value = std::env::var("MOUSE_LOOK").ok();
+        match value.as_deref().map(str::trim) {
+            None | Some("" | "0" | "off") => None,
+            Some(v) => match v.parse::<f32>() {
+                Ok(speed) if speed > 0.0 && speed <= 20.0 => Some(speed),
+                _ => {
+                    tracing::warn!(value = v, "MOUSE_LOOK wants a sensitivity from 0 to 20");
+                    None
+                }
+            },
+        }
+    })
+}
+
+// Virtual keys the layout names.
+const VK_BACK: u8 = 0x08;
+const VK_TAB: u8 = 0x09;
+const VK_RETURN: u8 = 0x0D;
+const VK_CAPITAL: u8 = 0x14;
+const VK_ESCAPE: u8 = 0x1B;
+const VK_SPACE: u8 = 0x20;
+const VK_LEFT: u8 = 0x25;
+const VK_UP: u8 = 0x26;
+const VK_RIGHT: u8 = 0x27;
+const VK_DOWN: u8 = 0x28;
+const VK_NUMPAD4: u8 = 0x64;
+const VK_NUMPAD5: u8 = 0x65;
+const VK_NUMPAD6: u8 = 0x66;
+const VK_NUMPAD8: u8 = 0x68;
+const VK_LSHIFT: u8 = 0xA0;
+const VK_LCONTROL: u8 = 0xA2;
+const VK_LMENU: u8 = 0xA4;
+/// The grave accent key: swaps the on-foot and vehicle layouts.
+const VK_SWAP: u8 = 0xC0;
+
+/// Keys that press the same pad button on foot and in a vehicle.
+const CLASSIC_BOTH: [(u8, u32); 19] = [
+    (VK_ESCAPE, MENU),             // pause
+    (b'P', MENU),                  // pause
+    (b'V', VIEW),                  // camera
+    (b'M', VIEW),                  // interaction menu (held)
+    (VK_RETURN, A),                // accept
+    (VK_BACK, B),                  // back
+    (b'R', B),                     // reload, melee; cinematic camera
+    (b'F', Y),                     // enter and leave a vehicle
+    (VK_UP, UP),                   // phone
+    (b'T', UP),                    // phone
+    (VK_DOWN, DOWN),
+    (VK_LMENU, DOWN),              // character switch (held)
+    (b'Z', DOWN),                  // radar
+    (VK_LEFT, LEFT),
+    (b'G', LEFT),                  // grenade, detonate
+    (VK_RIGHT, RIGHT),
+    (VK_TAB, LEFT_SHOULDER),       // weapon wheel
+    (b'C', RIGHT_STICK),           // look behind
+    (VK_CAPITAL, LEFT_STICK | RIGHT_STICK), // special ability
+];
+
+/// Keys with a meaning on foot only.
+const CLASSIC_ON_FOOT: [(u8, u32); 5] = [
+    (VK_LSHIFT, A),            // sprint
+    (VK_SPACE, X),             // jump
+    (b'Q', RIGHT_SHOULDER),    // cover
+    (VK_LCONTROL, LEFT_STICK), // stealth
+    (b'E', RIGHT),             // context action
+];
+
+/// Keys with a meaning in a vehicle only. W and S are the triggers there.
+const CLASSIC_VEHICLE: [(u8, u32); 5] = [
+    (VK_SPACE, RIGHT_SHOULDER), // handbrake
+    (b'E', LEFT_STICK),         // horn
+    (b'H', RIGHT),              // headlights
+    (b'Q', LEFT),               // radio
+    (b'X', A),                  // duck
+];
+
+/// The stand-in pad of `KEYBOARD=classic` for the keys and mouse buttons
+/// `down` and `buttons` say are held, on foot or in a vehicle. The right
+/// stick is the old layout's I/J/K/L, which a classic PC title leaves free;
+/// the mouse's movement is added by [`Keyboard::pad`].
+fn classic(down: impl Fn(u8) -> bool, buttons: u8, vehicle: bool) -> PadState {
+    let on = |vk: u8| if down(vk) { 1.0_f32 } else { 0.0 };
+    let (fire, aim) = (buttons & 1 != 0, buttons & 2 != 0);
+    let own: &[(u8, u32)] = if vehicle { &CLASSIC_VEHICLE } else { &CLASSIC_ON_FOOT };
+    let mut pad = PadState {
+        buttons: CLASSIC_BOTH
+            .iter()
+            .chain(own)
+            .filter(|(vk, _)| down(*vk))
+            .fold(0, |all, (_, bit)| all | bit),
+        right_x: on(b'L') - on(b'J'),
+        right_y: on(b'I') - on(b'K'),
+        ..PadState::default()
+    };
+    if vehicle {
+        // Accelerate and brake; steer. Shift and Ctrl lean a bike, and the
+        // number pad flies: pitch on 8 and 5, roll on 4 and 6. A drive-by is
+        // the left shoulder for both mouse buttons.
+        pad.right_trigger = on(b'W');
+        pad.left_trigger = on(b'S');
+        pad.left_x = (on(b'D') - on(b'A') + on(VK_NUMPAD6) - on(VK_NUMPAD4)).clamp(-1.0, 1.0);
+        pad.left_y =
+            (on(VK_LSHIFT) - on(VK_LCONTROL) + on(VK_NUMPAD8) - on(VK_NUMPAD5)).clamp(-1.0, 1.0);
+        if fire || aim {
+            pad.buttons |= LEFT_SHOULDER;
+        }
+    } else {
+        pad.left_x = on(b'D') - on(b'A');
+        pad.left_y = on(b'W') - on(b'S');
+        pad.right_trigger = if fire { 1.0 } else { 0.0 };
+        pad.left_trigger = if aim { 1.0 } else { 0.0 };
+    }
+    pad
+}
+
+/// How much of the pointer's kept movement a poll keeps (`MOUSE_LOOK`).
+const LOOK_KEPT: f32 = 0.6;
+/// Kept movement in pixels that pushes the right stick all the way at
+/// sensitivity 1: a steady 10 pixels a poll.
+const LOOK_FULL: f32 = 25.0;
+
+/// `KEYBOARD=classic` and `MOUSE_LOOK`: what they keep.
+#[derive(Debug, Default)]
+struct Keyboard {
+    on: bool,
+    /// The vehicle layout, swapped by [`VK_SWAP`]; on foot at the start.
+    vehicle: bool,
+    /// [`VK_SWAP`] was down at the last poll.
+    swap_down: bool,
+    /// Sensitivity of the mouse look, `None` while it is off.
+    look: Option<f32>,
+    /// The pointer's movement of the last polls, fading.
+    kept: (f32, f32),
+}
+
+impl Keyboard {
+    fn pad(&mut self, keys: &[KeyState], mouse: Mouse) -> Option<PadState> {
+        if !self.on {
+            return None;
+        }
+        let down = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+        let swap = down(VK_SWAP);
+        if swap && !self.swap_down {
+            self.vehicle = !self.vehicle;
+            tracing::info!(
+                layout = if self.vehicle { "vehicle" } else { "on foot" },
+                "keyboard layout swapped (KEYBOARD=classic)"
+            );
+        }
+        self.swap_down = swap;
+        let mut pad = classic(down, mouse.buttons, self.vehicle);
+        if let Some(speed) = self.look {
+            self.kept = (self.kept.0 * LOOK_KEPT + mouse.dx, self.kept.1 * LOOK_KEPT + mouse.dy);
+            let push = |kept: f32| (kept * speed / LOOK_FULL).clamp(-1.0, 1.0);
+            // The pointer's y grows downwards, the stick's upwards.
+            pad.right_x = (pad.right_x + push(self.kept.0)).clamp(-1.0, 1.0);
+            pad.right_y = (pad.right_y - push(self.kept.1)).clamp(-1.0, 1.0);
+        }
+        Some(pad)
+    }
 }
 
 /// A round dead zone of `zone` on one stick.
@@ -964,7 +1171,21 @@ impl Mac {
                 ),
             },
         }
+        if keyboard_layout() {
+            mac.keyboard.on = true;
+            mac.keyboard.look = mouse_look();
+            tracing::info!(
+                mouse_look = ?mac.keyboard.look,
+                "keyboard layout: the stand-in pad takes classic PC keys, on foot until the grave accent key swaps to the vehicle keys (KEYBOARD=classic)"
+            );
+        }
         mac
+    }
+
+    /// The keyboard's stand-in pad by `KEYBOARD=classic`; `None` while
+    /// the switch is off, and `FALLBACK_BUTTONS` lays it out.
+    pub(super) fn keyboard(&mut self, keys: &[KeyState], mouse: Mouse) -> Option<PadState> {
+        self.keyboard.pad(keys, mouse)
     }
 
     /// Host pads' sticks through the dead zone.
@@ -1533,5 +1754,85 @@ mod tests {
         mac.latch(1, pad(A, 0.0), 40);
         assert_eq!(mac.latch(1, None, 50), None);
         assert_eq!(mac.latch(1, pad(0, 0.0), 60).unwrap().buttons, 0);
+    }
+
+    fn keys(down: &[u8]) -> Vec<KeyState> {
+        down.iter().map(|&vk| KeyState { virtual_key: vk, ..KeyState::default() }).collect()
+    }
+
+    fn laid_out(look: Option<f32>) -> Keyboard {
+        Keyboard { on: true, look, ..Keyboard::default() }
+    }
+
+    #[test]
+    fn the_layout_is_off_unless_asked_for() {
+        assert_eq!(Keyboard::default().pad(&keys(&[b'W']), Mouse::default()), None);
+        assert_eq!(Mac::default().keyboard(&keys(&[b'W']), Mouse::default()), None);
+    }
+
+    #[test]
+    fn on_foot_the_keys_are_classic() {
+        let mut k = laid_out(None);
+        let held = keys(&[b'W', b'D', VK_LSHIFT, VK_SPACE, b'Q', b'F', VK_LCONTROL, b'E']);
+        let fire_and_aim = Mouse { buttons: 0b11, ..Mouse::default() };
+        let pad = k.pad(&held, fire_and_aim).unwrap();
+        assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0));
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
+        assert_eq!(pad.buttons, super::A | X | RIGHT_SHOULDER | Y | LEFT_STICK | RIGHT);
+        // Reload, weapon wheel, look behind, camera, phone, special ability.
+        let pad = k.pad(&keys(&[b'R', VK_TAB, b'C', b'V', VK_UP, VK_CAPITAL]), Mouse::default()).unwrap();
+        assert_eq!(pad.buttons, B | LEFT_SHOULDER | RIGHT_STICK | VIEW | UP | LEFT_STICK);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 0.0));
+    }
+
+    #[test]
+    fn in_a_vehicle_w_and_s_are_the_triggers() {
+        let mut k = laid_out(None);
+        // The grave accent key swaps once per press, however long it is held.
+        assert!(!k.vehicle);
+        k.pad(&keys(&[VK_SWAP]), Mouse::default());
+        k.pad(&keys(&[VK_SWAP]), Mouse::default());
+        assert!(k.vehicle);
+        let pad = k.pad(&keys(&[b'W', b'A', VK_SPACE, b'E', b'H', b'X']), Mouse { buttons: 1, ..Mouse::default() }).unwrap();
+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
+        assert_eq!((pad.left_x, pad.left_y), (-1.0, 0.0));
+        assert_eq!(pad.buttons, RIGHT_SHOULDER | LEFT_STICK | RIGHT | super::A | LEFT_SHOULDER);
+        let pad = k.pad(&keys(&[b'S', VK_NUMPAD8, VK_NUMPAD6]), Mouse::default()).unwrap();
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+        assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0));
+        k.pad(&keys(&[]), Mouse::default());
+        k.pad(&keys(&[VK_SWAP]), Mouse::default());
+        assert!(!k.vehicle);
+    }
+
+    #[test]
+    fn the_same_keys_press_the_same_buttons_in_both_layouts() {
+        for &(vk, bit) in &CLASSIC_BOTH {
+            for vehicle in [false, true] {
+                assert_eq!(classic(|k| k == vk, 0, vehicle).buttons, bit, "key {vk:#x}");
+            }
+        }
+        // Enter stays the accept button: the launcher's scripted presses and
+        // the start screens count on it in the old layout too.
+        assert_eq!(classic(|k| k == VK_RETURN, 0, false).buttons, super::A);
+    }
+
+    #[test]
+    fn the_mouse_pushes_the_right_stick_and_lets_go() {
+        let mut k = laid_out(Some(1.0));
+        let right_and_up = Mouse { dx: 10.0, dy: -10.0, ..Mouse::default() };
+        let mut pad = PadState::default();
+        for _ in 0..20 {
+            pad = k.pad(&[], right_and_up).unwrap();
+        }
+        // A steady 10 pixels a poll is the whole travel, up for a pointer going up.
+        assert!(pad.right_x > 0.99 && pad.right_y > 0.99, "{pad:?}");
+        for _ in 0..20 {
+            pad = k.pad(&[], Mouse::default()).unwrap();
+        }
+        assert!(pad.right_x.abs() < 0.01 && pad.right_y.abs() < 0.01, "{pad:?}");
+        // Without the switch the pointer moves nothing.
+        let pad = laid_out(None).pad(&[], right_and_up).unwrap();
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
     }
 }

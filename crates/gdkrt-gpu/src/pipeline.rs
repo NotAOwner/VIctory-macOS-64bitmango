@@ -118,6 +118,21 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `RENDER_SIZE_LOG` is off).
                 #[cfg(windows)]
                 crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: compute programs' names (`crate::program_stats`;
+                // nothing while `PROGRAM_STATS` is off).
+                #[cfg(windows)]
+                crate::program_stats::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the tensor programs (`crate::compute_follow`; nothing unless
+                // `METAL_SERIAL_COMPUTE=pipeline`).
+                #[cfg(windows)]
+                crate::compute_follow::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: `LIVE_SKIP` (diagnostics; nothing while it is off).
+                #[cfg(windows)]
+                crate::live_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the temporal resolve (`crate::frame_gen`; nothing while
+                // `FRAME_GEN_LOG` is off).
+                #[cfg(windows)]
+                crate::frame_gen::note_program(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -268,6 +283,21 @@ impl Shader {
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
                 match &done {
                     Ok(t) => {
+                        // mac: `SHADER_DUMP=<folder>` (off by default; files only): the
+                        // translated container of each shader named in
+                        // `SHADER_DUMP_ONLY` (hashes as logged, comma separated; every
+                        // shader without it) is written there as `<hash>.<stage>.dxil`, to be
+                        // read with a disassembler.
+                        if let Some(dir) = std::env::var_os("SHADER_DUMP").filter(|d| !d.is_empty()) {
+                            let wanted = std::env::var("SHADER_DUMP_ONLY")
+                                .map_or(true, |only| only.split(',').any(|h| h.trim() == self.hash.as_str()));
+                            if wanted {
+                                let path = std::path::Path::new(&dir).join(format!("{}.{}.dxil", self.hash, self.stage));
+                                if let Err(e) = std::fs::write(&path, &t.host.dxil) {
+                                    tracing::warn!(error = %e, path = %path.display(), "SHADER_DUMP: not written");
+                                }
+                            }
+                        }
                         tracing::info!(
                             stage = self.stage,
                             hash = %self.hash,
@@ -281,21 +311,37 @@ impl Shader {
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
                         // its draws are dropped without an error (#132).
+                        // When mesh-output linking is active, linked pipelines
+                        // strip unused outputs down to Metal's limit, so log
+                        // the standalone pre-link check at debug level instead.
                         use gdkrt_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
                             .filter(|_| crate::shader_cache::under_wine())
                         {
-                            tracing::warn!(
-                                hash = %self.hash,
-                                bytes = o.bytes(),
-                                limit = METAL_MESH_OUTPUT_BYTES,
-                                vertices = o.vertices,
-                                primitives = o.primitives,
-                                vertex_components = o.vertex_components,
-                                primitive_components = o.primitive_components,
-                                "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
-                            );
+                            if link_mesh_outputs() {
+                                tracing::debug!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    vertices = o.vertices,
+                                    primitives = o.primitives,
+                                    vertex_components = o.vertex_components,
+                                    primitive_components = o.primitive_components,
+                                    "standalone mesh shader outputs exceed Metal's limit; will strip on link"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    vertices = o.vertices,
+                                    primitives = o.primitives,
+                                    vertex_components = o.vertex_components,
+                                    primitive_components = o.primitive_components,
+                                    "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
+                                );
+                            }
                         }
                     }
                     Err(e) => tracing::warn!(
@@ -1283,6 +1329,10 @@ pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod screen;
+// From 64bitMango e969acb2 (part): `PIPELINE_WAIT_EACH_MS`.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wait_each;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;
 

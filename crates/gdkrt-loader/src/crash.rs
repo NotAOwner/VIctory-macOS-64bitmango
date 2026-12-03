@@ -53,7 +53,7 @@ static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostics: title `int3` asserts to step over and resume, the way a
 /// debugger continues past one, to see how far init gets. Their RVAs in
-/// The title image, from `SKIP_TITLE_INT3=1dac734,...` (#24).
+/// the title image, from `SKIP_TITLE_INT3=1dac734,...` (#24).
 /// Every other assert still stops the run.
 #[cfg(feature = "diagnostics")]
 static SKIP_TITLE_INT3: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -292,6 +292,17 @@ pub(crate) fn note_image(base: usize, size: usize) {
     }
 }
 
+/// Whether the `len` bytes at `at` lie in a title image ([`note_image`]).
+/// For the exception handler: no lock is taken.
+pub(crate) fn in_noted_image(at: usize, len: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    IMAGE_BASES
+        .iter()
+        .zip(&IMAGE_ENDS)
+        .map(|(b, e)| (b.load(Relaxed), e.load(Relaxed)))
+        .any(|(b, e)| b != 0 && at >= b && at.checked_add(len).is_some_and(|end| end <= e))
+}
+
 /// Whether the exception is a breakpoint of [`STEP_OVER`]: then the thread
 /// continues behind it.
 ///
@@ -411,7 +422,9 @@ const FATAL: [i32; 6] = [
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax` (see [`clzero`] for the loops around it);
 /// `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so a spin loop
-/// around them works with mwaitx as a yield; `rdpru` (`0f 01 fd`) reads
+/// around them works with mwaitx as a yield (with `PATCH_WAITS=1`
+/// both are also replaced in a title's code at their first exception,
+/// [`crate::wait_hints`]); `rdpru` (`0f 01 fd`) reads
 /// MPERF (`ecx` 0) or APERF (1), cycles at the nominal and the actual
 /// frequency, and gets the time-stamp counter for both: a core that never
 /// changes frequency.
@@ -425,10 +438,25 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             return false;
         }
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
+        let bytes = code.cast::<[u8; 3]>().read_unaligned();
+        // The two wait hints: stepped over (`mwaitx` as a yield), counted,
+        // and with `PATCH_WAITS=1` made to raise no exception the
+        // next time (`crate::wait_hints`). With the switch, which alone
+        // puts such a jump there, also one of them that another thread
+        // replaced after this thread's exception was raised (a jump raises
+        // none): as the instruction it was.
+        if let Some(wait) = crate::wait_hints::decode(bytes)
+            && (!wait.replaced() || crate::wait_hints::on())
+        {
+            crate::wait_hints::stepped_over(wait, context.Rip as usize);
+            if wait.yields() {
+                std::thread::yield_now();
+            }
+            context.Rip += 3;
+            return true;
+        }
+        match bytes {
             [0x0f, 0x01, 0xfc] => return clzero(context),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
             [0x0f, 0x01, 0xfd] => {
                 // Flags are left as they are: a Zen 3 changes none, for
                 // known counters or not (measured in user mode).
@@ -2084,6 +2112,150 @@ mod tests {
         assert_eq!(emulate(&[0x0f, 0x01, 0xfa], 0, &mut xmm), Some(3));
         assert_eq!(emulate(&[0x0f, 0x01, 0xfb], 0, &mut xmm), Some(3));
         assert!(xmm.iter().all(|r| r.Low == 1 && r.High == 2));
+    }
+
+    /// `len` bytes of fresh memory holding `parts` (each at its offset),
+    /// read and execute only, as a title's code is.
+    fn code_page(len: usize, parts: &[(usize, &[u8])]) -> usize {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+        };
+        // SAFETY: memory of our own, written inside its length.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            page.write_bytes(0xcc, len);
+            for (at, code) in parts {
+                assert!(at + code.len() <= len);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(*at), code.len());
+            }
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), len, PAGE_EXECUTE_READ, &mut old), 0);
+            page as usize
+        }
+    }
+
+    fn protection(at: usize) -> u32 {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        unsafe {
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as *const _, &mut m, size_of_val(&m));
+            m.Protect
+        }
+    }
+
+    /// `mov rax, rcx; xor ecx, ecx; xor edx, edx; monitorx; xor eax, eax;
+    /// mwaitx; ret`: a pass of a wait loop, on the address in `rcx`. The
+    /// `monitorx` is at 7 and the `mwaitx` at 12.
+    const WAITS: [u8; 16] =
+        [0x48, 0x89, 0xc8, 0x31, 0xc9, 0x31, 0xd2, 0x0f, 0x01, 0xfa, 0x31, 0xc0, 0x0f, 0x01, 0xfb, 0xc3];
+
+    /// With `PATCH_WAITS=1` the wait instructions of a title raise
+    /// one exception each and none after: they are replaced by a jump over
+    /// themselves, and run (from 64bitMango 52dfc9b8). Code that is no
+    /// title's is emulated and left as it is. Where the processor has the
+    /// two instructions (an AMD one), nothing faults or changes.
+    #[test]
+    fn waits_are_replaced_at_their_first_exception() {
+        use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
+        report_crashes();
+        let exceptions = || {
+            let [monitorx, mwaitx, replaced, _] = crate::wait_hints::counts();
+            monitorx + mwaitx + replaced
+        };
+        // The first one over the end of its aligned eight bytes (at 0x107),
+        // as a title's busiest is.
+        let page = code_page(4096, &[(0x100, &WAITS), (0x800, &WAITS)]);
+        let bytes = |at: usize| -> [u8; 3] {
+            // SAFETY: inside the page.
+            unsafe { ((page + at) as *const [u8; 3]).read_volatile() }
+        };
+        let watched = 0u64;
+        // SAFETY: code of ours at that offset, of that signature.
+        let first: extern "system" fn(*const u64) = unsafe { std::mem::transmute(page + 0x100) };
+        // SAFETY: as above.
+        let second: extern "system" fn(*const u64) = unsafe { std::mem::transmute(page + 0x800) };
+        crate::wait_hints::turn_on();
+        // Not a title's code: emulated, and left as it is.
+        let before = exceptions();
+        first(&watched);
+        assert_eq!((bytes(0x107), bytes(0x10c)), ([0x0f, 0x01, 0xfa], [0x0f, 0x01, 0xfb]));
+        if exceptions() == before {
+            // The processor has both instructions.
+            return;
+        }
+        note_image(page, 4096);
+        let before = exceptions();
+        first(&watched);
+        assert!(exceptions() >= before + 2, "an exception each");
+        assert_eq!((bytes(0x107), bytes(0x10c)), ([0xeb, 0x01, 0xfa], [0xeb, 0x01, 0xfb]), "replaced");
+        assert_eq!(protection(page), PAGE_EXECUTE_READ, "the page protected as before");
+        // They run now. (Another test runs the two instructions once each
+        // meanwhile, in code that is not replaced: hence the margin.)
+        let before = exceptions();
+        for _ in 0..10_000 {
+            first(&watched);
+        }
+        let after = exceptions() - before;
+        println!("{after} exceptions in 10,000 passes after the replacement");
+        assert!(after <= 8, "{after} exceptions in 10,000 passes after the replacement");
+        // Several threads at one pair of instructions, from their first
+        // pass on: each sees the old instruction or the jump.
+        let before = exceptions();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let watched = 0u64;
+                    start.wait();
+                    for _ in 0..5_000 {
+                        second(&watched);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let after = exceptions() - before;
+        println!("{after} exceptions in 4 threads' 5,000 passes each from the first");
+        assert_eq!((bytes(0x807), bytes(0x80c)), ([0xeb, 0x01, 0xfa], [0xeb, 0x01, 0xfb]));
+        assert!((2..=400).contains(&after), "{after} exceptions in 20,000 passes of 4 threads");
+        assert_eq!(protection(page), PAGE_EXECUTE_READ);
+    }
+
+    /// A thread whose exception a wait instruction raised just before
+    /// another thread replaced it finds the jump at its instruction
+    /// pointer: stepped over as the instruction it was. Other jumps are not
+    /// ours to emulate, and memory that is no title's code is not changed.
+    #[test]
+    fn a_wait_replaced_meanwhile_is_stepped_over() {
+        crate::wait_hints::turn_on();
+        let mut xmm = [reg(1, 2); 16];
+        assert_eq!(emulate(&[0xeb, 0x01, 0xfa], 0, &mut xmm), Some(3));
+        assert_eq!(emulate(&[0xeb, 0x01, 0xfb], 0, &mut xmm), Some(3));
+        assert_eq!(emulate(&[0xeb, 0x01, 0xfc], 0, &mut xmm), None);
+        assert_eq!(emulate(&[0xeb, 0x02, 0xfa], 0, &mut xmm), None);
+        assert!(xmm.iter().all(|r| r.Low == 1 && r.High == 2));
+        let here = [0x0f_u8, 0x01, 0xfa, 0xcc];
+        // SAFETY: bytes of ours; refused before anything is touched.
+        assert!(!unsafe { crate::wait_hints::replace(here.as_ptr() as usize) });
+        assert_eq!(here, [0x0f, 0x01, 0xfa, 0xcc]);
+    }
+
+    /// The handler's own table of title images says where a wait hint may
+    /// be replaced: whole instructions inside an image, nothing else.
+    #[test]
+    fn title_code_is_what_lies_whole_in_a_noted_image() {
+        let page = code_page(4096, &[]);
+        assert!(!in_noted_image(page, 3), "not noted yet");
+        note_image(page, 4096);
+        assert!(in_noted_image(page, 3) && in_noted_image(page + 4093, 3));
+        assert!(!in_noted_image(page + 4094, 3), "its last byte is past the image");
+        assert!(!in_noted_image(page - 1, 3));
+        assert!(!in_noted_image(usize::MAX - 1, 3), "no wrap");
     }
 
     #[test]

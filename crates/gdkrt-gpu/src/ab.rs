@@ -98,7 +98,7 @@ const WORLD_DRAWS: u64 = 500;
 /// What `AB` asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Spec {
-    /// The switch, with its `GDKRT_` prefix.
+    /// The switch's name.
     pub(crate) name: String,
     /// Side B's value (`=<value B>`), else the opposite of side A.
     pub(crate) value: Option<String>,
@@ -106,8 +106,7 @@ pub(crate) struct Spec {
     pub(crate) seconds: f64,
 }
 
-/// `AB`'s rule: `<SWITCH>[=<value B>]:<seconds>`; the `GDKRT_`
-/// prefix may be left out, and the value may hold `:` (the seconds are
+/// `AB`'s rule: `<SWITCH>[=<value B>]:<seconds>`; the value may hold `:` (the seconds are
 /// after the last). The switch must be one of [`SWITCHES`].
 pub(crate) fn parse(text: &str) -> Result<Spec, String> {
     let text = text.trim();
@@ -127,11 +126,7 @@ pub(crate) fn parse(text: &str) -> Result<Spec, String> {
     if name.is_empty() {
         return Err(format!("AB={text}: no switch"));
     }
-    let name = if name == NOTHING || name.starts_with("GDKRT_") {
-        name.to_owned()
-    } else {
-        format!("GDKRT_{name}")
-    };
+    let name = name.to_owned();
     if name == NOTHING && value.is_some() {
         return Err(format!("AB={text}: `{NOTHING}` takes no value"));
     }

@@ -13,31 +13,31 @@ use crate::{gfx10, io, ir, resource, structure};
 
 // ---- the model ----
 
-const EXP: u32 = 0x7F80_0000;
-const SIGN: u32 = 0x8000_0000;
-const MAGNITUDE: u32 = 0x7FFF_FFFF;
+pub(super) const EXP: u32 = 0x7F80_0000;
+pub(super) const SIGN: u32 = 0x8000_0000;
+pub(super) const MAGNITUDE: u32 = 0x7FFF_FFFF;
 
 /// What the host may do where the lowering leaves it a choice: which of two
 /// zeros (or two NaNs) its minimum or maximum gives, and whether it reads
 /// denormals as zeros and flushes denormal results.
 #[derive(Clone, Copy, Debug)]
-struct Host {
-    first_of_equal: bool,
-    ftz: bool,
+pub(super) struct Host {
+    pub first_of_equal: bool,
+    pub ftz: bool,
 }
 
-const HOSTS: [Host; 4] = [
+pub(super) const HOSTS: [Host; 4] = [
     Host { first_of_equal: true, ftz: false },
     Host { first_of_equal: false, ftz: false },
     Host { first_of_equal: true, ftz: true },
     Host { first_of_equal: false, ftz: true },
 ];
 
-fn is_nan(x: u32) -> bool {
+pub(super) fn is_nan(x: u32) -> bool {
     x & MAGNITUDE > EXP
 }
 
-fn ftz(x: u32) -> u32 {
+pub(super) fn ftz(x: u32) -> u32 {
     if x & EXP == 0 { x & SIGN } else { x }
 }
 
@@ -48,7 +48,7 @@ impl Host {
 
     /// DXIL's FMax / FMin: the number where one operand is a NaN, the
     /// larger (smaller); of equal ones (two zeros) either.
-    fn max_min(self, max: bool, a: u32, b: u32) -> u32 {
+    pub(super) fn max_min(self, max: bool, a: u32, b: u32) -> u32 {
         let (x, y) = (self.input(a), self.input(b));
         let (a, b) = (x.to_bits(), y.to_bits());
         match (is_nan(a), is_nan(b)) {
@@ -66,14 +66,14 @@ impl Host {
         }
     }
 
-    fn mul(self, a: u32, b: u32) -> u32 {
+    pub(super) fn mul(self, a: u32, b: u32) -> u32 {
         let r = (self.input(a) * self.input(b)).to_bits();
         if self.ftz { ftz(r) } else { r }
     }
 }
 
 /// `Lower::max_min` as it is without the switch.
-fn max_min(h: Host, max: bool, a: u32, b: u32) -> u32 {
+pub(super) fn max_min(h: Host, max: bool, a: u32, b: u32) -> u32 {
     let (a, b) = (ftz(a), ftz(b));
     let r = h.max_min(max, a, b);
     if (a | b) & MAGNITUDE == 0 {
@@ -84,7 +84,7 @@ fn max_min(h: Host, max: bool, a: u32, b: u32) -> u32 {
 }
 
 /// `Lower::legacy_mul` as it is without the switch.
-fn legacy_mul(h: Host, a: u32, b: u32) -> u32 {
+pub(super) fn legacy_mul(h: Host, a: u32, b: u32) -> u32 {
     if a & EXP == 0 || b & EXP == 0 { 0 } else { h.mul(a, b) }
 }
 
@@ -121,7 +121,7 @@ fn legacy_mul_known(h: Host, a: u32, b: u32, constant: Option<usize>, int: bool)
 
 /// Floats at the edges of the console's float mode: zeros, denormals,
 /// the smallest normals, ordinary numbers, the largest, infinities, NaNs.
-fn edges() -> Vec<u32> {
+pub(super) fn edges() -> Vec<u32> {
     let mut v = vec![
         0x0000_0000, 0x0000_0001, 0x0000_1234, 0x007F_FFFF, 0x0080_0000, 0x0080_0001,
         0x3F00_0000, 0x3F80_0000, 0x4000_0000, 0x3DCC_CCCD, 0x4B80_0000, 0x7F7F_FFFF,
@@ -212,18 +212,18 @@ fn the_rules_left_out_would_change_results() {
 
 // ---- translations ----
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 /// VOP2 `op v<dst>, <src0>, v<src1>`.
-const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+pub(super) const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
     op << 25 | dst << 17 | src1 << 9 | src0
 }
 
-const V_MUL_LEGACY_F32: u32 = 0x07;
-const V_MIN_F32: u32 = 0x0F;
-const V_MAX_F32: u32 = 0x10;
+pub(super) const V_MUL_LEGACY_F32: u32 = 0x07;
+pub(super) const V_MIN_F32: u32 = 0x0F;
+pub(super) const V_MAX_F32: u32 = 0x10;
 /// Source operands: VGPR n, the inline floats.
-const fn vg(n: u32) -> u32 {
+pub(super) const fn vg(n: u32) -> u32 {
     256 + n
 }
 const ZERO: u32 = 128;
@@ -238,7 +238,7 @@ const MAX_V1_V1_CLAMP: [u32; 2] = [0xD510_8000, 0x101 | 0x101 << 9];
 /// A one-thread compute program that copies four root constants (s0..s3)
 /// into v1..v4, runs `body`, and stores v0 to a raw buffer, lowered with
 /// `mac`.
-fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
+pub(super) fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000];
     words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
     words.extend_from_slice(body);

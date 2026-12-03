@@ -1377,7 +1377,8 @@ impl<'a> Lanes<'a> {
         let (Some(writer), Some(last)) = (block.insts.get(i), block.insts.last()) else {
             return false;
         };
-        // A lane-mask operation: its SCC is "the result is not zero".
+        // A lane-mask operation: its SCC is "the result is not zero" (`not`
+        // too, as 64bitMango 4266745e has it).
         let width = if self.p.wave64 { "_b64" } else { "_b32" };
         let masks = writer
             .name()
@@ -1387,7 +1388,7 @@ impl<'a> Lanes<'a> {
             .is_some_and(|f| {
                 matches!(
                     f,
-                    "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor"
+                    "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor" | "not"
                 )
             });
         let exec = writer.write(Reg::S(EXEC));
@@ -2175,6 +2176,83 @@ mod tests {
         };
         assert!(matches!(s.bools.support(when)[..], [Atom::Uniform(_)]));
         assert_eq!(guarded(&s), 0);
+    }
+
+    /// From 64bitMango 4266745e. A waterfall loop's tail, then
+    /// `s_cselect ..., exec, 0` and a restore of EXEC from its result.
+    /// `tail` is the SCC writer before the loop's `s_cbranch_execnz`, which
+    /// jumps by `back` words.
+    fn select_after_loop(wave64: bool, tail: u32, back: u32) -> (Program, Structured, Value) {
+        let (select, restore) = match wave64 {
+            true => (0x8582_807E, 0xBEFE_0402), // s_cselect_b64 s[2:3], exec, 0
+            false => (0x8502_807E, 0xBEFE_0302), // s_cselect_b32 s2, exec_lo, 0
+        };
+        let p = build(
+            &[
+                if wave64 { 0xBE84_047E } else { 0xBE84_037E }, // s_mov s4, exec
+                0x7DA4_0080,                                    // 4: v_cmpx_eq_u32 exec, 0, v0
+                tail,
+                0xBF89_0000 | back, // s_cbranch_execnz
+                0x7E02_0280,        // 16: v_mov_b32 v1, 0
+                select,
+                restore,     // s_mov exec, s2
+                0x7E04_0280, // v_mov_b32 v2, 0
+                S_ENDPGM,
+            ],
+            wave64,
+        );
+        let s = structure(&p).unwrap();
+        let (b, i) = (0..p.blocks.len())
+            .flat_map(|b| (0..p.blocks[b].insts.len()).map(move |i| (b, i)))
+            .find(|&(b, i)| p.blocks[b].insts[i].name().starts_with("s_cselect"))
+            .unwrap();
+        let picked = p.blocks[b].insts[i].write(Reg::S(2)).unwrap();
+        (p, s, picked)
+    }
+
+    /// From 64bitMango 4266745e (its test, and `s_not` from its list of
+    /// operations): after `do { .. } while (EXEC)` the flag of the mask
+    /// operation that closed the loop is clear, so the select takes its
+    /// second operand.
+    #[test]
+    fn scc_is_clear_after_a_loop_that_runs_while_exec_is_not_empty() {
+        for (wave64, tail) in [
+            (false, 0xBE84_4704), // s_andn2_wrexec_b32 s4, s4
+            (true, 0xBE84_3A04),  // s_andn2_wrexec_b64 s[4:5], s[4:5]
+            (false, 0x8A7E_7E04), // s_andn2_b32 exec_lo, s4, exec_lo
+            (false, 0xBEFE_077E), // s_not_b32 exec_lo, exec_lo
+        ] {
+            let (p, s, picked) = select_after_loop(wave64, tail, 0xFFFD);
+            let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+            // The select takes its second operand: no lane.
+            assert_eq!(s.masks[&picked], Bool::FALSE, "{tail:#x}: {names:?}");
+        }
+    }
+
+    /// From 64bitMango 4266745e: what proves nothing about the flag leaves
+    /// it a value of its own.
+    #[test]
+    fn scc_stays_unknown_where_no_loop_proves_it_clear() {
+        for (tail, back) in [
+            // Forward, over the first move: the select at the target reads
+            // SCC as the branch left it, set.
+            (0xBE84_4704, 0x0001), // s_andn2_wrexec_b32 s4, s4
+            // SCC of a mask that is not the EXEC the branch tests.
+            (0x8A04_7E04, 0xFFFD), // s_andn2_b32 s4, s4, exec_lo
+            // A carry, whatever EXEC holds.
+            (0x807E_047E, 0xFFFD), // s_add_u32 exec_lo, exec_lo, s4
+        ] {
+            let (p, s, picked) = select_after_loop(false, tail, back);
+            let scc = (p.blocks.iter().flat_map(|b| &b.insts))
+                .find_map(|i| i.read(Reg::Scc).filter(|_| i.name() == "s_cselect_b32"))
+                .unwrap();
+            let m = s.masks[&picked];
+            assert!(
+                s.bools.support(m).contains(&Atom::Uniform(scc)),
+                "{tail:#x}: {:?}",
+                s.bools.support(m)
+            );
+        }
     }
 
     #[test]

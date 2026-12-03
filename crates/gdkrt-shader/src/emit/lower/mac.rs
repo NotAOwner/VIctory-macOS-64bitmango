@@ -266,6 +266,17 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// A loop jumped back to without a test keeps its iteration limit at an
+    /// exit branch it already has instead of a return from inside the loop
+    /// ([`super::forced_exits`], `emit::Options::limit_exits`; from
+    /// 64bitMango e969acb2).
+    pub limit_exits: bool,
+    /// Console float rules left to the host's (`emit::Options::relax`,
+    /// [`Relax`](super::super::Relax); from 64bitMango d0fa75e5): where
+    /// [`Lower::ftz`], [`Lower::max_min_flushed`], [`Lower::med3`],
+    /// [`Lower::legacy_mul`], the output modifier and the floor
+    /// conversions reproduce them.
+    pub relax: super::super::Relax,
 }
 
 thread_local! {

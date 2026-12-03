@@ -27,13 +27,19 @@
 //! none. Without them shaders indexing the heap read past its end (wild
 //! descriptors) and found no buffer view at computed indices.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::{VIEW_TAG, View, view_at};
+// mac: every map of this file is hashed by `crate::fast_hash`, not by the
+// standard hasher (made with `default()`: `new()` is the standard one's).
+// Their keys are ours (slot indices, wrap ids, heap addresses, handles,
+// sampler words), and the recording threads look into them for the slots of
+// every draw (a slot's texture, its depth twin, the chunks that use a wrap,
+// a wrap's typed views).
+use crate::fast_hash::FastMap as HashMap;
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
@@ -58,8 +64,10 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     // SAFETY: `Entry` is `#[repr(C)]` of three `u64`s (8-byte aligned).
     let words = unsafe { &*(dst.cast::<[AtomicU64; 3]>()) };
     words[2].store(0, Ordering::Release);
-    words[1].store(entry.view, Ordering::Release);
-    words[0].store(entry.gpu, Ordering::Release);
+    // From macbox 60c3ac4c: the two between need no order of their own; the stores of
+    // `metadata` around them keep theirs.
+    words[1].store(entry.view, Ordering::Relaxed);
+    words[0].store(entry.gpu, Ordering::Relaxed);
     words[2].store(entry.metadata, Ordering::Release);
 }
 
@@ -77,7 +85,7 @@ const SLOT_LOCKS: usize = 256;
 const WRAP_CHUNK_SHIFT: usize = 10;
 
 /// Metadata collected while building one Metal heap entry (avoids TLS traffic).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SlotMeta {
     wrap_id: u64,
     null_view: u64,
@@ -85,6 +93,273 @@ struct SlotMeta {
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     texback: Option<usize>,
+}
+
+/// mac: what a slot's entry is made of, from its view alone and nothing of the slot
+/// ([`MetalHeap::make`]): the entry, what was noted while it was built, the view's address
+/// words and stride, and the wrap epoch from before it was built.
+#[derive(Clone)]
+struct Made {
+    entry: Entry,
+    meta: SlotMeta,
+    words: [u32; 4],
+    stride: u32,
+    epoch: u64,
+}
+
+/// Entries one batch of changed slots keeps to use again (`METAL_HEAP_MEMO`), a
+/// power of two: a record takes the place the top bits of its key's hash name.
+const MEMO: usize = 256;
+const _: () = assert!(MEMO.is_power_of_two() && MEMO > 1);
+
+/// `METAL_HEAP_MEMO=1` (off by default), read once: in a batch of changed slots, a
+/// record met again takes the entry made for it earlier in the batch.
+///
+/// The title fills a table of records for every draw, and many tables name the same views
+/// (a pass's shared textures and buffers, a material's textures in each of its draws); each
+/// slot's entry was made from scratch: the texture found by its memory, its view, the wrap
+/// of a buffer's range, the address words. With the switch a batch (one stretch of changed
+/// slots made under one hold of the wraps' lock, a share of a sync) keeps the last [`MEMO`]
+/// entries it made by record; what belongs to the slot (its lock, what it held before, the
+/// texture's count of slots, the wrap's uses, the missed page) is done for each slot as
+/// before. The meter's line gives the slots that took a kept entry.
+///
+/// What changes: within one batch (a millisecond or two) a record's entry is the one made at
+/// its first slot, where each slot looked again: a wrap or texture that arrives in between
+/// reaches the later slots as it reaches the first, by the retry of slots whose memory was
+/// missing (the kept entry carries its wrap epoch, so the retry's test is the first slot's)
+/// and, for textures, not before the record is written again, as for the first slot.
+fn sync_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("METAL_HEAP_MEMO");
+        if on {
+            tracing::info!(
+                "METAL_HEAP_MEMO=1: in a batch of changed heap slots, a record met again takes the entry \
+                 made for it earlier in the batch"
+            );
+        }
+        on
+    })
+}
+
+/// mac: `METAL_HEAP_INLINE=1` (off by default; from macbox 68188b2a), read once: in
+/// a batch of changed slots, a record that names a constant buffer view or a placed buffer
+/// view that is not typed whole (`VIEW_INLINE`, `super::inline`) has its entry made
+/// from the record's own words ([`inline_buffer`],
+/// [`MetalHeap::write_inline_buffer_in_stripe`]).
+///
+/// Such a slot went the way of every other: its view rebuilt from the record (29 words of
+/// shape copied for a placed one), pinned, its description read field by field for the range,
+/// the address words, the stride and the stand-in, each time. With the switch what does not
+/// depend on the address is kept by shape on each thread ([`PlacedBufMeta`]), and nothing is
+/// allocated or pinned (these views hold no resource). The entry, the address words, the
+/// stride and what the slot notes (its wrap, its stand-in, a missed page and its retry) are
+/// the ones [`MetalHeap::write_view_in_stripe`] writes for the same record: `entry`'s
+/// `View::Constant` and `View::Placed` buffer arms, written out. Textures and typed buffers
+/// placed, and records of the view table, go the old way, as do a batch of one slot and
+/// [`MetalHeap::mirror`].
+///
+/// Behind a switch: the two ways are held equal by reading and by the tests of this file
+/// (`a_placed_buffer_shape_makes_what_its_view_makes`), which only run under Wine; a mistake
+/// is a wrong descriptor.
+fn sync_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("METAL_HEAP_INLINE");
+        if on {
+            tracing::info!(
+                "METAL_HEAP_INLINE=1: changed heap slots whose records name a constant or untyped placed \
+                 buffer view whole are made from the record's words"
+            );
+        }
+        on
+    })
+}
+
+/// From macbox 68188b2a: what the entries of the untyped placed buffer views of one shape
+/// (`super::inline::Shape`, `resource[0] == 1`) share, whatever their address: the view's
+/// range in its memory, the stand-in for typed accesses, where the view-address words point
+/// (if they do) and their record count, and the stride table's dword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacedBufMeta {
+    buf_offset: u64,
+    buf_size: u64,
+    stand_in: u64,
+    has_host_range: bool,
+    host_offset: u64,
+    records_word: u32,
+    stride_val: u32,
+}
+
+/// Shapes a thread keeps the [`PlacedBufMeta`] of, a power of two.
+const PLACED_META_CACHE_LEN: usize = 256;
+const _: () = assert!(PLACED_META_CACHE_LEN.is_power_of_two());
+
+/// A place of [`PLACED_META_CACHE`]: a shape's number and its [`PlacedBufMeta`] (`None`: a
+/// texture or a typed buffer, made the old way); none: nothing kept there yet.
+type PlacedMetaKept = Option<(u32, Option<PlacedBufMeta>)>;
+
+thread_local! {
+    /// By shape number modulo [`PLACED_META_CACHE_LEN`]. A shape never changes once it has
+    /// its number, so what is kept stays true.
+    static PLACED_META_CACHE: std::cell::RefCell<Box<[PlacedMetaKept; PLACED_META_CACHE_LEN]>> =
+        std::cell::RefCell::new(Box::new([None; PLACED_META_CACHE_LEN]));
+}
+
+/// The [`PlacedBufMeta`] of `shape`; `None` for a texture's, or a typed buffer's
+/// ([`buffer_view`]'s test: a format, neither raw nor structured), which need a texture or a
+/// texture buffer of their own.
+fn placed_buf_meta_from_shape(shape: super::inline::Shape) -> Option<PlacedBufMeta> {
+    let (unordered, resource, rest) = shape;
+    if resource[0] != 1 {
+        return None;
+    }
+    let desc10: [u32; 10] = rest[..10].try_into().ok()?;
+    let words_at = if unordered { 2 } else { 4 };
+    let typed = desc10[1] == 1 && desc10[0] != 0 && desc10[8] & 1 == 0 && desc10[words_at + 3] == 0;
+    if typed {
+        return None;
+    }
+    let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let (buf_offset, buf_size) = buffer_range(&desc10, unordered, len);
+    // The view at address 0: what `host`'s functions say of it, but for the address, is
+    // what they say of the view at any address.
+    let mut desc16 = [0u32; 16];
+    desc16[..10].copy_from_slice(&desc10);
+    desc16[12..].copy_from_slice(&rest[10..]);
+    let at_zero = View::Placed(unordered, resource, desc16);
+    let (has_host_range, host_offset) = match super::host::buffer_range(&at_zero) {
+        Some((offset, _)) => (true, offset),
+        None => (false, 0),
+    };
+    let records_word = super::host::address_words(Some(&at_zero), crate::shader_cache::descriptor_as_data())[2];
+    let stride_val = super::host::view_stride(&at_zero) | super::host::view_kind(&at_zero);
+    Some(PlacedBufMeta {
+        buf_offset,
+        buf_size,
+        stand_in: stand_in(desc10[0]).unwrap_or(0),
+        has_host_range,
+        host_offset,
+        records_word,
+        stride_val,
+    })
+}
+
+/// [`placed_buf_meta_from_shape`] of shape number `shape_id`, from what this thread keeps
+/// where it does; `None` also for a shape the list does not hold (not kept: it may come).
+#[inline]
+fn placed_buf_meta(shape_id: u32) -> Option<PlacedBufMeta> {
+    let place = shape_id as usize & (PLACED_META_CACHE_LEN - 1);
+    let kept = PLACED_META_CACHE.with(|c| match c.borrow()[place] {
+        Some((of, meta)) if of == shape_id => Some(meta),
+        _ => None,
+    });
+    if let Some(meta) = kept {
+        return meta;
+    }
+    let meta = placed_buf_meta_from_shape(super::inline::shape_by_id(shape_id)?);
+    PLACED_META_CACHE.with(|c| c.borrow_mut()[place] = Some((shape_id, meta)));
+    meta
+}
+
+/// What the entry of a buffer view named whole in its record is made of
+/// ([`sync_inline`]): its title range, the stand-in for typed accesses, whether a slot whose
+/// memory no wrap holds still notes the stand-in as what it takes when its wrap goes (a
+/// placed view's does, a constant view's does not: [`buffer_view`] and [`buffer`]), the
+/// view-address words and the stride table's dword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InlineBuffer {
+    va: u64,
+    size: u64,
+    stand: u64,
+    null_stand: bool,
+    words: [u32; 4],
+    stride: u32,
+}
+
+/// The [`InlineBuffer`] of the record words `i` and `generation`; `None` for a record of
+/// the view table, a placed texture or typed buffer, or a shape not there: made the old way.
+#[inline]
+fn inline_buffer(i: u32, generation: u32) -> Option<InlineBuffer> {
+    if let Some((address, size)) = super::inline::constant_parts(i, generation) {
+        // `buffer`: read as a raw buffer, with no address words (`host::address_words`
+        // and `host::view_stride` of a `View::Constant`).
+        return Some(InlineBuffer {
+            va: address,
+            size: u64::from(size),
+            stand: stand_in(0).unwrap_or(0),
+            null_stand: false,
+            words: [0; 4],
+            stride: 4,
+        });
+    }
+    let (shape_id, address) = super::inline::placed_parts(i, generation)?;
+    let meta = placed_buf_meta(shape_id)?;
+    Some(placed_buffer(&meta, address))
+}
+
+/// The [`InlineBuffer`] of the placed buffer view of `meta`'s shape at `address`.
+fn placed_buffer(meta: &PlacedBufMeta, address: u64) -> InlineBuffer {
+    let words = if meta.has_host_range {
+        let at = address.wrapping_add(meta.host_offset);
+        [at as u32, (at >> 32) as u32 & 0xFFFF, meta.records_word, 0]
+    } else {
+        [0, 0, meta.records_word, 0]
+    };
+    InlineBuffer {
+        va: address.wrapping_add(meta.buf_offset),
+        size: meta.buf_size,
+        stand: meta.stand_in,
+        null_stand: true,
+        words,
+        stride: meta.stride_val,
+    }
+}
+
+/// What a slot hands back to be dropped after the locks ([`MetalHeap::sync_changed`]): the
+/// view it was made from if that holds a resource, and the textures it held before.
+type Dropped = (
+    Option<super::ViewPin>,
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+    Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+);
+
+/// mac: the lists a batch of changed slots fills ([`MetalHeap::sync_changed`]), kept by each
+/// thread from one batch to its next, empty in between.
+///
+/// A draw's changed slots are a batch (`Recording::arguments_into`), a few slots each, and
+/// every batch made these lists anew and freed them: five recording threads at once, in a
+/// heap whose lock under Wine wakes the next thread through the kernel (the profile of
+/// 1 December: the wakes from `RtlAllocateHeap` and `RtlFreeHeap` under `sync_changed`, the
+/// `memcpy` of `drops` growing). The lists hold nothing between batches, only their memory;
+/// a list that grew past [`BatchLists::MOST`] entries is not kept.
+#[derive(Default)]
+struct BatchLists {
+    drops: Vec<Dropped>,
+    noted: Vec<(u64, u32)>,
+    stripe_live: Vec<(u32, u64)>,
+    batch_keys: Vec<(u32, u32)>,
+    pins: Vec<Option<super::ViewPin>>,
+}
+
+impl BatchLists {
+    /// The longest list kept (of `pins`, 600 KiB).
+    const MOST: usize = 4096;
+
+    /// Whether the lists are worth keeping: none of them grew past [`Self::MOST`].
+    fn kept(&self) -> bool {
+        self.drops.capacity() <= Self::MOST
+            && self.noted.capacity() <= Self::MOST
+            && self.stripe_live.capacity() <= Self::MOST
+            && self.batch_keys.capacity() <= Self::MOST
+            && self.pins.capacity() <= Self::MOST
+    }
+}
+
+thread_local! {
+    /// This thread's [`BatchLists`], while no batch of its own has them.
+    static BATCH_LISTS: std::cell::Cell<Option<Box<BatchLists>>> = const { std::cell::Cell::new(None) };
 }
 
 /// A title heap's Metal twin.
@@ -187,16 +462,16 @@ impl MetalHeap {
             slot_wraps,
             slot_nulls,
             chunk_seen,
-            slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
+            slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::default())).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
             memory: None,
             strides: None,
-            depth_slots: RwLock::new(HashMap::new()),
+            depth_slots: RwLock::new(HashMap::default()),
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            texback_slots: RwLock::new(HashMap::new()),
+            texback_slots: RwLock::new(HashMap::default()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
         if !sampler {
@@ -228,7 +503,7 @@ impl MetalHeap {
         let heap = Arc::new(heap);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(HashMap::default)
             .insert(Arc::as_ptr(&heap) as usize, Arc::downgrade(&heap));
         Some(heap)
     }
@@ -391,26 +666,115 @@ impl MetalHeap {
     /// in ascending order), fast-skipping unchanged/clean-null slots inline and
     /// hoisting `BUILDING.read()`, `WrapCacheGuard`, per-stripe locks, `VIEWS.read()`,
     /// and sharded `USES` updates across all ranges.
-    pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
+    ///
+    /// mac: in two halves, the look ([`MetalHeap::look_ranges`]) and the making
+    /// ([`MetalHeap::make_changed`]), each counted for [`log_sync`]. The slots found changed.
+    pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> usize {
         let mut changed = Vec::new();
+        self.look_ranges(ranges, start, step, &mut changed);
+        self.make_changed(&changed);
+        changed.len()
+    }
+
+    /// The look of [`MetalHeap::sync_ranges`]: the slots of `ranges` whose records are not the
+    /// ones they were made from, added to `changed` as `(slot, its record's address)`, in order.
+    pub(crate) fn look_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64, changed: &mut Vec<(u32, u64)>) {
+        let looking = sync_clock();
+        let before = changed.len();
+        let mut looked = 0u64;
+        let step_u = step as usize;
         for &(first, last) in ranges {
             let end = last.min(self.count);
-            for idx in first..end {
-                let handle = start + u64::from(idx) * step;
-                // SAFETY: caller verified the region containing `handle` is mapped.
-                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                let key = u64::from(generation) << 32 | u64::from(i);
-                let cur = self.keys[idx as usize].load(Ordering::Acquire);
-                if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
-                    continue;
+            if first >= end {
+                continue;
+            }
+            looked += u64::from(end - first);
+            let keys = &self.keys[first as usize..end as usize];
+            let mut ptr = (start + u64::from(first) * step) as *const u8;
+            for (off, slot_key) in keys.iter().enumerate() {
+                // From macbox 68188b2a: the record in one load of sixteen bytes (it was the
+                // tag, then the entry and generation of a view record: a branch a slot).
+                // SAFETY: caller verified the region containing `[first, end)` is mapped,
+                // and every descriptor slot is at least 16 bytes (tag at +0, [i, gen] at
+                // +4..+12; slots are 16 or 32 bytes apart). Little-endian: the tag is the low
+                // dword, and bits 32 to 95 are `u64::from(gen) << 32 | u64::from(i)`.
+                let raw = unsafe { ptr.cast::<u128>().read_unaligned() };
+                let expected = if raw as u32 == VIEW_TAG { (raw >> 32) as u64 } else { 0 };
+                if slot_key.load(Ordering::Relaxed) != expected {
+                    changed.push((first + off as u32, ptr as u64));
                 }
-                changed.push((idx, handle));
+                // The next slot. (macbox 25076a81 has `ptr.add` here; `wrapping_add` asks for
+                // no promise about the address one step past the last slot, which is not read.)
+                ptr = ptr.wrapping_add(step_u);
             }
         }
+        sync_meter(LOOKED, looked);
+        sync_meter(CHANGED, (changed.len() - before) as u64);
+        sync_clocked(LOOK_NS, looking);
+    }
+
+    /// The making of [`MetalHeap::sync_ranges`]: the slots a look found changed, each read
+    /// again under its lock.
+    pub(crate) fn make_changed(&self, changed: &[(u32, u64)]) {
         if changed.is_empty() {
             return;
         }
-        self.sync_changed(&changed);
+        let making = sync_clock();
+        self.sync_changed(changed);
+        sync_clocked(MAKE_NS, making);
+    }
+
+    /// From macbox 68188b2a (its `sync_ranges_parallel`; `METAL_HEAP_STRIPES=1`,
+    /// [`SyncShares::Stripes`]): [`MetalHeap::sync_ranges`] of `slots_n` slots in `ranges`,
+    /// with the work shared out by what there is to make, not by the ranges.
+    ///
+    /// The look is the calling thread's (the workers' from [`STRIPED_LOOK_SLOTS`] slots in
+    /// eight ranges or more, their finds joined in the ranges' order). What it found changed
+    /// is made here, or, from 256 changed slots, on up to six workers in shares of about as
+    /// many slots each, cut where the slots' stripe changes ([`stripe_shares`]): two workers
+    /// then wait for one stripe's lock only where the ranges were not in rising order. Each
+    /// slot is read again under its lock by whichever thread makes it, as before. The slots
+    /// found changed.
+    pub(crate) fn sync_ranges_striped(&self, ranges: &[(u32, u32)], slots_n: u64, start: u64, step: u64) -> usize {
+        use rayon::prelude::*;
+        if ranges.is_empty() {
+            return 0;
+        }
+        let workers = rayon::current_num_threads().clamp(1, 6);
+        let mut wide = false;
+        let mut changed: Vec<(u32, u64)> = Vec::new();
+        if slots_n >= STRIPED_LOOK_SLOTS && ranges.len() >= 8 {
+            let parts: Vec<Vec<(u32, u64)>> = ranges
+                .par_chunks(ranges.len().div_ceil(workers))
+                .map(|share| {
+                    let mut part = Vec::new();
+                    self.look_ranges(share, start, step, &mut part);
+                    part
+                })
+                .collect();
+            changed.reserve(parts.iter().map(Vec::len).sum());
+            for part in parts {
+                changed.extend(part);
+            }
+            wide = true;
+        } else {
+            self.look_ranges(ranges, start, step, &mut changed);
+        }
+        if changed.len() >= 256 {
+            let shares = stripe_shares(&changed, workers);
+            if shares.len() >= 2 {
+                wide = true;
+                shares.par_iter().for_each(|share| self.make_changed(share));
+            } else {
+                self.make_changed(&changed);
+            }
+        } else {
+            self.make_changed(&changed);
+        }
+        if wide {
+            sync_meter(WIDE, 1);
+        }
+        changed.len()
     }
 
     fn sync_changed(&self, changed: &[(u32, u64)]) {
@@ -432,8 +796,8 @@ impl MetalHeap {
                     drop_item = self.clear_in_stripe(&mut stripe, idx);
                     None
                 } else {
-                    let view = view_at(i, generation);
-                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view);
+                    let mut view = view_at(i, generation);
+                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, &mut view, None);
                     drop_item = d;
                     n
                 };
@@ -445,13 +809,34 @@ impl MetalHeap {
             drop(drop_item);
             return;
         }
-        let mut drops = Vec::new();
+        // mac: the batch's lists are the thread's own, kept from batch to batch ([`BatchLists`]).
+        let mut lists = BATCH_LISTS.take().unwrap_or_default();
+        let BatchLists { drops, noted, stripe_live, batch_keys, pins } = &mut *lists;
+        // mac (`METAL_HEAP_MEMO`): the entries this batch made, by record (not for a
+        // few slots: the places cost more to set up than they save); empty without the
+        // switch. Those entries, and the ones that lost their place, are dropped after the
+        // locks, as `drops` is: they hold textures.
+        let memo_on = changed.len() >= 64 && sync_memo();
+        let mut memo: Vec<Option<(u64, Made)>> = Vec::new();
+        let mut memo_out: Vec<(u64, Made)> = Vec::new();
+        if memo_on {
+            memo.resize_with(MEMO, || None);
+        }
+        let mut memo_hits = 0u64;
+        // mac (`METAL_HEAP_INLINE`, from macbox 68188b2a): buffer views named whole
+        // in their records are made from the record's words (not in a sampler heap, where
+        // such a record is made as a buffer all the same: the old way).
+        let inline_on = !self.sampler && sync_inline();
+        // Counted for the meter's line: the changed slots whose records name a view whole,
+        // and those of them made from the record's words.
+        let (mut inline_kind, mut inline_made) = (0u64, 0u64);
         {
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-            let mut noted: Vec<(u64, u32)> = Vec::new();
-            let mut stripe_live: Vec<(u32, u64)> = Vec::new();
-            let mut batch_keys: Vec<(u32, u32)> = Vec::new();
+            // For the retry of a slot whose memory was missing: a wrap that arrived since
+            // here is seen (`write_view_in_stripe` takes the count before each entry it
+            // makes, later than this).
+            let epoch_before = crate::metal::memory::wrap_epoch();
             let mut pos = 0usize;
             while pos < changed.len() {
                 let sid = (changed[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
@@ -475,15 +860,50 @@ impl MetalHeap {
                         if let Some(d) = self.clear_in_stripe(&mut stripe, idx) {
                             drops.push(d);
                         }
+                    } else if let Some(buffer) = inline_on.then(|| inline_buffer(i, generation)).flatten() {
+                        inline_kind += 1;
+                        inline_made += 1;
+                        let (drop_item, use_item) =
+                            self.write_inline_buffer_in_stripe(&mut stripe, idx, key, buffer, epoch_before);
+                        if let Some(d) = drop_item {
+                            drops.push(d);
+                        }
+                        if let Some(u) = use_item {
+                            noted.push(u);
+                        }
                     } else {
+                        inline_kind += u64::from(super::inline::kind(generation) != 0);
                         stripe_live.push((idx, key));
                         batch_keys.push((i, generation));
                     }
                 }
                 if !batch_keys.is_empty() {
-                    let pins = super::views_at_batch(&batch_keys);
-                    for ((idx, key), pin) in stripe_live.iter().copied().zip(pins) {
-                        let (drop_item, use_item) = self.write_view_in_stripe(&mut stripe, idx, key, pin);
+                    super::views_at_batch(batch_keys, pins);
+                    for ((idx, key), pin) in stripe_live.iter().copied().zip(pins.iter_mut()) {
+                        let made = match &*pin {
+                            Some(view) if memo_on => {
+                                let at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - MEMO.trailing_zeros())) as usize;
+                                let kept = match &memo[at] {
+                                    Some((of, made)) if *of == key => Some(made.clone()),
+                                    _ => None,
+                                };
+                                Some(match kept {
+                                    Some(made) => {
+                                        memo_hits += 1;
+                                        made
+                                    }
+                                    None => {
+                                        let made = self.make(Some(&**view));
+                                        if let Some(out) = memo[at].replace((key, made.clone())) {
+                                            memo_out.push(out);
+                                        }
+                                        made
+                                    }
+                                })
+                            }
+                            _ => None,
+                        };
+                        let (drop_item, use_item) = self.write_view_in_stripe(&mut stripe, idx, key, pin, made);
                         if let Some(d) = drop_item {
                             drops.push(d);
                         }
@@ -491,14 +911,55 @@ impl MetalHeap {
                             noted.push(u);
                         }
                     }
+                    // What is left of them holds no resource: `write_view_in_stripe` took
+                    // the ones that do (into `drops`, for after the locks).
+                    pins.clear();
                 }
                 pos = end_pos;
             }
             if !noted.is_empty() {
-                self.note_uses_batch(&mut noted);
+                self.note_uses_batch(noted);
+                noted.clear();
             }
         }
-        drop(drops);
+        // As `drop(drops)` was: here, after the locks, in order.
+        drops.clear();
+        stripe_live.clear();
+        batch_keys.clear();
+        if lists.kept() {
+            BATCH_LISTS.set(Some(lists));
+        }
+        drop(memo);
+        drop(memo_out);
+        if memo_hits != 0 {
+            sync_meter(MEMO_HITS, memo_hits);
+        }
+        if inline_kind != 0 {
+            sync_meter(INLINE_KIND, inline_kind);
+            sync_meter(INLINE_MADE, inline_made);
+        }
+    }
+
+    /// mac: what slot entries of `view` are made of ([`Made`]; none: an unwritten slot's).
+    /// Nothing of a slot is read or written here.
+    fn make(&self, view: Option<&View>) -> Made {
+        let mut meta = SlotMeta::default();
+        let epoch = crate::metal::memory::wrap_epoch();
+        let entry = match view {
+            Some(v) => entry(v, self.sampler, &mut meta),
+            None => unwritten(self.sampler),
+        };
+        let words = if self.memory.is_some() {
+            super::host::address_words(view, crate::shader_cache::descriptor_as_data())
+        } else {
+            [0; 4]
+        };
+        let stride = if self.strides.is_some() {
+            view.map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
+        } else {
+            0
+        };
+        Made { entry, meta, words, stride, epoch }
     }
 
     #[inline]
@@ -567,21 +1028,110 @@ impl MetalHeap {
         }
         if let Some(strides) = &self.strides {
             // SAFETY: the stride table holds a dword per slot.
-            unsafe { strides.at.cast::<u32>().add(idx_u).write_volatile(0) };
+            unsafe { strides.at.cast::<u32>().add(idx_u).write(0) };
         }
         self.keys[idx_u].store(0, Ordering::Release);
         (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
     }
 
+    /// From macbox 68188b2a (`METAL_HEAP_INLINE`): writes the entry of `buffer`, the
+    /// buffer view the record `key` names whole, into slot `index` while holding
+    /// `BUILDING.read()` and its stripe lock, as [`MetalHeap::write_view_in_stripe`] does for
+    /// the view built from that record: `entry`'s `View::Constant` arm ([`buffer`]) and the
+    /// buffer arm of `View::Placed` ([`buffer_view`], not typed), with what follows them
+    /// there. `epoch_before`: the wrap epoch from before the batch.
+    fn write_inline_buffer_in_stripe(
+        &self,
+        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        buffer: InlineBuffer,
+        epoch_before: u64,
+    ) -> (Option<Dropped>, Option<(u64, u32)>) {
+        let idx_u = index as usize;
+        let bit = 1u64 << (idx_u & 63);
+        let InlineBuffer { va, size, stand, null_stand, words, stride } = buffer;
+        // Shaders may reach it at computed addresses too (`crate::metal::pages`).
+        pages::name_holding(va, size);
+        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate(va, size) {
+            Some(p) => (
+                Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
+                p.wrap_id,
+                stand,
+                0u64,
+            ),
+            None => (Entry { gpu: 0, view: stand, metadata: 0 }, 0u64, if null_stand { stand } else { 0 }, va),
+        };
+        // The slot views no texture now: what it held goes, as where a view with none is
+        // written over one with one.
+        let mut old_tex = None;
+        let mut old_depth = None;
+        if (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            old_tex = stripe.remove(&index);
+            if let Some(old) = &old_tex {
+                crate::metal::texture::remove_slot(old);
+            }
+        }
+        if (self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            old_depth = self.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+            self.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        }
+        if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
+            self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        }
+        self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
+        self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        let chunk = index >> WRAP_CHUNK_SHIFT;
+        let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
+        // SAFETY: inside our entries.
+        unsafe { write_entry(self.entries.add(idx_u), entry) };
+        if let Some((_, addresses, _)) = &self.memory {
+            // SAFETY: the view addresses hold 16 bytes per slot.
+            unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
+        }
+        if let Some(strides) = &self.strides {
+            // SAFETY: the stride table holds a dword per slot.
+            unsafe { strides.at.cast::<u32>().add(idx_u).write(stride) };
+        }
+        if missed_va != 0 {
+            let heap_addr = self as *const MetalHeap as usize;
+            let page = missed_va >> 16;
+            let retry_now = {
+                note_missed_slot(page, heap_addr, index);
+                crate::metal::memory::wrap_epoch() != epoch_before
+                    && crate::metal::memory::translate(missed_va, 1).is_some()
+            };
+            if retry_now {
+                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            } else {
+                self.keys[idx_u].store(key, Ordering::Release);
+            }
+        } else {
+            self.keys[idx_u].store(key, Ordering::Release);
+        }
+        ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), wrap_noted)
+    }
+
     /// Writes resolved `view` for `key` into slot `index` while holding
-    /// `BUILDING.read()` and its stripe lock.
+    /// `BUILDING.read()` and its stripe lock. mac: `made` is what [`MetalHeap::make`] gave
+    /// for this view earlier under the same hold (`METAL_HEAP_MEMO`); none: made here.
+    ///
+    /// mac: `view` is the caller's, taken out of it only where it is handed back to be
+    /// dropped after the locks (it holds a resource). It was passed, moved into the result
+    /// and moved again by value, 144 bytes a time through `memcpy`, for every slot; what is
+    /// left in the caller's holds no resource, and dropping it does nothing.
     #[allow(clippy::type_complexity)]
     fn write_view_in_stripe(
         &self,
         stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
         key: u64,
-        view: Option<super::ViewPin>,
+        view: &mut Option<super::ViewPin>,
+        made: Option<Made>,
     ) -> (
         Option<(
             Option<super::ViewPin>,
@@ -595,27 +1145,13 @@ impl MetalHeap {
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
-        let mut meta = SlotMeta::default();
-        let epoch_before = crate::metal::memory::wrap_epoch();
-        let entry = match view.as_deref() {
-            Some(v) => entry(v, self.sampler, &mut meta),
-            None => unwritten(self.sampler),
-        };
+        let Made { entry, meta, words, stride: stride_val, epoch: epoch_before } =
+            made.unwrap_or_else(|| self.make(view.as_deref()));
         let new_tex = meta.texture;
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
-        let words = if self.memory.is_some() {
-            super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
-        } else {
-            [0; 4]
-        };
-        let stride_val = if self.strides.is_some() {
-            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
-        } else {
-            0
-        };
         let has_view = view.is_some();
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
@@ -667,7 +1203,7 @@ impl MetalHeap {
         }
         if let Some(strides) = &self.strides {
             // SAFETY: the stride table holds a dword per slot.
-            unsafe { strides.at.cast::<u32>().add(idx_u).write_volatile(stride_val) };
+            unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
         if meta.missed_va != 0 {
             let heap_addr = self as *const MetalHeap as usize;
@@ -687,11 +1223,11 @@ impl MetalHeap {
         } else {
             self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
         }
-        let drop_item = (defer_view || old_tex.is_some() || old_depth.is_some()).then_some((
-            if defer_view { view } else { None },
-            old_tex,
-            old_depth,
-        ));
+        let drop_item = if defer_view || old_tex.is_some() || old_depth.is_some() {
+            Some((if defer_view { view.take() } else { None }, old_tex, old_depth))
+        } else {
+            None
+        };
         (drop_item, wrap_noted)
     }
 
@@ -721,8 +1257,8 @@ impl MetalHeap {
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else {
-                let view = view_at(i, generation);
-                self.write_view_in_stripe(&mut stripe, index, key, view)
+                let mut view = view_at(i, generation);
+                self.write_view_in_stripe(&mut stripe, index, key, &mut view, None)
             };
             drop(stripe);
             if let Some((wrap, chunk)) = noted {
@@ -740,7 +1276,7 @@ impl MetalHeap {
         let me = self as *const MetalHeap as usize;
         {
             let mut uses = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
-            uses.get_or_insert_with(HashMap::new).entry(wrap_id).or_default().insert((me, chunk));
+            uses.get_or_insert_with(HashMap::default).entry(wrap_id).or_default().insert((me, chunk));
         }
         self.chunk_mark_wrap(chunk, wrap_id);
     }
@@ -764,7 +1300,7 @@ impl MetalHeap {
             }
             {
                 let mut uses = USES[shard].lock().unwrap_or_else(|e| e.into_inner());
-                let map = uses.get_or_insert_with(HashMap::new);
+                let map = uses.get_or_insert_with(HashMap::default);
                 let mut prev = (0u64, u32::MAX);
                 for &(wrap_id, chunk) in &items[i..j] {
                     if (wrap_id, chunk) == prev {
@@ -787,6 +1323,270 @@ impl MetalHeap {
     }
 }
 
+/// mac: how a Metal heap sync shares its slots out to worker threads
+/// (`METAL_HEAP_STRIPES`, [`sync_shares`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncShares {
+    /// As before: the ranges in up to six shares by their number, each looked at and made
+    /// on a worker, from 4,096 told slots or 8,192 slots of written pages (those cut into
+    /// ranges of 2,048 slots) in four ranges or more.
+    Runs,
+    /// From macbox 60c3ac4c (`=chunks`): as [`SyncShares::Runs`], but the written pages cut
+    /// into ranges of 512 slots and handed to workers from 2,048 slots; told slots as before.
+    Chunks,
+    /// From macbox 68188b2a (`=1`): [`MetalHeap::sync_ranges_striped`], for told slots and
+    /// written pages alike (the written pages cut into ranges of 512 slots).
+    Stripes,
+}
+
+impl SyncShares {
+    /// For a heap's written pages: the slots a range of them holds at most, and the slots
+    /// from which [`SyncShares::Runs`] and [`SyncShares::Chunks`] hand the ranges to workers.
+    pub(crate) fn written(self) -> (u32, u64) {
+        match self {
+            SyncShares::Runs => (2048, 8192),
+            SyncShares::Chunks | SyncShares::Stripes => (512, 2048),
+        }
+    }
+}
+
+/// Slots from which [`MetalHeap::sync_ranges_striped`] has the workers look (in eight
+/// ranges or more): below that the look is the calling thread's.
+const STRIPED_LOOK_SLOTS: u64 = 32_768;
+
+/// `METAL_HEAP_STRIPES`, read once: unset, empty, `0` or `off`, as before
+/// ([`SyncShares::Runs`]); `chunks`, [`SyncShares::Chunks`]; anything else,
+/// [`SyncShares::Stripes`].
+///
+/// The slots looked at and the entries made are the same in every form: each changed slot
+/// is made from its record under its stripe's lock, on whichever thread. What changes is
+/// which threads do it and in what order. Off by default: a sync that goes to rayon's
+/// workers wakes them and sleeps until they are done, which under Wine costs the calling
+/// thread tens of microseconds or more whatever the work, and `METAL_HEAP_PAR`
+/// (2 December, removed), which made the changed slots on workers in equal shares, showed no
+/// gain here.
+pub(crate) fn sync_shares() -> SyncShares {
+    static MODE: std::sync::OnceLock<SyncShares> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = sync_shares_of(std::env::var("METAL_HEAP_STRIPES").ok().as_deref());
+        if mode != SyncShares::Runs {
+            tracing::info!(
+                ?mode,
+                "METAL_HEAP_STRIPES: how a Metal heap sync shares its slots out to worker threads \
+                 (unset: by ranges, from 4096 told slots)"
+            );
+        }
+        mode
+    })
+}
+
+/// [`sync_shares`]'s rule.
+fn sync_shares_of(value: Option<&str>) -> SyncShares {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "off") => SyncShares::Runs,
+        Some("chunks") => SyncShares::Chunks,
+        Some(_) => SyncShares::Stripes,
+    }
+}
+
+/// The shares [`MetalHeap::sync_ranges_striped`] hands to `workers` threads: `changed` cut
+/// after every `changed.len() / workers` slots or so (64 at least), each cut moved on to
+/// where the stripe of the slots changes (256 slots in a row share a lock,
+/// [`SLOT_LOCKS`]), so that no stripe of slots in rising order is in two shares.
+fn stripe_shares(changed: &[(u32, u64)], workers: usize) -> Vec<&[(u32, u64)]> {
+    let target = changed.len().div_ceil(workers.max(1)).max(64);
+    let mut shares = Vec::with_capacity(workers);
+    let mut pos = 0usize;
+    while pos < changed.len() {
+        let mut end = (pos + target).min(changed.len());
+        if end < changed.len() {
+            let stripe = changed[end - 1].0 >> 8;
+            while end < changed.len() && changed[end].0 >> 8 == stripe {
+                end += 1;
+            }
+        }
+        shares.push(&changed[pos..end]);
+        pos = end;
+    }
+    shares
+}
+
+/// mac: the Metal path's heap syncs since the last frame line ([`log_sync`]), log only. The
+/// counts are always kept (a relaxed add each); the times only with `METAL_TIMELINE`
+/// ([`sync_clock`]), whose `x_heaps_us` marks they split.
+static SYNC_METER: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Heap syncs that had slots to look at.
+pub(crate) const SYNCS: usize = 0;
+/// Of them, handed to worker threads.
+pub(crate) const WIDE: usize = 1;
+/// Slots looked at, and slots found changed.
+const LOOKED: usize = 2;
+const CHANGED: usize = 3;
+/// Questions about a region of title memory ([`sync_region`]).
+const REGIONS: usize = 4;
+const REGION_NS: usize = 5;
+/// Taking the told slots (`super::reports::take`), or the written pages of a heap whose
+/// slots are not told (the write watch's `take`).
+pub(crate) const TAKE_NS: usize = 6;
+/// The looks and the makings, summed over the threads that ran them.
+const LOOK_NS: usize = 7;
+const MAKE_NS: usize = 8;
+/// The calling thread's time in a heap's sync, all of it.
+pub(crate) const WALL_NS: usize = 9;
+/// Changed slots that took an entry made earlier in their batch (`METAL_HEAP_MEMO`).
+const MEMO_HITS: usize = 10;
+/// The calling thread's time making again the slots whose wrap had gone
+/// ([`MetalHeap::sync_forgotten`]; macbox 60c3ac4c's `forgot`).
+pub(crate) const FORGOT_NS: usize = 11;
+/// Questions about title memory that the wraps or a direct reservation answered
+/// (`METAL_HEAP_REGION_WRAPS`), their time in `REGION_NS` with the others'.
+const REGION_WRAPS: usize = 12;
+/// Changed slots, in batches of two or more, whose records name a view whole
+/// (`super::inline`), and those of them made from the record's words
+/// (`METAL_HEAP_INLINE`).
+const INLINE_KIND: usize = 13;
+const INLINE_MADE: usize = 14;
+
+pub(crate) fn sync_meter(at: usize, n: u64) {
+    SYNC_METER[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Now, where the heap syncs' steps are timed (`METAL_TIMELINE`); else none, and
+/// nothing is timed.
+pub(crate) fn sync_clock() -> Option<std::time::Instant> {
+    crate::timeline::on().then(std::time::Instant::now)
+}
+
+/// The time since `since` ([`sync_clock`]) added to the meter's `at`.
+pub(crate) fn sync_clocked(at: usize, since: Option<std::time::Instant>) {
+    if let Some(since) = since {
+        sync_meter(at, since.elapsed().as_nanos() as u64);
+    }
+}
+
+/// [`crate::host::source_region`] for a heap sync: the end and readability of the region of
+/// title memory holding `at`, counted (under Wine the question walks the region's pages to
+/// its end with the lock every page fault takes).
+pub(crate) fn sync_region(at: usize) -> (usize, bool) {
+    let asking = sync_clock();
+    let found = crate::host::source_region(at);
+    sync_meter(REGIONS, 1);
+    sync_clocked(REGION_NS, asking);
+    found
+}
+
+/// mac: `METAL_HEAP_REGION_WRAPS=1` (off by default; from macbox 60c3ac4c), read
+/// once: a heap sync asks the runtime's own tables whether the title memory holding a heap's
+/// slots can be read, before it asks `VirtualQuery` ([`sync_region`]): a heap that lies whole
+/// in a direct-mapped Metal reservation is read with no question ([`sync_heap_direct`]), and
+/// memory the wraps hold as far as the sync needs it is taken as readable
+/// ([`sync_region_of`]).
+///
+/// Why: the write watch gives the 64 KiB pages of title memory different protections as the
+/// title writes them, and `VirtualQuery` answers for one run of pages of one protection, so
+/// a sync over written pages asked once a page, each question a walk under the lock every
+/// page fault takes. The slots looked at are the ones looked at before, and those a region's
+/// end cut off besides (a slot that straddled two regions was passed by).
+///
+/// Behind a switch: where a wrap is over memory that cannot be read, the sync faults. The
+/// tables say so only by what this file and `watch` keep to (a wrap is over committed
+/// memory, the watch guards with read-only, a wrap goes before its memory does); nothing
+/// has run it in the game.
+pub(crate) fn sync_region_wraps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("METAL_HEAP_REGION_WRAPS");
+        if on {
+            tracing::info!(
+                "METAL_HEAP_REGION_WRAPS=1: a Metal heap sync asks the wraps and the direct reservations \
+                 whether a heap's memory can be read, before VirtualQuery"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a heap sync may read all of the heap at `start`, `bytes` long, with no question
+/// ([`sync_region_wraps`]): it lies whole in one direct-mapped Metal reservation, which is
+/// committed read-write from its start to its release, pages no view is mapped at reading as
+/// zeros (`gdkrt-hle`'s `xmem`).
+///
+/// macbox holds the reservations' lock shared while it reads (`with_metal_physical_read`,
+/// so a release waits for the sync). Here the test alone: between a region question and the
+/// read nothing held the memory either.
+pub(crate) fn sync_heap_direct(start: u64, bytes: u64) -> bool {
+    if !sync_region_wraps() {
+        return false;
+    }
+    let asking = sync_clock();
+    let direct = crate::watch::in_metal_physical_reservation(start as usize, bytes as usize);
+    if direct {
+        sync_meter(REGION_WRAPS, 1);
+    }
+    sync_clocked(REGION_NS, asking);
+    direct
+}
+
+/// [`sync_region`] for a sync that reads `[at, upto)` next: with `wraps`
+/// ([`sync_region_wraps`]), where the wraps hold all of it, the end of what they hold from
+/// `at` on, readable, with no `VirtualQuery`; else [`sync_region`]'s answer, as before (so a
+/// range the wraps hold only a part of is cut where it was cut before).
+pub(crate) fn sync_region_of(at: usize, upto: usize, wraps: bool) -> (usize, bool) {
+    if wraps && upto > at {
+        let asking = sync_clock();
+        if let Some(end) = crate::metal::memory::wrapped_run_end(at, upto).filter(|&end| end >= upto) {
+            sync_meter(REGION_WRAPS, 1);
+            sync_clocked(REGION_NS, asking);
+            return (end, true);
+        }
+    }
+    sync_region(at)
+}
+
+/// With the frame line (`frames` since the last one) and `METAL_TIMELINE`: what the
+/// Metal path's heap syncs looked at and made, and where their time went. Log only.
+///
+/// The line ends with the segments the submissions handed on, how many of them had their
+/// title addresses resolved again, and the time of deciding that and resolving them
+/// (`crate::metal::queue::take_resolves`; macbox 60c3ac4c's `resolve`): the other step of a
+/// submission whose cost the wraps decide.
+pub(crate) fn log_sync(frames: f64) {
+    let n: [f64; 15] = std::array::from_fn(|i| SYNC_METER[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [segments, resolved, resolve_ns] = crate::metal::queue::take_resolves().map(|count| count as f64 / frames);
+    if !crate::timeline::on() || n[SYNCS] <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "metal heap syncs (timed with METAL_TIMELINE): {:.1}/frame had slots to look at, {:.1} of them \
+         on worker threads; {:.0} slots/frame looked at, {:.0} of them changed and made again ({:.0} with an \
+         entry kept from the same batch, METAL_HEAP_MEMO; {:.0} whose records name a view whole, \
+         {:.0} of those made from the record's words, METAL_HEAP_INLINE); {:.2} ms/frame of \
+         the calling thread in all: {:.2} ms taking the told slots or written pages, {:.1} region questions \
+         and {:.1} answered by the wraps (METAL_HEAP_REGION_WRAPS) in {:.2} ms, {:.2} ms making \
+         forgotten slots again; summed over the threads that ran them, the looks \
+         {:.2} ms and the makings {:.2} ms; segments: {:.1}/frame submitted with commands, {:.1} of them \
+         resolved again, {:.2} ms deciding that and resolving them",
+        n[SYNCS],
+        n[WIDE],
+        n[LOOKED],
+        n[CHANGED],
+        n[MEMO_HITS],
+        n[INLINE_KIND],
+        n[INLINE_MADE],
+        n[WALL_NS] / 1e6,
+        n[TAKE_NS] / 1e6,
+        n[REGIONS],
+        n[REGION_WRAPS],
+        n[REGION_NS] / 1e6,
+        n[FORGOT_NS] / 1e6,
+        n[LOOK_NS] / 1e6,
+        n[MAKE_NS] / 1e6,
+        segments,
+        resolved,
+        resolve_ns / 1e6,
+    );
+}
+
 /// A view heap twin of our own with no title slots, for draws and
 /// dispatches that bind none (title memory through its page table only).
 pub(crate) fn own() -> Option<&'static MetalHeap> {
@@ -801,7 +1601,7 @@ static LIVE: Mutex<Option<HashMap<usize, Weak<MetalHeap>>>> = Mutex::new(None);
 /// contain slots made from that wrap (`forget_uses` scans each chunk's
 /// `slot_wraps` under `BUILDING.write()`).
 const USE_SHARDS: usize = 64;
-type UseMap = HashMap<u64, std::collections::HashSet<(usize, u32)>>;
+type UseMap = HashMap<u64, crate::fast_hash::FastSet<(usize, u32)>>;
 static USES: [Mutex<Option<UseMap>>; USE_SHARDS] = [const { Mutex::new(None) }; USE_SHARDS];
 
 #[inline]
@@ -816,6 +1616,39 @@ static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) fn forgotten() -> u64 {
     FORGOTTEN.load(Ordering::Relaxed)
+}
+
+/// From macbox 7a267fdc: whether any live descriptor-heap slot currently references
+/// `wrap_id`. Caller must hold `crate::metal::memory::BUILDING.write()` so no concurrent
+/// `sync_ranges` / `mirror` can install a new reference while checking.
+pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
+    let chunks: Vec<(usize, u32)> = {
+        let guard = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = guard.as_ref().and_then(|u| u.get(&wrap_id)) else {
+            return false;
+        };
+        list.iter().copied().collect()
+    };
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    for (heap, chunk) in chunks {
+        let Some(h) = heaps.get(&heap) else {
+            continue;
+        };
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+        for slot in first..last {
+            if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id {
+                return true;
+            }
+        }
+    }
+    if let Some(map) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&wrap_id);
+    }
+    false
 }
 
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
@@ -851,6 +1684,12 @@ fn forget_uses(wrap_id: u64) {
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            // From macbox 7a267fdc (there always; here with the span switches, which make
+            // spans go while the wraps under them stay): made again at the next sync, not
+            // only once a new wrap has arrived.
+            if crate::metal::memory::span_switches() {
+                h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            }
         }
     }
 }
@@ -862,7 +1701,7 @@ static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 fn note_missed_slot(page: u64, heap: usize, slot: u32) {
     let mut map = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = map.get_or_insert_with(HashMap::new).entry(page).or_default();
+    let list = map.get_or_insert_with(HashMap::default).entry(page).or_default();
     if !list.contains(&(heap, slot)) {
         list.push((heap, slot));
         MISSED_WAITS_COUNT.fetch_add(1, Ordering::Release);
@@ -903,7 +1742,7 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
-    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::default();
     for (heap, slot) in woken {
         by_heap.entry(heap).or_default().push(slot);
     }
@@ -1120,7 +1959,7 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
         }
     }
     let mut made = MADE_NULLS.lock().unwrap_or_else(|e| e.into_inner());
-    let made = made.get_or_insert_with(HashMap::new);
+    let made = made.get_or_insert_with(HashMap::default);
     if let Some(&id) = made.get(&(kind, format)) {
         if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
             cell.store(id, Ordering::Release);
@@ -1568,7 +2407,7 @@ fn shadow_typed_view(
         return Err(4);
     };
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
+    let entry = guard.get_or_insert_with(HashMap::default).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
         crate::metal::memory::bury_view(v.handle);
         crate::metal::memory::bury(buf.handle);
@@ -1666,7 +2505,7 @@ fn typed_view(
         return Ok(id);
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
-    let by_wrap = typed.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default();
+    let by_wrap = typed.get_or_insert_with(HashMap::default).entry(place.wrap_id).or_default();
     if let Some(&(_, id)) = by_wrap.get(&key) {
         return Ok(id);
     }
@@ -1724,15 +2563,23 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     }
 }
 
-/// Metal sampler states by D3D12 description, made once each.
-static SAMPLERS: Mutex<Option<HashMap<[u32; 13], (Handle, u64)>>> = Mutex::new(None);
+/// Metal sampler states by D3D12 description, made once each. From macbox 68188b2a: read
+/// shared (the title has a few dozen descriptions and writes sampler slots for every
+/// material: the threads making them took turns at one lock to find a state made long ago).
+static SAMPLERS: RwLock<Option<HashMap<[u32; 13], (Handle, u64)>>> = RwLock::new(None);
 
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
 /// max): the Metal sampler's id, and its LOD bias in the metadata.
 fn sampler_entry(words: [u32; 13]) -> Entry {
-    let mut map = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let made = SAMPLERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&words)).map(|&(_, id)| id);
+    if let Some(id) = made {
+        return Entry { gpu: id, view: 0, metadata: u64::from(words[4]) };
+    }
+    // Not made yet: looked for again under the lock taken alone (another thread may have
+    // made it since), then made.
+    let mut map = SAMPLERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::default);
     let id = match map.get(&words) {
         Some(&(_, id)) => id,
         None => {
@@ -1795,7 +2642,7 @@ pub(crate) fn static_sampler_table(samplers: &[gdkrt_shader::emit::root::RootSam
     static TABLES: Mutex<Option<Tables>> = Mutex::new(None);
     const BLOCK: usize = 1 << 20;
     let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    let t = tables.get_or_insert_with(|| Tables { made: HashMap::new(), blocks: Vec::new(), used: BLOCK });
+    let t = tables.get_or_insert_with(|| Tables { made: HashMap::default(), blocks: Vec::new(), used: BLOCK });
     if let Some(&gpu) = t.made.get(&words) {
         return Some(gpu);
     }
@@ -2340,6 +3187,104 @@ mod tests {
         }
         let samplers = MetalHeap::new(true, 4).expect("a sampler heap twin");
         assert!(samplers.bytes >= HEAP_SAMPLERS as usize * size_of::<Entry>());
+    }
+
+    /// `METAL_HEAP_STRIPES`: off unless asked for, `chunks` for the first form, and
+    /// the written pages' ranges and threshold that go with each.
+    #[test]
+    fn heap_sync_shares_are_as_before_unless_asked_for() {
+        for off in [None, Some(""), Some("0"), Some(" off ")] {
+            assert_eq!(sync_shares_of(off), SyncShares::Runs, "{off:?}");
+        }
+        assert_eq!(sync_shares_of(Some("chunks")), SyncShares::Chunks);
+        assert_eq!(sync_shares_of(Some("1")), SyncShares::Stripes);
+        assert_eq!(SyncShares::Runs.written(), (2048, 8192), "as before");
+        assert_eq!(SyncShares::Chunks.written(), (512, 2048));
+        assert_eq!(SyncShares::Stripes.written(), (512, 2048));
+    }
+
+    /// The changed slots go to the workers in shares that hold every slot once, in order,
+    /// and no stripe of 256 slots is in two shares.
+    #[test]
+    fn changed_slots_are_shared_out_by_stripes() {
+        let slots = |from: u32, to: u32| (from..to).map(|i| (i, u64::from(i) * 32)).collect::<Vec<_>>();
+        // 1,000 slots in a row for four workers: cut near every 250th, at the stripe's end.
+        let changed = slots(0, 1000);
+        let shares = stripe_shares(&changed, 4);
+        let ends: Vec<u32> = shares.iter().map(|s| s.last().unwrap().0).collect();
+        assert_eq!(ends, [255, 511, 767, 999]);
+        assert_eq!(shares.concat(), changed, "every slot once, in order");
+        // One stripe only: one share, whatever its length.
+        let changed = slots(256, 512);
+        assert_eq!(stripe_shares(&changed, 6).len(), 1);
+        // Few slots in many stripes: shares of 64 slots or more.
+        let changed: Vec<(u32, u64)> = (0..300u32).map(|i| (i * 256, 0)).collect();
+        let shares = stripe_shares(&changed, 6);
+        assert!(shares.iter().rev().skip(1).all(|s| s.len() >= 64));
+        assert_eq!(shares.concat(), changed);
+        for pair in shares.windows(2) {
+            assert_ne!(pair[0].last().unwrap().0 >> 8, pair[1][0].0 >> 8, "a stripe in two shares");
+        }
+        assert!(stripe_shares(&[], 6).is_empty());
+    }
+
+    /// From macbox 68188b2a (`METAL_HEAP_INLINE`; its
+    /// `placed_buf_meta_matches_full_view_resolution`): what a shape keeps for its untyped
+    /// placed buffer views (a raw SRV, a structured SRV, a structured UAV) gives, at any
+    /// address, the range, the address words and the stride the view itself gives the old
+    /// way; a typed buffer and a texture keep nothing (they are made the old way).
+    #[test]
+    fn a_placed_buffer_shape_makes_what_its_view_makes() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // a buffer
+        resource[4] = 65536; // its width, low dword
+        let cases: &[(bool, [u32; 10], bool)] = &[
+            (false, [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0], true), // raw SRV
+            (false, [0, 1, 0x1688, 0, 4, 0, 32, 48, 0, 0], true),  // structured SRV
+            (true, [0, 1, 2, 0, 10, 48, 0, 0, 0, 0], true),        // structured UAV
+            (false, [2, 1, 0x1688, 0, 4, 0, 100, 0, 0, 0], false), // typed SRV: the old way
+        ];
+        let records = crate::shader_cache::descriptor_as_data();
+        for &(unordered, desc10, fast) in cases {
+            let mut rest = [0u32; 14];
+            rest[..10].copy_from_slice(&desc10);
+            let meta = placed_buf_meta_from_shape((unordered, resource, rest));
+            assert_eq!(meta.is_some(), fast, "{desc10:?}");
+            let Some(meta) = meta else { continue };
+            assert_eq!((meta.buf_offset, meta.buf_size), buffer_range(&desc10, unordered, 65536));
+            for address in [0x1_2345_0000u64, 0x10_0000, 0xff_fffe_0000] {
+                let mut desc16 = [0u32; 16];
+                desc16[..10].copy_from_slice(&desc10);
+                (desc16[10], desc16[11]) = (address as u32, (address >> 32) as u32);
+                let view = View::Placed(unordered, resource, desc16);
+                let made = placed_buffer(&meta, address);
+                assert_eq!(made.words, super::super::host::address_words(Some(&view), records), "{desc10:?}");
+                assert_eq!(made.stride, super::super::host::view_stride(&view) | super::super::host::view_kind(&view));
+                assert_eq!((made.va, made.size), (address + meta.buf_offset, meta.buf_size));
+                assert!(made.null_stand);
+            }
+        }
+        let mut texture = resource;
+        texture[0] = 3; // a 2D texture
+        assert_eq!(placed_buf_meta_from_shape((false, texture, [0; 14])), None);
+    }
+
+    /// `METAL_HEAP_INLINE`: a constant buffer view's record gives the range its view
+    /// has, no address words and the raw stride, as the view gives the old way.
+    #[test]
+    fn a_constant_record_makes_what_its_view_makes() {
+        let (address, size) = (0x7ffd_a34f_0100u64, 4096u32);
+        let view = View::Constant(address, size);
+        let Some([i, generation]) = super::super::inline::words(&view, false) else {
+            panic!("a constant view fits its record");
+        };
+        let made = inline_buffer(i, generation).expect("a constant record");
+        assert_eq!((made.va, made.size, made.null_stand), (address, u64::from(size), false));
+        let records = crate::shader_cache::descriptor_as_data();
+        assert_eq!(made.words, super::super::host::address_words(Some(&view), records));
+        assert_eq!(made.stride, super::super::host::view_stride(&view) | super::super::host::view_kind(&view));
+        // A record of the view table is none of it.
+        assert_eq!(inline_buffer(5, 1), None);
     }
 
     #[test]

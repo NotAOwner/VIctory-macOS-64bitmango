@@ -379,21 +379,42 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
         if crate::metal::on() {
             if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) {
                 let step = u64::from(step);
+                // mac: counted, and timed with `METAL_TIMELINE` (`metal::log_sync`), log only.
+                let whole = metal::sync_clock();
+                // mac (`METAL_HEAP_REGION_WRAPS`, from macbox 60c3ac4c): whether the
+                // heap's memory can be read is asked of the wraps and the direct reservations
+                // first; `direct`, asked once there is something to look at: all of it can.
+                let region_wraps = metal::sync_region_wraps();
+                let heap_bytes = u64::from(heap.desc.count).saturating_mul(step);
+                // mac (`METAL_HEAP_STRIPES`, from macbox 60c3ac4c and 68188b2a): how
+                // the slots are shared out to worker threads; unset, as before.
+                let shares = metal::sync_shares();
                 let told = reports::told(start, heap.desc.count);
                 if told == reports::Told::Use {
+                    let taking = metal::sync_clock();
                     let reported = reports::take(start);
+                    metal::sync_clocked(metal::TAKE_NS, taking);
                     if !reported.is_empty() {
                         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
                         let mut reg_end = 0u64;
                         let mut reg_ok = false;
                         let mut slots_n = 0u64;
+                        let direct = metal::sync_heap_direct(start, heap_bytes);
                         for (first, n) in reported {
                             let end = (first + n).min(heap.desc.count);
+                            if direct {
+                                if first < end {
+                                    ranges.push((first, end));
+                                    slots_n += u64::from(end - first);
+                                }
+                                continue;
+                            }
                             let mut cur = first;
                             while cur < end {
                                 let at = start + u64::from(cur) * step;
                                 if at >= reg_end {
-                                    let (rend, ok) = crate::host::source_region(at as usize);
+                                    let upto = start + u64::from(end) * step;
+                                    let (rend, ok) = metal::sync_region_of(at as usize, upto as usize, region_wraps);
                                     reg_end = rend as u64;
                                     reg_ok = ok;
                                 }
@@ -407,30 +428,50 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                 cur = next;
                             }
                         }
-                        if slots_n >= 4096 && ranges.len() >= 4 {
+                        if !ranges.is_empty() {
+                            metal::sync_meter(metal::SYNCS, 1);
+                        }
+                        // mac: the changed ones counted for the reports' line too ("changed and
+                        // made", which only the D3D12 path counted).
+                        if shares == metal::SyncShares::Stripes {
+                            reports::changed(twin.sync_ranges_striped(&ranges, slots_n, start, step));
+                        } else if slots_n >= 4096 && ranges.len() >= 4 {
                             use rayon::prelude::*;
                             let workers = rayon::current_num_threads().clamp(1, 6);
                             let chunk = ranges.len().div_ceil(workers);
-                            ranges.par_chunks(chunk).for_each(|slice| {
-                                twin.sync_ranges(slice, start, step);
-                            });
+                            metal::sync_meter(metal::WIDE, 1);
+                            let changed: usize =
+                                ranges.par_chunks(chunk).map(|slice| twin.sync_ranges(slice, start, step)).sum();
+                            reports::changed(changed);
                         } else if !ranges.is_empty() {
-                            twin.sync_ranges(&ranges, start, step);
+                            reports::changed(twin.sync_ranges(&ranges, start, step));
                         }
                     }
                 }
                 let need_written = told != reports::Told::Use;
                 if need_written && let Some(written) = &heap.written && !written.clean() {
+                    let taking = metal::sync_clock();
                     let runs = written.take(start as usize, usize::MAX);
+                    metal::sync_clocked(metal::TAKE_NS, taking);
                     let mut ranges: Vec<(u32, u32)> = Vec::new();
                     let mut reg_end = 0u64;
                     let mut reg_ok = false;
+                    let mut slots_n = 0u64;
+                    let direct = metal::sync_heap_direct(start, heap_bytes);
+                    let heap_end = start.saturating_add(heap_bytes);
+                    let (most, wide_from) = shares.written();
                     for (from, to) in runs {
                         let (from, to) = (from as u64, to as u64);
                         let mut at = from;
                         while at < to {
-                            if at >= reg_end {
-                                let (rend, ok) = crate::host::source_region(at as usize);
+                            if direct {
+                                // All of the heap can be read: the run's part of it is one
+                                // region (what is past the heap holds no slot).
+                                reg_end = to;
+                                reg_ok = true;
+                            } else if at >= reg_end {
+                                let upto = to.min(heap_end);
+                                let (rend, ok) = metal::sync_region_of(at as usize, upto as usize, region_wraps);
                                 reg_end = rend as u64;
                                 reg_ok = ok;
                             }
@@ -441,10 +482,11 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                     .div_ceil(step)
                                     .min(u64::from(heap.desc.count));
                                 if first < last {
+                                    slots_n += last - first;
                                     let mut c = first as u32;
                                     let end_u = last as u32;
                                     while c < end_u {
-                                        let next = (c + 2048).min(end_u);
+                                        let next = (c + most).min(end_u);
                                         ranges.push((c, next));
                                         c = next;
                                     }
@@ -453,10 +495,16 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             at = seg_end.max(at + 1);
                         }
                     }
-                    if ranges.len() >= 4 {
+                    if !ranges.is_empty() {
+                        metal::sync_meter(metal::SYNCS, 1);
+                    }
+                    if shares == metal::SyncShares::Stripes {
+                        twin.sync_ranges_striped(&ranges, slots_n, start, step);
+                    } else if slots_n >= wide_from && ranges.len() >= 4 {
                         use rayon::prelude::*;
                         let workers = rayon::current_num_threads().clamp(1, 6);
                         let chunk = ranges.len().div_ceil(workers);
+                        metal::sync_meter(metal::WIDE, 1);
                         ranges.par_chunks(chunk).for_each(|slice| {
                             twin.sync_ranges(slice, start, step);
                         });
@@ -464,10 +512,13 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         twin.sync_ranges(&ranges, start, step);
                     }
                 }
+                let forgetting = metal::sync_clock();
                 twin.sync_forgotten(start, step);
+                metal::sync_clocked(metal::FORGOT_NS, forgetting);
                 if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
                     twin.scan(start, step);
                 }
+                metal::sync_clocked(metal::WALL_NS, whole);
             }
             continue;
         }
@@ -1234,8 +1285,7 @@ fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
     if inline != crate::mac_switches::ViewInline::Off
         && let Some([i, generation]) = inline::words(&view, inline == crate::mac_switches::ViewInline::All)
     {
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        write_record(handle, i, generation);
         meter(NAMED_WHOLE, 1);
         #[cfg(windows)]
         mirror(handle);
@@ -1254,8 +1304,7 @@ fn record_entry(handle: u64, view: View) {
         let views = views_read();
         let found = views.index.get(&view).map(|&i| (i, views.list[i as usize].1));
         if let Some((i, generation)) = found {
-            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-            unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+            write_record(handle, i, generation);
         }
         found.is_some()
     };
@@ -1287,11 +1336,32 @@ fn record_entry(handle: u64, view: View) {
         }
     };
     let generation = views.list[i as usize].1;
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    write_record(handle, i, generation);
     drop(views);
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Writes the record of view entry `i`, generation `generation`, at `handle`:
+/// the tag, then the entry and its generation in one store of eight bytes
+/// (from 64bitMango 8c39e82d). Threads recording views share the views
+/// table ([`record_entry`]) or take no lock at all (`VIEW_INLINE`),
+/// so two may write one slot at once (a title's race, but under the
+/// table's lock one record or the other came out whole). Written as three
+/// dwords, the twelve bytes may go out as two stores split between the
+/// entry and its generation, and the slot could end with one thread's
+/// entry and the other's generation, which names no view, or another view.
+/// The tag is the same from both, and a store of eight bytes inside a
+/// cache line lands whole on the processors this runs on (slots are 16 or
+/// 32 bytes apart from an aligned start, so bytes 4 to 12 of one never
+/// cross a line), so the slot holds one thread's entry with its own
+/// generation.
+fn write_record(handle: u64, i: u32, generation: u32) {
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe {
+        (handle as *mut u32).write_unaligned(VIEW_TAG);
+        ((handle + 4) as *mut u64).write_unaligned(u64::from(generation) << 32 | u64::from(i));
+    }
 }
 
 /// Bumped whenever [`forget`] invalidates a recorded view while holding `VIEWS`.
@@ -1420,9 +1490,14 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
 
 /// Resolves a batch of `(index, generation)` records under at most one shared
 /// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
+///
+/// mac: into `out`, which the caller empties and keeps for its next batch
+/// (the list was made and freed for every batch, a few slots each, on five
+/// recording threads at once: the heap's lock was waited for).
 #[cfg(windows)]
-fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
-    let mut out: Vec<Option<ViewPin>> = Vec::with_capacity(records.len());
+fn views_at_batch(records: &[(u32, u32)], out: &mut Vec<Option<ViewPin>>) {
+    debug_assert!(out.is_empty());
+    out.reserve(records.len());
     let mut failed: Vec<ViewPin> = Vec::new();
     let mut views = None;
     for &(i, generation) in records {
@@ -1462,7 +1537,6 @@ fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
     }
     drop(views);
     drop(failed);
-    out
 }
 
 /// For each record (tag, index, generation): whether it names a view that
@@ -1893,6 +1967,98 @@ pub(crate) mod tests {
         assert!(crate::memory::has_table(key));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
         assert!(!crate::memory::has_table(key), "released with its heap");
+    }
+
+    /// A record is the tag, the entry and the generation, a dword each, as
+    /// its readers take it, wherever the slot lies; nothing past its twelve
+    /// bytes is written.
+    #[test]
+    fn a_record_is_its_tag_entry_and_generation() {
+        #[repr(align(64))]
+        struct Slots([u8; 64]);
+        for offset in [0usize, 16, 32, 1, 7] {
+            let mut slots = Slots([0xA5; 64]);
+            let handle = slots.0.as_mut_ptr() as u64 + offset as u64;
+            write_record(handle, 0x1234_5678, 0x9ABC_DEF0);
+            // SAFETY: twelve bytes inside `slots`.
+            let read = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            assert_eq!(read, [VIEW_TAG, 0x1234_5678, 0x9ABC_DEF0], "offset {offset}");
+            assert!(slots.0[..offset].iter().all(|&b| b == 0xA5), "offset {offset}: bytes before");
+            assert!(slots.0[offset + 12..].iter().all(|&b| b == 0xA5), "offset {offset}: bytes after");
+        }
+    }
+
+    /// Two threads recording into the same slots at once leave each slot
+    /// one thread's record whole, at every moment a third thread looks:
+    /// its entry with its own generation, never one's entry with the
+    /// other's generation (from 64bitMango 8c39e82d). The reader takes the
+    /// entry and the generation in one load, as the record's writer stores
+    /// them.
+    #[test]
+    fn two_threads_recording_into_one_slot_leave_one_record_whole() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const SLOTS: u64 = 64;
+        const PASSES: usize = if cfg!(debug_assertions) { 20_000 } else { 200_000 };
+        #[repr(align(64))]
+        struct Heap([u8; SLOTS as usize * 16]);
+        let mut heap = Box::new(Heap([0; SLOTS as usize * 16]));
+        let start = heap.0.as_mut_ptr() as u64;
+        // Each thread's entry and generation differ from the other's in
+        // every dword.
+        let records = [(0x0000_1111u32, 0x0000_2222u32), (0x3333_0000, 0x4444_0000)];
+        let whole = |(i, generation): (u32, u32)| u64::from(generation) << 32 | u64::from(i);
+        for slot in 0..SLOTS {
+            write_record(start + slot * 16, records[0].0, records[0].1);
+        }
+        let done = AtomicBool::new(false);
+        let barrier = std::sync::Barrier::new(3);
+        let mixed = std::thread::scope(|scope| {
+            let writers: Vec<_> = records
+                .iter()
+                .map(|&(i, generation)| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..PASSES {
+                            for slot in 0..SLOTS {
+                                write_record(start + slot * 16, i, generation);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let reader = scope.spawn(|| {
+                barrier.wait();
+                let mut mixed = None;
+                while !done.load(Ordering::Relaxed) && mixed.is_none() {
+                    for slot in 0..SLOTS {
+                        // SAFETY: a slot of `heap`: its tag, and its entry
+                        // and generation as the eight bytes they are stored as.
+                        let (tag, record) = unsafe {
+                            let at = start + slot * 16;
+                            ((at as *const u32).read_volatile(), ((at + 4) as *const u64).read_unaligned())
+                        };
+                        assert_eq!(tag, VIEW_TAG);
+                        if record != whole(records[0]) && record != whole(records[1]) {
+                            mixed = Some((slot, record));
+                        }
+                    }
+                }
+                mixed
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap()
+        });
+        assert_eq!(mixed, None, "a slot held one thread's entry with the other's generation: (slot, generation and entry)");
+        for slot in 0..SLOTS {
+            // SAFETY: a slot of `heap`; the threads are done.
+            let [tag, i, generation] = unsafe { ((start + slot * 16) as *const [u32; 3]).read_unaligned() };
+            assert_eq!(tag, VIEW_TAG);
+            assert!(records.contains(&(i, generation)), "slot {slot}: entry {i:#x} with generation {generation:#x}");
+        }
     }
 
     #[test]
